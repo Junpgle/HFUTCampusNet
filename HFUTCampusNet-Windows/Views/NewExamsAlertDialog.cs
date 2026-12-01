@@ -138,7 +138,7 @@ public sealed class NewExamsAlertDialog
             _isShowing = true;
             try
             {
-                var dialog = new NewExamsAlertDialog(exams, now ?? DateTime.Now);
+                var dialog = new NewExamsAlertDialog(exams, now ?? CourseCalendarHelper.BeijingNow);
                 dialog._window.ShowDialog();
             }
             finally

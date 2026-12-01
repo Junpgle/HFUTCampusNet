@@ -498,7 +498,7 @@ public sealed class AcademicWindow : Window
                 // 考试与校历进度
                 var milestone = SemesterMilestoneInfo.Calculate(schedule: CourseScheduleService.Shared.CurrentSchedule);
                 var allExams = snap?.Exams ?? new List<ExamItem>();
-                var now = DateTime.Now;
+                var now = CourseCalendarHelper.BeijingNow;
                 var upcoming = allExams.Where(e => !e.IsFinished(now)).OrderBy(e => e.ExamStartDate ?? DateTime.MaxValue).ToList();
                 var finished = allExams.Where(e => e.IsFinished(now)).OrderByDescending(e => e.ExamStartDate ?? DateTime.MinValue).ToList();
 

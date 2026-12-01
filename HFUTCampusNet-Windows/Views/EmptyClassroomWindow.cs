@@ -182,7 +182,7 @@ public sealed class ClassroomTimelineControl : FrameworkElement
         }
 
         // 4. 当前时间红色指示细线 (仅今天且在 08:00~22:00 时段显示)
-        int currentMin = NowMinutes > 0 ? NowMinutes : (DateTime.Now.Hour * 60 + DateTime.Now.Minute);
+        int currentMin = NowMinutes > 0 ? NowMinutes : EmptyClassroomService.CurrentMinutesOfDay();
         if (IsToday && currentMin >= startMin && currentMin <= endMin)
         {
             double nowX = (currentMin - startMin) / totalMinutes * totalW;
@@ -423,14 +423,14 @@ public sealed class EmptyClassroomWindow : Window
         };
         var dateStack = new StackPanel { Orientation = Orientation.Horizontal };
 
-        _todayTabBtn = CreateCapsuleButton($"今天 ({DateTime.Now:MM-dd})", isSelected: true, () =>
+        _todayTabBtn = CreateCapsuleButton($"今天 ({CourseCalendarHelper.BeijingNow:MM-dd})", isSelected: true, () =>
         {
             _isViewingTomorrow = false;
             UpdateDateTabs();
             FilterAndRefreshList();
             EnsureSelectedSnapshot();
         });
-        _tomorrowTabBtn = CreateCapsuleButton($"明天 ({DateTime.Now.AddDays(1):MM-dd})", isSelected: false, () =>
+        _tomorrowTabBtn = CreateCapsuleButton($"明天 ({CourseCalendarHelper.BeijingNow.AddDays(1):MM-dd})", isSelected: false, () =>
         {
             _isViewingTomorrow = true;
             UpdateDateTabs();
@@ -694,7 +694,7 @@ public sealed class EmptyClassroomWindow : Window
             {
                 _lastSyncTextBlock.Text = EmptyClassroomService.Shared.FormattedLastSync();
                 UpdateSummaryCard();
-                int minute = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
+                int minute = EmptyClassroomService.CurrentMinutesOfDay();
                 if (minute != _lastLiveRefreshMinute)
                 {
                     FilterAndRefreshList();
@@ -967,7 +967,7 @@ public sealed class EmptyClassroomWindow : Window
 
     private void UpdateSummaryCard()
     {
-        int nowMin = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
+        int nowMin = EmptyClassroomService.CurrentMinutesOfDay();
         string todayStr = EmptyClassroomService.TodayDateString();
 
         var currentRecord = EmptyClassroomService.Shared.CurrentStudyRoomItem();
@@ -1060,7 +1060,7 @@ public sealed class EmptyClassroomWindow : Window
 
         var scopedRooms = query.ToList();
 
-        int nowMin = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
+        int nowMin = EmptyClassroomService.CurrentMinutesOfDay();
         _lastLiveRefreshMinute = nowMin;
         var lessonMetrics = CurrentLessonMetrics.Calculate(scopedRooms, nowMin);
 
@@ -1892,9 +1892,9 @@ public sealed class ClassroomSemesterScheduleWindow : Window
             tableGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(hourHeight) });
         }
 
-        var today = DateTime.Today;
+        var today = CourseCalendarHelper.BeijingToday;
         int currentWeekday = TodayIsoWeekday();
-        int currentMinutes = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
+        int currentMinutes = EmptyClassroomService.CurrentMinutesOfDay();
         int currentCalculatedWeek = _scheduleData?.CalculatedCurrentWeek() ?? CourseScheduleService.Shared.CurrentSchedule?.CalculatedCurrentWeek() ?? 1;
         bool isViewingCurrentWeek = (!_isOverviewMode && _selectedWeek == currentCalculatedWeek);
 
@@ -2537,7 +2537,7 @@ public sealed class ClassroomSemesterScheduleWindow : Window
         }
 
         int curWeek = CourseScheduleService.Shared.CurrentSchedule?.CalculatedCurrentWeek() ?? 1;
-        var today = DateTime.Today;
+        var today = CourseCalendarHelper.BeijingToday;
         int todayIso = TodayIsoWeekday();
         var monday = today.AddDays(1 - todayIso + (week - curWeek) * 7);
 
@@ -2551,7 +2551,7 @@ public sealed class ClassroomSemesterScheduleWindow : Window
 
     private static int TodayIsoWeekday()
     {
-        int day = (int)DateTime.Today.DayOfWeek;
+        int day = (int)CourseCalendarHelper.BeijingToday.DayOfWeek;
         return day == 0 ? 7 : day;
     }
 

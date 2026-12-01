@@ -461,7 +461,7 @@ public sealed class ElectricityService
                 EndNumber = endNumber,
                 BalanceRMB = parsedBalance,
                 RemainingKWh = parsedKWh,
-                LastUpdated = DateTime.Now,
+                LastUpdated = CourseCalendarHelper.BeijingNow,
                 RawDetails = stringMap
             };
 
@@ -499,7 +499,7 @@ public sealed class ElectricityService
         double threshold = SettingsManager.Shared.ElectricityLowWarningThreshold;
         if (bal < threshold)
         {
-            string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string today = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
             if (SettingsManager.Shared.LastNotifiedLowElectricityDate != today)
             {
                 SettingsManager.Shared.LastNotifiedLowElectricityDate = today;
@@ -918,7 +918,7 @@ public sealed class CampusCardService
                     UnsettleAmountRMB = unsettleRMB,
                     CardStatusText = statusText,
                     Transactions = transactions,
-                    LastUpdated = DateTime.Now
+                    LastUpdated = CourseCalendarHelper.BeijingNow
                 };
 
                 AppEvents.InvokeOnUI(() =>
@@ -1075,7 +1075,7 @@ public sealed class CampusCardService
     private void CheckLowBalanceAndBudgetWarning(CampusCardData data)
     {
         double threshold = SettingsManager.Shared.CampusCardLowWarningThreshold;
-        string todayStr = CourseCalendarHelper.DateString(DateTime.Now);
+        string todayStr = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
 
         if (data.BalanceRMB < threshold && SettingsManager.Shared.LastNotifiedLowCardBalanceDate != todayStr)
         {

@@ -82,7 +82,7 @@ public static class CampusCalendarService
             ("2027-07-05", "2027-07-05", "暑假开始（学期结束后）")
         };
 
-        var today = (now ?? DateTime.Today).Date;
+        var today = CourseCalendarHelper.ToBeijingTime(now ?? CourseCalendarHelper.BeijingNow).Date;
         var result = new List<CampusCalendarEvent>();
 
         foreach (var (start, end, title) in schedule)

@@ -280,7 +280,7 @@ public sealed class CampusCardExportDialog
         {
             Format = format,
             TreatRechargeAsNeutral = _neutralCheck.IsChecked == true,
-            ExportDate = DateTime.Now
+            ExportDate = CourseCalendarHelper.BeijingNow
         };
 
         var dialog = new Microsoft.Win32.SaveFileDialog

@@ -246,7 +246,7 @@ public sealed class CourseLesson
 
     public bool IsOngoing(DateTime? date = null)
     {
-        var now = date ?? DateTime.Now;
+        var now = date ?? CourseCalendarHelper.BeijingNow;
         var s = StartDate;
         var e = EndDate;
         if (!s.HasValue || !e.HasValue) return false;
@@ -255,7 +255,7 @@ public sealed class CourseLesson
 
     public bool IsUpcoming(DateTime? date = null)
     {
-        var now = date ?? DateTime.Now;
+        var now = date ?? CourseCalendarHelper.BeijingNow;
         var s = StartDate;
         return s.HasValue && s.Value > now;
     }
@@ -416,7 +416,7 @@ public sealed class CourseScheduleData
     public string CurrentSemesterId { get => SemesterId; set => SemesterId = value; }
     public string CurrentSemesterName { get => SemesterName ?? string.Empty; set => SemesterName = value; }
     public int MaxWeek => 20;
-    public int CalculatedCurrentWeek(DateTime? date = null) => CurrentWeek(date ?? DateTime.Now) ?? 1;
+    public int CalculatedCurrentWeek(DateTime? date = null) => CurrentWeek(date ?? CourseCalendarHelper.BeijingNow) ?? 1;
     public List<CourseLesson> Items => Lessons;
     public List<CourseLesson> Courses(int forWeek) => LessonsForWeek(forWeek);
     public List<CourseLesson> Activities(int forWeek) => LessonsForWeek(forWeek);
@@ -426,7 +426,7 @@ public sealed class CourseScheduleData
 
     public CourseMilestone? NextCourseMilestone(DateTime? now = null)
     {
-        var dt = now ?? DateTime.Now;
+        var dt = now ?? CourseCalendarHelper.BeijingNow;
         var cur = CurrentLesson(dt);
         if (cur != null)
         {
@@ -481,19 +481,19 @@ public sealed class CourseScheduleData
 
     public List<CourseLesson> TodayLessons(DateTime? now = null)
     {
-        var dateStr = CourseCalendarHelper.DateString(now ?? DateTime.Now);
+        var dateStr = CourseCalendarHelper.DateString(now ?? CourseCalendarHelper.BeijingNow);
         return LessonsForDate(dateStr);
     }
 
     public CourseLesson? CurrentLesson(DateTime? now = null)
     {
-        var dt = now ?? DateTime.Now;
+        var dt = now ?? CourseCalendarHelper.BeijingNow;
         return TodayLessons(dt).FirstOrDefault(l => l.IsOngoing(dt));
     }
 
     public CourseLesson? NextLesson(DateTime? now = null)
     {
-        var dt = now ?? DateTime.Now;
+        var dt = now ?? CourseCalendarHelper.BeijingNow;
         return TodayLessons(dt).FirstOrDefault(l => l.IsUpcoming(dt));
     }
 
@@ -501,7 +501,7 @@ public sealed class CourseScheduleData
 
     public int? CurrentWeek(DateTime? now = null)
     {
-        var dt = now ?? DateTime.Now;
+        var dt = now ?? CourseCalendarHelper.BeijingNow;
         var todayStr = CourseCalendarHelper.DateString(dt);
         var match = Lessons.FirstOrDefault(l => l.DateString == todayStr && l.WeekIndex.HasValue);
         if (match != null) return match.WeekIndex;
@@ -533,15 +533,35 @@ public static class CourseCalendarHelper
 
     private static TimeZoneInfo GetBeijingTimeZone()
     {
+        // Windows 用 "China Standard Time"，Linux/macOS 用 IANA 的 "Asia/Shanghai"；
+        // 两边都试一遍，最后才退回本机时区。
         try { return TimeZoneInfo.FindSystemTimeZoneById("China Standard Time"); }
-        catch { return TimeZoneInfo.Local; }
+        catch
+        {
+            try { return TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai"); }
+            catch { return TimeZoneInfo.Local; }
+        }
     }
 
     /// <summary>北京时间当前时刻（不随系统时区变化）。</summary>
-    public static DateTime BeijingNow => TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, BeijingZone);
+    public static DateTime BeijingNow => ToBeijingTime(DateTime.UtcNow);
 
     /// <summary>北京时间当天零点。</summary>
     public static DateTime BeijingToday => BeijingNow.Date;
+
+    /// <summary>
+    /// 把任意时刻换算成北京时间。Utc 与 Local 都会换算；
+    /// Unspecified（从字符串解析出来的本地时刻）视为已经是北京时间，原样返回。
+    /// </summary>
+    public static DateTime ToBeijingTime(DateTime dateTime)
+    {
+        return dateTime.Kind switch
+        {
+            DateTimeKind.Utc => TimeZoneInfo.ConvertTimeFromUtc(dateTime, BeijingZone),
+            DateTimeKind.Local => TimeZoneInfo.ConvertTime(dateTime, BeijingZone),
+            _ => dateTime
+        };
+    }
 
     public static DateTime? ParseDate(string dateStr, string timeStr)
     {
@@ -558,7 +578,7 @@ public static class CourseCalendarHelper
         return null;
     }
 
-    public static string DateString(DateTime date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    public static string DateString(DateTime date) => ToBeijingTime(date).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     public static int Weekday(DateTime date)
     {
@@ -593,7 +613,7 @@ public static class CourseCalendarHelper
 
     public static int InferSemesterId(DateTime? date = null)
     {
-        var dt = date ?? DateTime.Now;
+        var dt = ToBeijingTime(date ?? CourseCalendarHelper.BeijingNow);
         var month = dt.Month;
         var year = dt.Year - (month <= 7 ? 1 : 0);
         var isSpring = month >= 2 && month <= 7;
@@ -639,10 +659,10 @@ public sealed class ExamItem
     public string DateTimeText => DateTimeString;
     public string Room => DisplayLocation;
 
-    public bool IsFinished(DateTime? now = null) => (EndDate ?? DateTime.MinValue) <= (now ?? DateTime.Now);
+    public bool IsFinished(DateTime? now = null) => (EndDate ?? DateTime.MinValue) <= (now ?? CourseCalendarHelper.BeijingNow);
     public bool IsOngoing(DateTime? now = null)
     {
-        var dt = now ?? DateTime.Now;
+        var dt = now ?? CourseCalendarHelper.BeijingNow;
         var s = StartDate;
         var e = EndDate;
         return s.HasValue && e.HasValue && s.Value <= dt && dt < e.Value;
@@ -650,7 +670,7 @@ public sealed class ExamItem
 
     public int DaysRemaining(DateTime? now = null)
     {
-        var dt = (now ?? DateTime.Now).Date;
+        var dt = (now ?? CourseCalendarHelper.BeijingNow).Date;
         if (CourseCalendarHelper.ParseDate(DateString, "00:00") is DateTime examDay)
         {
             return (examDay.Date - dt).Days;
@@ -660,7 +680,7 @@ public sealed class ExamItem
 
     public string CountdownBadgeText(DateTime? now = null)
     {
-        var dt = now ?? DateTime.Now;
+        var dt = now ?? CourseCalendarHelper.BeijingNow;
         if (IsOngoing(dt)) return "正在考试";
         if (IsFinished(dt)) return "已结束";
         var days = DaysRemaining(dt);
@@ -941,7 +961,7 @@ public sealed class SemesterMilestoneInfo
     {
         // 学期 ID 可能为空或非数字（首次同步前），与 macOS 端 Int(...) ?? 推断 语义保持一致
         var sid = semId ?? (int.TryParse(schedule?.SemesterId, out var parsedSemId) ? parsedSemId : 354);
-        var now = (date ?? DateTime.Now).Date;
+        var now = (date ?? CourseCalendarHelper.BeijingNow).Date;
         var campusName = CampusCalendarService.SelectedCampusName(campus);
         var campusTerm = CampusCalendarService.Term(sid, campus);
 
@@ -1076,7 +1096,7 @@ public sealed class AcademicDataSnapshot
 
     public ExamItem? NextUpcomingExam(DateTime? now = null)
     {
-        var dt = now ?? DateTime.Now;
+        var dt = now ?? CourseCalendarHelper.BeijingNow;
         return Exams.Where(e => !e.IsFinished(dt)).OrderBy(e => e.ExamStartDate ?? DateTime.MaxValue).FirstOrDefault();
     }
 
@@ -1098,7 +1118,7 @@ public sealed class AcademicDataSnapshot
 
     public List<ExamItem> UpcomingExams(DateTime? now = null)
     {
-        var dt = now ?? DateTime.Now;
+        var dt = now ?? CourseCalendarHelper.BeijingNow;
         return Exams.Where(e => !e.IsFinished(dt)).OrderBy(e => e.DateString).ThenBy(e => e.StartTimeString).ToList();
     }
 
@@ -1251,7 +1271,7 @@ public sealed class CampusCardData
     public string CardStatusText { get => StatusText; set => StatusText = value; }
     public string CardStatus => StatusText;
     public double TodaySpentYuan => TodaySpentRMB();
-    public double WeekSpentYuan => Transactions.Where(t => string.CompareOrdinal(t.DateOnlyString, DateTime.Now.Date.AddDays(-7).ToString("yyyy-MM-dd")) >= 0 && t.IsExpense).Sum(t => t.AmountRMB);
+    public double WeekSpentYuan => Transactions.Where(t => string.CompareOrdinal(t.DateOnlyString, CourseCalendarHelper.BeijingNow.Date.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) >= 0 && t.IsExpense).Sum(t => t.AmountRMB);
     public double MonthSpentYuan => CurrentMonthSpentRMB();
     public string ErrorMessage { get; set; } = string.Empty;
 
@@ -1260,41 +1280,54 @@ public sealed class CampusCardData
 
     public double TodaySpentRMB(DateTime? now = null)
     {
-        var today = CourseCalendarHelper.DateString(now ?? DateTime.Now);
+        var today = CourseCalendarHelper.DateString(now ?? CourseCalendarHelper.BeijingNow);
         return Transactions.Where(t => t.DateOnlyString == today && t.IsExpense).Sum(t => t.AmountRMB);
     }
 
     public int TodayExpenseCount(DateTime? now = null)
     {
-        var today = CourseCalendarHelper.DateString(now ?? DateTime.Now);
+        var today = CourseCalendarHelper.DateString(now ?? CourseCalendarHelper.BeijingNow);
         return Transactions.Count(t => t.DateOnlyString == today && t.IsExpense);
     }
 
     public double Past7DaysAverageSpentRMB(DateTime? now = null)
     {
-        var dt = (now ?? DateTime.Now).Date;
-        var cutoff = dt.AddDays(-7).ToString("yyyy-MM-dd");
+        var dt = CourseCalendarHelper.ToBeijingTime(now ?? CourseCalendarHelper.BeijingNow).Date;
+        var cutoff = dt.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var expenses = Transactions.Where(t => string.CompareOrdinal(t.DateOnlyString, cutoff) >= 0 && t.IsExpense).ToList();
         var activeDays = Math.Max(1, expenses.Select(t => t.DateOnlyString).Distinct().Count());
         return expenses.Sum(t => t.AmountRMB) / activeDays;
     }
 
+    /// <summary>
+    /// 本月已消费。预授权/未来日期的流水（例如预约扣款、跨零点入账）不应计入当月统计，
+    /// 因此除月份前缀外还要限制日期不晚于今天。
+    /// </summary>
     public double CurrentMonthSpentRMB(DateTime? now = null)
     {
-        var prefix = (now ?? DateTime.Now).ToString("yyyy-MM");
-        return Transactions.Where(t => t.MonthPrefixString == prefix && t.IsExpense).Sum(t => t.AmountRMB);
+        var today = CourseCalendarHelper.DateString(now ?? CourseCalendarHelper.BeijingNow);
+        var prefix = today.Substring(0, 7);
+        return Transactions
+            .Where(t => t.MonthPrefixString == prefix && string.CompareOrdinal(t.DateOnlyString, today) <= 0 && t.IsExpense)
+            .Sum(t => t.AmountRMB);
     }
 
     public int CurrentMonthExpenseCount(DateTime? now = null)
     {
-        var prefix = (now ?? DateTime.Now).ToString("yyyy-MM");
-        return Transactions.Count(t => t.MonthPrefixString == prefix && t.IsExpense);
+        var today = CourseCalendarHelper.DateString(now ?? CourseCalendarHelper.BeijingNow);
+        var prefix = today.Substring(0, 7);
+        return Transactions
+            .Where(t => t.MonthPrefixString == prefix && string.CompareOrdinal(t.DateOnlyString, today) <= 0 && t.IsExpense)
+            .Count();
     }
 
     public double CurrentMonthRechargedRMB(DateTime? now = null)
     {
-        var prefix = (now ?? DateTime.Now).ToString("yyyy-MM");
-        return Transactions.Where(t => t.MonthPrefixString == prefix && !t.IsExpense).Sum(t => t.AmountRMB);
+        var today = CourseCalendarHelper.DateString(now ?? CourseCalendarHelper.BeijingNow);
+        var prefix = today.Substring(0, 7);
+        return Transactions
+            .Where(t => t.MonthPrefixString == prefix && string.CompareOrdinal(t.DateOnlyString, today) <= 0 && !t.IsExpense)
+            .Sum(t => t.AmountRMB);
     }
 
     /// <summary>
@@ -1305,7 +1338,7 @@ public sealed class CampusCardData
         var result = new List<(string MonthString, double SpentRMB, int Count)>();
         if (months <= 0) return result;
 
-        var anchor = (now ?? DateTime.Now).Date;
+        var anchor = (now ?? CourseCalendarHelper.BeijingNow).Date;
         var anchorMonth = new DateTime(anchor.Year, anchor.Month, 1);
         for (int offset = months - 1; offset >= 0; offset--)
         {
@@ -1366,7 +1399,7 @@ public sealed class CampusCardData
 
     public List<(string DateString, double SpentRMB)> DailyExpenseSummary(int days = 7, DateTime? now = null)
     {
-        var today = (now ?? DateTime.Now).Date;
+        var today = (now ?? CourseCalendarHelper.BeijingNow).Date;
         var result = new List<(string, double)>();
         for (int i = days - 1; i >= 0; i--)
         {
@@ -1854,7 +1887,7 @@ public sealed class EmptyClassroomSnapshot
 {
     public int CampusId { get; set; }
     public string DateString { get; set; } = string.Empty;
-    public DateTime LastSyncTime { get; set; } = DateTime.Now;
+    public DateTime LastSyncTime { get; set; } = CourseCalendarHelper.BeijingNow;
     public List<ClassroomOccupationItem> Rooms { get; set; } = new();
 }
 
@@ -2018,7 +2051,7 @@ public sealed class FlowDailyRecord
     public double DailyDeltaMB => DeltaMB;
     public string FormattedDailyDelta => DeltaMB >= 1024 ? $"{DeltaMB / 1024.0:F2} GB" : $"{DeltaMB:F0} MB";
     public double? BalanceRMB { get; set; }
-    public DateTime LastUpdated { get; set; } = DateTime.Now;
+    public DateTime LastUpdated { get; set; } = CourseCalendarHelper.BeijingNow;
 }
 
 public sealed class ElectricityDailyRecord
@@ -2032,7 +2065,7 @@ public sealed class ElectricityDailyRecord
     public double DailyCostRMB => CostRMB;
     public string FormattedDailyCost => $"{CostRMB:F2} 元";
     public string FormattedDailyKWh => RemainingKWh.HasValue ? $"{RemainingKWh.Value:F1} 度" : "--";
-    public DateTime LastUpdated { get; set; } = DateTime.Now;
+    public DateTime LastUpdated { get; set; } = CourseCalendarHelper.BeijingNow;
 }
 
 public sealed class GitHubReleaseInfo
@@ -2341,7 +2374,7 @@ public sealed class StudentPortraitEatData
     public StudentPortraitEatAverage Average { get; set; } = new();
     public List<StudentPortraitYearAverage> YearAverages { get; set; } = new();
     public int? EnrollmentYear { get; set; }
-    public DateTime LastSyncTime { get; set; } = DateTime.Now;
+    public DateTime LastSyncTime { get; set; } = CourseCalendarHelper.BeijingNow;
 
     // 学业学术
     public List<StudentPortraitGPAPoint>? GpaHistory { get; set; }

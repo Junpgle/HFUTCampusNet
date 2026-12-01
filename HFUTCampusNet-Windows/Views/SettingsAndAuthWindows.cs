@@ -2347,7 +2347,7 @@ public class CourseLoginWebWindow : Window
                             SemesterId = !string.IsNullOrEmpty(semId) ? semId : SettingsManager.Shared.CourseSemesterId,
                             SemesterName = CourseCalendarHelper.FormatSemesterName(sIdNum > 0 ? sIdNum : 354),
                             BizTypeId = !string.IsNullOrEmpty(bizId) ? bizId : SettingsManager.Shared.CourseBizTypeId,
-                            LastSyncTime = DateTime.Now,
+                            LastSyncTime = CourseCalendarHelper.BeijingNow,
                             Lessons = parsedDomLessons
                         };
                         CourseScheduleService.Shared.ApplyCustomSchedule(schedule);
@@ -3080,7 +3080,7 @@ public class CourseLoginWebWindow : Window
                                 SemesterId = SettingsManager.Shared.CourseSemesterId,
                                 SemesterName = "2026-2027学年 第一学期",
                                 BizTypeId = SettingsManager.Shared.CourseBizTypeId,
-                                LastSyncTime = DateTime.Now,
+                                LastSyncTime = CourseCalendarHelper.BeijingNow,
                                 Lessons = allParsedLessons
                             };
                             CourseScheduleService.Shared.ApplyCustomSchedule(schedule);

@@ -137,7 +137,7 @@ public sealed class CampusCardBillExportOptions
     public CampusCardBillFormat Format { get; set; } = CampusCardBillFormat.WeChatCsv;
     /// <summary>圈存充值是否计为「不计收支」（微信账单口径）；false 时计为收入。</summary>
     public bool TreatRechargeAsNeutral { get; set; } = true;
-    public DateTime ExportDate { get; set; } = DateTime.Now;
+    public DateTime ExportDate { get; set; } = CourseCalendarHelper.BeijingNow;
 }
 
 /// <summary>
@@ -189,7 +189,7 @@ public static class CampusCardBillExporter
         CampusCardBillFilter filter,
         DateTime? date = null)
     {
-        var stamp = (date ?? DateTime.Now).ToString(FilenameDateFormat, CultureInfo.InvariantCulture);
+        var stamp = (date ?? CourseCalendarHelper.BeijingNow).ToString(FilenameDateFormat, CultureInfo.InvariantCulture);
         var keyword = (filter.MerchantKeyword ?? string.Empty)
             .Trim()
             .Replace("/", "-")

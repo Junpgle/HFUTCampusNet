@@ -130,7 +130,7 @@ public sealed class LibraryBorrowManager
         lock (_lock)
         {
             Books = newBooks;
-            LastSyncTime = DateTime.Now;
+            LastSyncTime = CourseCalendarHelper.BeijingNow;
             SaveToStorage();
         }
         AppEvents.InvokeOnUI(() =>

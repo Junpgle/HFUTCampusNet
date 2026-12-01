@@ -208,7 +208,7 @@ public sealed class CourseScheduleService
                 SemesterId = !string.IsNullOrEmpty(semesterId) ? semesterId : SettingsManager.Shared.CourseSemesterId,
                 SemesterName = CourseCalendarHelper.FormatSemesterName(sIdNum > 0 ? sIdNum : 354),
                 BizTypeId = !string.IsNullOrEmpty(bizTypeId) ? bizTypeId : SettingsManager.Shared.CourseBizTypeId,
-                LastSyncTime = DateTime.Now,
+                LastSyncTime = CourseCalendarHelper.BeijingNow,
                 Lessons = parsedLessons
             };
 
@@ -457,7 +457,7 @@ public sealed class CourseScheduleService
                 SemesterId = semId,
                 SemesterName = CourseCalendarHelper.FormatSemesterName(sIdNum > 0 ? sIdNum : 354),
                 BizTypeId = bizId,
-                LastSyncTime = DateTime.Now,
+                LastSyncTime = CourseCalendarHelper.BeijingNow,
                 Lessons = lessons
             };
         }
@@ -802,8 +802,8 @@ public sealed class AcademicService
                     YearGpaRanks = rankPayload?.YearRanks.Count > 0
                         ? rankPayload.YearRanks
                         : (prevSnapshot?.YearGpaRanks ?? new()),
-                    LastGradesSyncTime = DateTime.Now,
-                    LastExamsSyncTime = DateTime.Now
+                    LastGradesSyncTime = CourseCalendarHelper.BeijingNow,
+                    LastExamsSyncTime = CourseCalendarHelper.BeijingNow
                 };
 
                 // 出分与新考试安排静默检测
@@ -1162,7 +1162,7 @@ public sealed class AcademicService
         SettingsManager.Shared.NotifiedExamIds = notified;
         SettingsManager.Shared.Save();
 
-        var now = DateTime.Now;
+        var now = CourseCalendarHelper.BeijingNow;
         var upcoming = newOnes
             .Where(e => !e.IsFinished(now))
             .OrderBy(e => e.ExamStartDate ?? DateTime.MaxValue)
@@ -1219,8 +1219,8 @@ public sealed class AcademicService
                 Textbooks = prevSnapshot?.Textbooks ?? new(),
                 Surveys = prevSnapshot?.Surveys ?? new(),
                 YearGpaRanks = prevSnapshot?.YearGpaRanks ?? new(),
-                LastGradesSyncTime = DateTime.Now,
-                LastExamsSyncTime = DateTime.Now
+                LastGradesSyncTime = CourseCalendarHelper.BeijingNow,
+                LastExamsSyncTime = CourseCalendarHelper.BeijingNow
             };
 
             CheckNewGradesNotification(newSnapshot.AllGrades);

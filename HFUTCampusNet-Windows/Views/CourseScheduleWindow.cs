@@ -478,9 +478,9 @@ public class CourseScheduleWindow : Window
         tableGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(timelineHeight) });
 
         var weekDates = GetDatesForWeek(schedule, _selectedWeek);
-        var today = DateTime.Today;
+        var today = CourseCalendarHelper.BeijingToday;
         int currentWeekday = TodayIsoWeekday();
-        int currentMinutes = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
+        int currentMinutes = CourseCalendarHelper.BeijingNow.Hour * 60 + CourseCalendarHelper.BeijingNow.Minute;
         int currentCalculatedWeek = schedule.CalculatedCurrentWeek();
         bool isViewingCurrentWeek = (_selectedWeek == currentCalculatedWeek);
 
@@ -1151,7 +1151,7 @@ public class CourseScheduleWindow : Window
 
     private static int TodayIsoWeekday()
     {
-        int dow = (int)DateTime.Today.DayOfWeek;
+        int dow = (int)CourseCalendarHelper.BeijingToday.DayOfWeek;
         return dow == 0 ? 7 : dow;
     }
 

@@ -467,7 +467,7 @@ public sealed class StudentPortraitEatService
         var result = new StudentPortraitEatData
         {
             EnrollmentYear = enrollmentYear,
-            LastSyncTime = DateTime.Now
+            LastSyncTime = CourseCalendarHelper.BeijingNow
         };
 
         string Str(JsonElement elem, string prop)
@@ -874,7 +874,7 @@ public sealed class StudentPortraitEatService
         var text = studentId?.Trim() ?? "";
         if (text.Length < 4) return null;
         if (!int.TryParse(text.Substring(0, 4), out var y)) return null;
-        return y >= 2000 && y <= DateTime.Now.Year ? y : null;
+        return y >= 2000 && y <= CourseCalendarHelper.BeijingNow.Year ? y : null;
     }
 
     private static int? EnrollmentYearFromJwt(string? jwt)

@@ -36,7 +36,7 @@ public static class CourseExamForecastService
             return new List<CourseExamForecast>();
 
         var exams = (officialExams ?? Enumerable.Empty<ExamItem>()).ToList();
-        var todayString = CourseCalendarHelper.DateString(now ?? DateTime.Now);
+        var todayString = CourseCalendarHelper.DateString(now ?? CourseCalendarHelper.BeijingNow);
 
         // 期中考试不抑制预测：只有正式期末（类型为空或非「期中」）才算已发布。
         var publishedFinals = exams.Where(exam =>
@@ -68,7 +68,7 @@ public static class CourseExamForecastService
             var daysUntilSecondNextMonday = 15 - CourseCalendarHelper.Weekday(last.Date);
             var predictedDate = last.Date.AddDays(daysUntilSecondNextMonday);
             if (predictedDate < DateTime.Today) continue;
-            if (predictedDate < (now ?? DateTime.Now).Date) continue;
+            if (predictedDate < (now ?? CourseCalendarHelper.BeijingNow).Date) continue;
 
             var course = last.Lesson;
             var alreadyPublished = publishedFinals.Any(exam =>
