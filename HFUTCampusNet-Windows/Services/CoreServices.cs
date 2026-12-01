@@ -304,7 +304,7 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var today = DateTime.Now.ToString("yyyy-MM-dd");
+                var today = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
                 return FlowRecords.FirstOrDefault(r => r.DateString == today)?.DeltaMB ?? 0.0;
             }
         }
@@ -316,7 +316,7 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var cutoff = DateTime.Now.Date.AddDays(-7).ToString("yyyy-MM-dd");
+                var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                 return FlowRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0).Sum(r => r.DeltaMB);
             }
         }
@@ -328,7 +328,7 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var cutoff = DateTime.Now.Date.AddDays(-7).ToString("yyyy-MM-dd");
+                var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                 var records = FlowRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0).ToList();
                 return records.Count > 0 ? records.Average(r => r.DeltaMB) : 0.0;
             }
@@ -341,7 +341,7 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var today = DateTime.Now.ToString("yyyy-MM-dd");
+                var today = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
                 return ElectricityRecords.FirstOrDefault(r => r.DateString == today)?.CostRMB ?? 0.0;
             }
         }
@@ -355,7 +355,7 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var cutoff = DateTime.Now.Date.AddDays(-7).ToString("yyyy-MM-dd");
+                var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                 var records = ElectricityRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0 && r.CostRMB > 0).ToList();
                 return records.Count > 0 ? records.Average(r => r.CostRMB) : 1.20;
             }
@@ -369,8 +369,15 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var prefix = DateTime.Now.ToString("yyyy-MM");
-                return FlowRecords.Where(r => r.DateString.StartsWith(prefix)).Sum(r => r.DeltaMB);
+                var today = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
+                var prefix = today.Substring(0, 7);
+                // LatestUsedMB 是门户的「本月累计」计数器，所以直接取本月最近一条记录即可。
+                // 早先用日增量求和，会在月中才开始监控时丢掉月初到首个采样点之间的用量。
+                return FlowRecords
+                    .Where(r => r.DateString.StartsWith(prefix, StringComparison.Ordinal)
+                        && string.CompareOrdinal(r.DateString, today) <= 0)
+                    .OrderByDescending(r => r.DateString)
+                    .FirstOrDefault()?.LatestUsedMB ?? 0.0;
             }
         }
     }
@@ -378,7 +385,7 @@ public sealed class CampusHistoryManager
     {
         get
         {
-            var now = DateTime.Now;
+            var now = CourseCalendarHelper.BeijingNow;
             var endOfDay = now.Date.AddDays(1);
             var diff = endOfDay - now;
             return $"距重置 {(int)diff.TotalHours}时{diff.Minutes}分";
@@ -388,7 +395,7 @@ public sealed class CampusHistoryManager
     {
         get
         {
-            var now = DateTime.Now;
+            var now = CourseCalendarHelper.BeijingNow;
             var firstOfNextMonth = new DateTime(now.Year, now.Month, 1).AddMonths(1);
             var days = (firstOfNextMonth - now.Date).Days;
             return $"距重置 {days} 天";
@@ -400,7 +407,9 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                return FlowRecords.LastOrDefault()?.BalanceRMB;
+                return FlowRecords
+                    .OrderByDescending(r => r.DateString, StringComparer.Ordinal)
+                    .FirstOrDefault()?.BalanceRMB;
             }
         }
     }
@@ -434,7 +443,7 @@ public sealed class CampusHistoryManager
     {
         lock (_lock)
         {
-            var cutoff = DateTime.Now.Date.AddDays(-days).ToString("yyyy-MM-dd");
+            var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             return FlowRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0)
                 .OrderBy(r => r.DateString)
                 .ToList();
@@ -445,7 +454,7 @@ public sealed class CampusHistoryManager
     {
         lock (_lock)
         {
-            var cutoff = DateTime.Now.Date.AddDays(-days).ToString("yyyy-MM-dd");
+            var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             return ElectricityRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0)
                 .OrderBy(r => r.DateString)
                 .ToList();
@@ -456,7 +465,8 @@ public sealed class CampusHistoryManager
     {
         lock (_lock)
         {
-            var today = DateTime.Now.ToString("yyyy-MM-dd");
+            var now = CourseCalendarHelper.BeijingNow;
+            var today = CourseCalendarHelper.DateString(now);
             var record = FlowRecords.FirstOrDefault(r => r.DateString == today);
             if (record == null)
             {
@@ -465,15 +475,17 @@ public sealed class CampusHistoryManager
                     DateString = today,
                     StartUsedMB = usedMB,
                     LatestUsedMB = usedMB,
-                    LastUpdated = DateTime.Now
+                    LastUpdated = now
                 };
                 FlowRecords.Add(record);
             }
             else
             {
-                if (usedMB < record.StartUsedMB) record.StartUsedMB = usedMB; // 新月重置
+                // 同一天内计数器倒退只可能是门户跨月重置或统计口径变更，
+                // 此时把基准一起下移，否则当天增量会被算成 0。
+                if (usedMB + 0.5 < record.StartUsedMB) record.StartUsedMB = usedMB;
                 record.LatestUsedMB = usedMB;
-                record.LastUpdated = DateTime.Now;
+                record.LastUpdated = now;
             }
             Save();
         }
@@ -484,26 +496,53 @@ public sealed class CampusHistoryManager
     {
         lock (_lock)
         {
-            var today = DateTime.Now.ToString("yyyy-MM-dd");
+            var now = CourseCalendarHelper.BeijingNow;
+            var today = CourseCalendarHelper.DateString(now);
+
+            // 上一条历史记录（用于判断今天是否发生了充值）
+            var previousRecord = ElectricityRecords
+                .Where(r => string.CompareOrdinal(r.DateString, today) < 0)
+                .OrderBy(r => r.DateString, StringComparer.Ordinal)
+                .LastOrDefault();
+
             var record = ElectricityRecords.FirstOrDefault(r => r.DateString == today);
             if (record == null)
             {
+                // 余额比上次低 → 只是正常消耗，把基准接到上次的余额上，
+                // 这样跨零点的消耗不会丢；余额变高 → 说明充过值，从新余额重新起算。
+                var startBalanceRMB = previousRecord != null && balanceRMB <= previousRecord.LatestBalanceRMB
+                    ? previousRecord.LatestBalanceRMB
+                    : balanceRMB;
                 record = new ElectricityDailyRecord
                 {
                     DateString = today,
-                    StartBalanceRMB = balanceRMB,
+                    StartBalanceRMB = startBalanceRMB,
                     LatestBalanceRMB = balanceRMB,
                     RemainingKWh = remainingKWh,
-                    LastUpdated = DateTime.Now
+                    LastUpdated = now
                 };
                 ElectricityRecords.Add(record);
             }
             else
             {
-                if (balanceRMB > record.StartBalanceRMB) record.StartBalanceRMB = balanceRMB; // 充值后调整基准
+                var accumulatedCostRMB = record.CostRMB;
+                if (balanceRMB > record.LatestBalanceRMB + 0.05)
+                {
+                    // 当天充值：把基准抬到「新余额 + 已累计花费」，已花掉的钱不会被抹掉
+                    record.StartBalanceRMB = balanceRMB + accumulatedCostRMB;
+                }
+                else if (previousRecord != null
+                         && balanceRMB <= previousRecord.LatestBalanceRMB
+                         && record.StartBalanceRMB <= previousRecord.LatestBalanceRMB + 0.05)
+                {
+                    // 当天首次采样晚于零点：以昨天余额为基准，补上跨零点的消耗。
+                    // 若今天已经因充值抬高过基准（Start > 昨天余额），这里必须跳过，
+                    // 否则充值后再消费到低于昨天余额时，当天花费会被算少。
+                    record.StartBalanceRMB = previousRecord.LatestBalanceRMB;
+                }
                 record.LatestBalanceRMB = balanceRMB;
                 record.RemainingKWh = remainingKWh;
-                record.LastUpdated = DateTime.Now;
+                record.LastUpdated = now;
             }
             Save();
         }
@@ -981,6 +1020,12 @@ public sealed class CampusNetworkClient
     /// </summary>
     private bool _offlineWasSessionKick;
 
+    /// <summary>
+    /// 当前界面上「已用/可用流量」所属的月份键（yyyyMM）。跨月时门户计数器归零，
+    /// 需要先把界面清成占位符再填新值，否则月初会短暂显示上个月的整月用量。
+    /// </summary>
+    private int _lastFlowSampleMonthKey = CourseCalendarHelper.BeijingNow.Year * 100 + CourseCalendarHelper.BeijingNow.Month;
+
     private CampusNetworkClient()
     {
         var handler = new HttpClientHandler
@@ -1133,7 +1178,7 @@ public sealed class CampusNetworkClient
         _consecutiveReconnectFailures = 0;
         LatestData.IsLoggedIn = false;
         LatestData.ErrorMessage = IsManualLogout ? "已手动注销校园网" : reason;
-        LatestData.LastUpdated = DateTime.Now;
+        LatestData.LastUpdated = CourseCalendarHelper.BeijingNow;
         if (wasOnline) NetLog($"网络断开：{reason}");
         RescheduleHeartbeat();
         AppEvents.RaiseNetworkDataUpdated();
@@ -1154,7 +1199,7 @@ public sealed class CampusNetworkClient
                 var lines = File.ReadAllLines(path);
                 File.WriteAllLines(path, lines.Skip(lines.Length / 2), Encoding.UTF8);
             }
-            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}", Encoding.UTF8);
+            File.AppendAllText(path, $"{CourseCalendarHelper.BeijingNow:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}", Encoding.UTF8);
         }
         catch { }
     }
@@ -1234,8 +1279,12 @@ public sealed class CampusNetworkClient
                     }
 
                     LatestData.IsLoggedIn = true;
+                    var portalNow = CourseCalendarHelper.BeijingNow;
                     if (flowMB > 0)
                     {
+                        // 跨月时网关计数器归零，若不先清屏，「flowMB 变小就不覆盖」的
+                        // 单调保护会让界面一直挂着上个月的整月用量。
+                        EnsureFlowMonthCurrent(portalNow, "网关");
                         var curMB = LatestData.UsedMB ?? 0.0;
                         if (curMB == 0 || flowMB >= curMB)
                         {
@@ -1253,7 +1302,7 @@ public sealed class CampusNetworkClient
                     {
                         LatestData.AvailableFlow = $"{Math.Max(0, 200.0 * 1024.0 - flowMB):F0} M";
                     }
-                    LatestData.LastUpdated = DateTime.Now;
+                    LatestData.LastUpdated = portalNow;
                     LatestData.ErrorMessage = null;
                     _consecutiveReconnectFailures = 0;
                     _fastProbeRetries = 0;
@@ -1327,7 +1376,7 @@ public sealed class CampusNetworkClient
                             {
                                 LatestData.IsLoggedIn = true;
                                 LatestData.ErrorMessage = null;
-                                LatestData.LastUpdated = DateTime.Now;
+                                LatestData.LastUpdated = CourseCalendarHelper.BeijingNow;
                                 _lastDashboardPoll = DateTime.MinValue;
                                 _consecutiveReconnectFailures = 0;
                                 _fastProbeRetries = 0;
@@ -1388,6 +1437,8 @@ public sealed class CampusNetworkClient
                             {
                                 // 惠新返回的同样是计费计数器，统一换算成实际流量
                                 var hxFlow = CampusNetworkData.ActualTrafficFlow(hxFlowRaw) ?? hxFlowRaw;
+                                var hxNow = CourseCalendarHelper.BeijingNow;
+                                EnsureFlowMonthCurrent(hxNow, "慧新易校");
                                 LatestData.IsLoggedIn = false;
                                 if (!string.IsNullOrEmpty(hxFlow) &&
                                     (string.IsNullOrWhiteSpace(LatestData.UsedFlow) || LatestData.UsedFlow == "-- M"))
@@ -1400,7 +1451,7 @@ public sealed class CampusNetworkClient
                                     LatestData.Balance = hxBalance;
                                 }
                                 LatestData.ErrorMessage = "未处于校园网Wi-Fi (已同步慧新易校数据)";
-                                LatestData.LastUpdated = DateTime.Now;
+                                LatestData.LastUpdated = hxNow;
 
                                 if (!string.IsNullOrEmpty(hxFlow))
                                 {
@@ -1667,8 +1718,9 @@ public sealed class CampusNetworkClient
     /// <summary>
     /// 静默后台登录校园网自服务系统 (xywzz.hfut.edu.cn:8443) 并抓取流量
     /// </summary>
-    public async Task<(bool Success, string Message)> SilentLoginSelfServiceAndFetchAsync()
+    public async Task<(bool Success, string Message)> SilentLoginSelfServiceAndFetchAsync(DateTime? observedAt = null)
     {
+        var requestAt = observedAt ?? CourseCalendarHelper.BeijingNow;
         var username = SettingsManager.Shared.PortalUsername?.Trim();
         var password = SettingsManager.Shared.PortalPassword?.Trim();
         if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password))
@@ -1752,7 +1804,7 @@ public sealed class CampusNetworkClient
 
             if (step3Html.Contains("可用流量") || step3Html.Contains("已用流量"))
             {
-                ApplyParsedDashboardHTML(step3Html);
+                ApplyParsedDashboardHTML(step3Html, requestAt);
                 return (true, "自服务系统登录成功");
             }
 
@@ -1773,6 +1825,7 @@ public sealed class CampusNetworkClient
     /// </summary>
     public async Task<bool> FetchDashboardDataAsync()
     {
+        var requestAt = CourseCalendarHelper.BeijingNow;
         var cookie = SettingsManager.Shared.SessionCookie?.Trim();
         if (string.IsNullOrEmpty(cookie))
         {
@@ -1806,7 +1859,7 @@ public sealed class CampusNetworkClient
                 return ok;
             }
 
-            return ApplyParsedDashboardHTML(html);
+            return ApplyParsedDashboardHTML(html, requestAt);
         }
         catch
         {
@@ -1898,7 +1951,7 @@ public sealed class CampusNetworkClient
         // 后续一旦重新在线也不该报“已自动重连”（用户自己知道下线了）。
         LatestData.IsLoggedIn = false;
         LatestData.ErrorMessage = "已手动注销校园网";
-        LatestData.LastUpdated = DateTime.Now;
+        LatestData.LastUpdated = CourseCalendarHelper.BeijingNow;
         _wasOffline = false;
         _offlineSince = DateTime.MinValue;
         _offlineWasSessionKick = false;
@@ -1953,7 +2006,23 @@ public sealed class CampusNetworkClient
         FetchData();
     }
 
-    public bool ApplyParsedDashboardHTML(string html)
+    /// <summary>
+    /// 跨月时把界面上的流量清成占位符（门户累计计数器在月初归零），
+    /// 避免月初短暂显示上个月的整月用量。返回是否发生了跨月重置。
+    /// </summary>
+    private bool EnsureFlowMonthCurrent(DateTime now, string source)
+    {
+        var monthKey = now.Year * 100 + now.Month;
+        if (_lastFlowSampleMonthKey == monthKey) return false;
+        _lastFlowSampleMonthKey = monthKey;
+        LatestData.UsedFlow = "-- M";
+        LatestData.AvailableFlow = "-- M";
+        NetLog($"进入新的计费月份 {now:yyyy-MM}，已重置流量显示（{source}）");
+        return true;
+    }
+
+    /// <param name="observedAt">发起请求的时刻。请求与响应跨越月份时，拿回来的累计流量属于上个月，不能当作本月数据。</param>
+    public bool ApplyParsedDashboardHTML(string html, DateTime? observedAt = null)
     {
         var parsed = ParseDashboardHTML(html);
         if (parsed == null) return false;
@@ -1961,6 +2030,22 @@ public sealed class CampusNetworkClient
         // 自助服务给的是计费计数器 (上行+下行)/2，界面统一换算成实际流量
         var actualUsed = CampusNetworkData.ActualTrafficFlow(parsed.UsedFlow) ?? parsed.UsedFlow;
         var actualAvailable = CampusNetworkData.ActualTrafficFlow(parsed.AvailableFlow) ?? parsed.AvailableFlow;
+
+        var requestAt = observedAt ?? CourseCalendarHelper.BeijingNow;
+        var responseAt = CourseCalendarHelper.BeijingNow;
+        // 请求在 23:59:59 发出、响应在 00:00:01 到达时，计数器已按新月归零，
+        // 但数值是上月的整月累计；这种响应只取余额，流量等下一轮再刷。
+        var crossMonth = requestAt.Year != responseAt.Year || requestAt.Month != responseAt.Month;
+        if (crossMonth)
+        {
+            NetLog($"跨月响应已丢弃流量字段：请求 {requestAt:yyyy-MM-dd HH:mm:ss} → 响应 {responseAt:yyyy-MM-dd HH:mm:ss}");
+            actualUsed = null;
+            actualAvailable = null;
+        }
+        else
+        {
+            EnsureFlowMonthCurrent(responseAt, "仪表盘");
+        }
 
         bool hasRealData = false;
         if (!string.IsNullOrEmpty(actualUsed) && actualUsed != "-- M")
@@ -1986,7 +2071,7 @@ public sealed class CampusNetworkClient
         if (!hasRealData) return false;
 
         LatestData.IsLoggedIn = true;
-        LatestData.LastUpdated = DateTime.Now;
+        LatestData.LastUpdated = responseAt;
         LatestData.ErrorMessage = null;
         AppEvents.RaiseNetworkDataUpdated();
 
@@ -2012,6 +2097,10 @@ public sealed class CampusNetworkClient
         var actualUsed = CampusNetworkData.ActualTrafficFlow(usedFlow) ?? usedFlow;
         var actualAvail = CampusNetworkData.ActualTrafficFlow(availFlow) ?? availFlow;
 
+        // 暖色/抓包路径拿到的也可能是跨月之前抓的页面，同样要按月归属
+        var now = CourseCalendarHelper.BeijingNow;
+        EnsureFlowMonthCurrent(now, "显式数据");
+
         bool hasRealData = false;
         if (!string.IsNullOrWhiteSpace(actualUsed) && actualUsed != "-- M")
         {
@@ -2036,7 +2125,7 @@ public sealed class CampusNetworkClient
         if (!hasRealData) return false;
 
         LatestData.IsLoggedIn = true;
-        LatestData.LastUpdated = DateTime.Now;
+        LatestData.LastUpdated = now;
         LatestData.ErrorMessage = null;
         AppEvents.RaiseNetworkDataUpdated();
 
@@ -2131,7 +2220,7 @@ public sealed class CampusNetworkClient
                 AvailableFlow = availFlow ?? "-- M",
                 FlowProtection = protection ?? "--",
                 Balance = balance ?? "-- 元",
-                LastUpdated = DateTime.Now
+                LastUpdated = CourseCalendarHelper.BeijingNow
             };
         }
 
