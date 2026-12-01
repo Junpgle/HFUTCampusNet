@@ -112,12 +112,12 @@ public sealed class EmptyClassroomService
         _timer = null;
     }
 
-    public static string TodayDateString() => DateTime.Now.ToString("yyyy-MM-dd");
-    public static string TomorrowDateString() => DateTime.Now.AddDays(1).ToString("yyyy-MM-dd");
+    public static string TodayDateString() => CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
+    public static string TomorrowDateString() => CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow.AddDays(1));
 
     public static int CurrentMinutesOfDay(DateTime? dt = null)
     {
-        var now = dt ?? DateTime.Now;
+        var now = CourseCalendarHelper.ToBeijingTime(dt ?? CourseCalendarHelper.BeijingNow);
         return now.Hour * 60 + now.Minute;
     }
 
@@ -689,14 +689,21 @@ public sealed class EmptyClassroomService
 
                 foreach (var campusId in campusesToSync)
                 {
+                    // 先记下「拉取之前」的完整性状态：FetchCampusRoomsAsync 一进来就会把它重置为 false，
+                    // 之后就没法判断旧缓存到底可不可信了。
+                    var todayKey = $"{campusId}|{today}";
+                    var tomorrowKey = $"{campusId}|{tomorrow}";
+                    bool todayWasComplete = _campusSnapshotCompleteness.TryGetValue(todayKey, out var tc) && tc;
+                    bool tomorrowWasComplete = _campusSnapshotCompleteness.TryGetValue(tomorrowKey, out var mc) && mc;
+
                     // 并发拉取当前校区的今日与明日数据
                     var todayTask = FetchCampusRoomsAsync(campusId, today, forceRefresh);
                     var tomorrowTask = FetchCampusRoomsAsync(campusId, tomorrow, forceRefresh);
 
                     await Task.WhenAll(todayTask, tomorrowTask);
 
-                    AddSnapshotOrKeepCache(campusId, today, await todayTask, allResults);
-                    AddSnapshotOrKeepCache(campusId, tomorrow, await tomorrowTask, allResults);
+                    AddSnapshotOrKeepCache(campusId, today, await todayTask, allResults, todayWasComplete);
+                    AddSnapshotOrKeepCache(campusId, tomorrow, await tomorrowTask, allResults, tomorrowWasComplete);
                 }
 
                 if (allResults.Count > 0)
@@ -705,7 +712,7 @@ public sealed class EmptyClassroomService
                     var merged = CachedRooms.Where(r => !campusesToSync.Contains(r.CampusId)).ToList();
                     merged.AddRange(allResults);
                     CachedRooms = merged;
-                    LastSyncTime = DateTime.Now;
+                    LastSyncTime = CourseCalendarHelper.BeijingNow;
                     SaveCache();
                     AppEvents.RaiseEmptyClassroomUpdated();
                     var incompleteCount = campusesToSync.Sum(campusId =>
@@ -719,7 +726,7 @@ public sealed class EmptyClassroomService
 
                 if (CachedRooms.Count > 0)
                 {
-                    LastSyncTime = DateTime.Now;
+                    LastSyncTime = CourseCalendarHelper.BeijingNow;
                     callback?.Invoke(true, LastAuthError == null
                         ? "已加载本地缓存数据"
                         : $"已加载本地缓存数据（{LastAuthError}）");
@@ -734,7 +741,7 @@ public sealed class EmptyClassroomService
                     fallback.AddRange(GenerateDefaultClassroomCatalog(c, tomorrow));
                 }
                 CachedRooms = fallback;
-                LastSyncTime = DateTime.Now;
+                LastSyncTime = CourseCalendarHelper.BeijingNow;
                 SaveCache();
                 AppEvents.RaiseEmptyClassroomUpdated();
                 callback?.Invoke(false, LastAuthError ?? "未从教务获取到排课，已加载基础教室列表");
@@ -752,15 +759,29 @@ public sealed class EmptyClassroomService
         });
     }
 
-    private void AddSnapshotOrKeepCache(int campusId, string dateString, List<ClassroomOccupationItem> fetched, List<ClassroomOccupationItem> destination)
+    private void AddSnapshotOrKeepCache(int campusId, string dateString, List<ClassroomOccupationItem> fetched,
+        List<ClassroomOccupationItem> destination, bool cachedWasComplete)
     {
-        if (IsCampusSnapshotComplete(campusId, dateString) || !CachedRooms.Any(room => room.CampusId == campusId && room.DateString == dateString))
+        // 新快照完整 → 直接采用；新快照不完整 → 只有「从来没有过这份缓存」时才勉强用。
+        // cached.Count == 0 也可能意味着「上次确实是完整拉取、该校该日就是没有可查教室」，
+        // 这种已知完整的空快照不能被一次残缺分页覆盖成“有教室但数据不全”。
+        if (IsCampusSnapshotComplete(campusId, dateString) || (fetched.Count == 0 && cachedWasComplete))
         {
             destination.AddRange(fetched);
             return;
         }
 
-        destination.AddRange(CachedRooms.Where(room => room.CampusId == campusId && room.DateString == dateString));
+        var cachedForSlot = CachedRooms
+            .Where(room => room.CampusId == campusId && room.DateString == dateString)
+            .ToList();
+
+        if (cachedForSlot.Count == 0)
+        {
+            destination.AddRange(fetched);
+            return;
+        }
+
+        destination.AddRange(cachedForSlot);
     }
 
     public async Task<List<ClassroomOccupationItem>> FetchCampusRoomsAsync(int campusId, string dateStr, bool forceRefresh = false)
@@ -768,6 +789,11 @@ public sealed class EmptyClassroomService
         const int pageSize = 350;
         const int maxPages = 50;
         var cacheKey = $"{campusId}|{dateStr}";
+        // 记住上一次的完整性判定：本轮如果完全没拿到数据（鉴权失败/网络错误），
+        // 不能把已知完整的缓存降级成“不完整”，否则食堂拥挤估算会无故消失。
+        bool? previousCompleteness = _campusSnapshotCompleteness.TryGetValue(cacheKey, out var prevComplete)
+            ? prevComplete
+            : null;
         _campusSnapshotCompleteness[cacheKey] = false;
         var rooms = new List<ClassroomOccupationItem>();
         var seenRoomIds = new HashSet<int>();
@@ -807,7 +833,8 @@ public sealed class EmptyClassroomService
             if (freshRooms.Count == 0 || page == maxPages) break;
         }
 
-        _campusSnapshotCompleteness[cacheKey] = isComplete;
+        // 本轮一条都没拉到 → 保留上一次的判定；拿到了但不完整 → 如实标为不完整
+        _campusSnapshotCompleteness[cacheKey] = isComplete || (rooms.Count == 0 && previousCompleteness == true);
 
         // 楼栋排序：先按校区主力教学楼权重（翠一教→翠二教→…→翠十二教），再按楼层与房间号自然顺序
         var campus = (StudyCampus)campusId;
@@ -864,7 +891,15 @@ public sealed class EmptyClassroomService
 
             foreach (var item in roomList.EnumerateArray())
             {
-                var rid = item.TryGetProperty("id", out var idProp) ? idProp.GetInt32() : 0;
+                // 无效记录直接丢弃：缺 id、id 非数字、id <= 0 的条目一旦入库，
+                // 会以 RoomId=0 混进缓存（去重后只留一条），并在界面上显示成"幽灵教室"
+                if (item.ValueKind != JsonValueKind.Object ||
+                    !item.TryGetProperty("id", out var idProp) ||
+                    idProp.ValueKind != JsonValueKind.Number ||
+                    !idProp.TryGetInt32(out var rid) || rid <= 0)
+                {
+                    continue;
+                }
                 var rname = item.TryGetProperty("nameZh", out var nzProp) ? nzProp.GetString() ?? "" : "";
                 var code = item.TryGetProperty("code", out var cProp) ? cProp.GetString() ?? "" : "";
                 var buildingId = item.TryGetProperty("buildingId", out var bIdProp) && bIdProp.ValueKind == JsonValueKind.Number ? bIdProp.GetInt32() : 0;
@@ -929,6 +964,13 @@ public sealed class EmptyClassroomService
                     DateString = dateStr,
                     Occupations = occupations
                 });
+            }
+
+            // 整页解析不出任何有效教室：说明接口返回的是错误占位结构而不是真实分页，
+            // 按失败处理（返回 null 让上层重试/保留旧缓存），不能当成“最后一页”标记为完整。
+            if (list.Count == 0 && roomList.GetArrayLength() > 0)
+            {
+                return null;
             }
 
             // 排序：先按教学楼，再按楼层，再按房间号
@@ -1148,7 +1190,7 @@ public sealed class EmptyClassroomService
                 SemesterName = SemesterTitle(semesterId),
                 BizTypeId = "room",
                 RoomName = !string.IsNullOrWhiteSpace(roomName) ? roomName : $"教室 {roomId}",
-                LastSyncTime = DateTime.Now,
+                LastSyncTime = CourseCalendarHelper.BeijingNow,
                 Lessons = lessons
             };
         }
@@ -1272,11 +1314,18 @@ public sealed class EmptyClassroomService
     /// </summary>
     private sealed class RoomsCacheEnvelope
     {
-        public const int CurrentVersion = 1;
+        public const int CurrentVersion = 2;
 
         public int Version { get; set; } = CurrentVersion;
-        public DateTime SavedAt { get; set; } = DateTime.Now;
+        public DateTime SavedAt { get; set; } = CourseCalendarHelper.BeijingNow;
         public List<ClassroomOccupationItem> Rooms { get; set; } = new();
+
+        /// <summary>
+        /// 每个校区/日期分页拉取是否完整（键 "campusId|yyyy-MM-dd"）。
+        /// 必须随缓存一起持久化：否则重启后完整性标记全部丢失，界面会把一份完整快照
+        /// 误判成「分页数据未完整」，食堂拥挤估算直接不可用。
+        /// </summary>
+        public Dictionary<string, bool> SnapshotCompleteness { get; set; } = new();
     }
 
     /// <summary>
@@ -1305,8 +1354,9 @@ public sealed class EmptyClassroomService
             var envelope = new RoomsCacheEnvelope
             {
                 Version = RoomsCacheEnvelope.CurrentVersion,
-                SavedAt = DateTime.Now,
-                Rooms = rooms
+                SavedAt = CourseCalendarHelper.BeijingNow,
+                Rooms = rooms,
+                SnapshotCompleteness = _campusSnapshotCompleteness.ToDictionary(kv => kv.Key, kv => kv.Value)
             };
             var json = JsonSerializer.Serialize(envelope, new JsonSerializerOptions { WriteIndented = true });
             AtomicFile.WriteAllText(_cacheFile, json, Encoding.UTF8);
@@ -1359,10 +1409,18 @@ public sealed class EmptyClassroomService
                          TryGetPropertyIgnoreCase(doc.RootElement, "version", out var verElem))
                 {
                     int ver = verElem.ValueKind == JsonValueKind.Number ? verElem.GetInt32() : 0;
-                    if (ver == RoomsCacheEnvelope.CurrentVersion)
+                    // v1 只有 Rooms，没有完整性标记；按“未知”读入即可，不必丢弃整份缓存
+                    if (ver >= 1 && ver <= RoomsCacheEnvelope.CurrentVersion)
                     {
                         var envelope = JsonSerializer.Deserialize<RoomsCacheEnvelope>(json);
                         rooms = envelope?.Rooms;
+                        if (envelope?.SnapshotCompleteness != null)
+                        {
+                            foreach (var kv in envelope.SnapshotCompleteness)
+                            {
+                                _campusSnapshotCompleteness[kv.Key] = kv.Value;
+                            }
+                        }
                     }
                 }
             }
