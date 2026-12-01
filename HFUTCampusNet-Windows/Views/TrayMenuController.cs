@@ -1060,11 +1060,35 @@ public sealed class TrayMenuController : IDisposable
         openCardStats.Click += (_, _) => HistoryStatsWindow.Shared.ShowWindow(2);
         rootItem.Items.Add(openCardStats);
 
+        // 与 macOS 一致：账单导出除了统计窗口的「导出账单」按钮，托盘里也放一个直达入口，
+        // 否则要先切到一卡通标签页才看得到按钮，很容易以为没有这个功能
+        var exportBill = CreateStyledMenuItem("📤 导出账单 (CSV / JSON)...", null);
+        exportBill.Click += (_, _) => OnExportCardBillFromTray();
+        rootItem.Items.Add(exportBill);
+
         var refreshCard = CreateStyledMenuItem("🔄 立即刷新一卡通数据", null);
         refreshCard.Click += (_, _) => CampusCardService.Shared.FetchData();
         rootItem.Items.Add(refreshCard);
 
         return rootItem;
+    }
+
+    /// <summary>托盘直达账单导出：不需要先切到一卡通标签页。</summary>
+    private void OnExportCardBillFromTray()
+    {
+        var card = CampusCardService.Shared.LatestData;
+        var transactions = card?.Transactions;
+        if (transactions == null || transactions.Count == 0)
+        {
+            MessageBox.Show(
+                "暂无可导出的一卡通流水。请先点「立即刷新一卡通数据」拉取最新账单。",
+                "导出账单", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        // 统计窗口没打开时不能拿它当 Owner（WPF 要求 Owner 必须是已显示的窗口）
+        var owner = HistoryStatsWindow.Shared.IsVisible ? HistoryStatsWindow.Shared : null;
+        new CampusCardExportDialog(owner, transactions, card).Show();
     }
 
     private MenuItem BuildCourseMenuItem()

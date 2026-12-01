@@ -27,7 +27,7 @@ public sealed class CampusCardExportDialog
     private readonly CheckBox _neutralCheck = new();
     private readonly TextBlock _summaryText = new();
 
-    public CampusCardExportDialog(Window owner, IReadOnlyList<CampusCardTransaction> transactions, CampusCardData? cardData)
+    public CampusCardExportDialog(Window? owner, IReadOnlyList<CampusCardTransaction> transactions, CampusCardData? cardData)
     {
         _transactions = transactions;
         _cardData = cardData;
@@ -37,7 +37,10 @@ public sealed class CampusCardExportDialog
             Title = "导出一卡通账单",
             Width = 470,
             Height = 470,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            // 从托盘直接打开时没有 Owner，居中到屏幕，否则 WPF 会把它甩到左上角
+            WindowStartupLocation = owner != null
+                ? WindowStartupLocation.CenterOwner
+                : WindowStartupLocation.CenterScreen,
             Owner = owner,
             ResizeMode = ResizeMode.NoResize,
             Background = ThemeManager.Shared.WindowBackground,
