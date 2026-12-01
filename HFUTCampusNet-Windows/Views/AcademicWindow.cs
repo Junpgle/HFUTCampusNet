@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -34,10 +34,6 @@ public sealed class AcademicWindow : Window
     private readonly TextBlock[] _cardSubs = new TextBlock[4];
 
     private readonly DataGrid _dataGrid;
-    private readonly Grid _examListsGrid;
-    private readonly Grid _forecastPanel;
-    private readonly TextBlock _forecastSectionTitle;
-    private readonly DataGrid _forecastDataGrid;
 
     private AcademicWindow()
     {
@@ -123,18 +119,30 @@ public sealed class AcademicWindow : Window
         Grid.SetColumn(leftTools, 0);
         topBar.Children.Add(leftTools);
 
+        var rightPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+        var calButton = CreateActionButton("官方校历 ↗", () =>
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(CampusCalendarService.CalendarURL()) { UseShellExecute = true });
+            }
+            catch { }
+        });
+        calButton.Width = 90;
+        calButton.Height = 30;
+        calButton.Margin = new Thickness(0, 0, 8, 0);
+        rightPanel.Children.Add(calButton);
+
         _syncButton = CreateActionButton("立即同步", () =>
         {
-            if (_isSyncing) return;
             _isSyncing = true;
-            _syncButton.IsEnabled = false;
             ReloadUI();
             AcademicService.Shared.SyncAll(silent: false, ok =>
             {
                 AppEvents.InvokeOnUI(() =>
                 {
                     _isSyncing = false;
-                    _syncButton.IsEnabled = true;
                     ReloadUI();
                     if (!ok && (AcademicService.Shared.LatestData == null || AcademicService.Shared.LatestData.AllGrades.Count == 0))
                     {
@@ -153,8 +161,10 @@ public sealed class AcademicWindow : Window
         });
         _syncButton.Width = 95;
         _syncButton.Height = 30;
-        Grid.SetColumn(_syncButton, 1);
-        topBar.Children.Add(_syncButton);
+        rightPanel.Children.Add(_syncButton);
+
+        Grid.SetColumn(rightPanel, 1);
+        topBar.Children.Add(rightPanel);
 
         Grid.SetRow(topBar, 0);
         root.Children.Add(topBar);
@@ -219,7 +229,7 @@ public sealed class AcademicWindow : Window
         Grid.SetRow(sectionHeader, 2);
         root.Children.Add(sectionHeader);
 
-        // Exam list area: official schedule above, estimate below. Other modes use the full area.
+        // DataGrid
         _dataGrid = new DataGrid
         {
             AutoGenerateColumns = false,
@@ -232,50 +242,8 @@ public sealed class AcademicWindow : Window
             BorderBrush = ThemeManager.Shared.TableGridLineBrush,
             BorderThickness = new Thickness(1)
         };
-
-        _examListsGrid = new Grid();
-        _examListsGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(2, GridUnitType.Star) });
-        _examListsGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        Grid.SetRow(_dataGrid, 0);
-        Grid.SetRowSpan(_dataGrid, 2);
-        _examListsGrid.Children.Add(_dataGrid);
-
-        _forecastPanel = new Grid { Visibility = Visibility.Collapsed };
-        _forecastPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        _forecastPanel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        _forecastSectionTitle = new TextBlock
-        {
-            Text = "期末考试预测",
-            FontSize = 11.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = ThemeManager.Shared.TextSecondary,
-            Margin = new Thickness(0, 2, 0, 5)
-        };
-        Grid.SetRow(_forecastSectionTitle, 0);
-        _forecastPanel.Children.Add(_forecastSectionTitle);
-
-        _forecastDataGrid = new DataGrid
-        {
-            AutoGenerateColumns = false,
-            IsReadOnly = true,
-            GridLinesVisibility = DataGridGridLinesVisibility.Horizontal,
-            HeadersVisibility = DataGridHeadersVisibility.Column,
-            RowHeaderWidth = 0,
-            FontSize = 12,
-            RowHeight = 25,
-            BorderBrush = ThemeManager.Shared.TableGridLineBrush,
-            BorderThickness = new Thickness(1)
-        };
-        _forecastDataGrid.Columns.Add(new DataGridTextColumn { Header = "课程", Binding = new System.Windows.Data.Binding("CourseName"), Width = 240 });
-        _forecastDataGrid.Columns.Add(new DataGridTextColumn { Header = "预计日期", Binding = new System.Windows.Data.Binding("PredictedDateDisplayText"), Width = 190 });
-        _forecastDataGrid.Columns.Add(new DataGridTextColumn { Header = "推算依据", Binding = new System.Windows.Data.Binding("BasisDisplayText"), Width = new DataGridLength(1, GridUnitType.Star) });
-        Grid.SetRow(_forecastDataGrid, 1);
-        _forecastPanel.Children.Add(_forecastDataGrid);
-        Grid.SetRow(_forecastPanel, 1);
-        _examListsGrid.Children.Add(_forecastPanel);
-
-        Grid.SetRow(_examListsGrid, 3);
-        root.Children.Add(_examListsGrid);
+        Grid.SetRow(_dataGrid, 3);
+        root.Children.Add(_dataGrid);
 
         Content = root;
 
@@ -290,7 +258,6 @@ public sealed class AcademicWindow : Window
         ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(ApplyTheme);
 
         AppEvents.AcademicDataUpdated += () => AppEvents.InvokeOnUI(ReloadUI);
-        AppEvents.CourseScheduleUpdated += () => AppEvents.InvokeOnUI(ReloadUI);
         ReloadUI();
     }
 
@@ -410,18 +377,7 @@ public sealed class AcademicWindow : Window
             _dataGrid.VerticalGridLinesBrush = ThemeManager.Shared.TableGridLineBrush;
             _dataGrid.Foreground = ThemeManager.Shared.TextPrimary;
             _dataGrid.BorderBrush = ThemeManager.Shared.TableGridLineBrush;
-        }
-        if (_forecastDataGrid != null)
-        {
-            ThemeManager.Shared.ApplyDataGridTheme(_forecastDataGrid);
-            _forecastDataGrid.Background = ThemeManager.Shared.TableBackground;
-            _forecastDataGrid.RowBackground = ThemeManager.Shared.TableBackground;
-            _forecastDataGrid.AlternatingRowBackground = ThemeManager.Shared.TableAlternatingBackground;
-            _forecastDataGrid.HorizontalGridLinesBrush = ThemeManager.Shared.TableGridLineBrush;
-            _forecastDataGrid.VerticalGridLinesBrush = ThemeManager.Shared.TableGridLineBrush;
-            _forecastDataGrid.Foreground = ThemeManager.Shared.TextPrimary;
-            _forecastDataGrid.BorderBrush = ThemeManager.Shared.TableGridLineBrush;
-            _forecastSectionTitle.Foreground = ThemeManager.Shared.TextSecondary;
+
         }
     }
 
@@ -470,10 +426,6 @@ public sealed class AcademicWindow : Window
         }
         UpdateSyncStatus(snap);
         _dataGrid.Columns.Clear();
-        bool showForecasts = _currentMode == 1;
-        _forecastPanel.Visibility = showForecasts ? Visibility.Visible : Visibility.Collapsed;
-        Grid.SetRow(_dataGrid, 0);
-        Grid.SetRowSpan(_dataGrid, showForecasts ? 1 : 2);
 
         switch (_currentMode)
         {
@@ -484,11 +436,20 @@ public sealed class AcademicWindow : Window
                 if (isAllTerms && snap != null)
                 {
                     var allGrades = snap.AllGrades;
-                    _sectionTitleLabel.Text = $"全部学期成绩单（共 {allGrades.Count} 门课程）";
+                    var rankScopeNote = "注：单科排名仅含85分/良及以上";
+                    var latestYearRank = snap.YearGpaRanks
+                        .OrderByDescending(r => r.AcademicYear, StringComparer.Ordinal)
+                        .FirstOrDefault();
+                    _sectionTitleLabel.Text = latestYearRank != null
+                        ? $"全部学期成绩单（共 {allGrades.Count} 门 · {latestYearRank.AcademicYear} 学年专业第 {latestYearRank.MajorRank} 名 · {rankScopeNote}）"
+                        : $"全部学期成绩单（共 {allGrades.Count} 门课程 · {rankScopeNote}）";
                     var overallGpa = snap.OverallWeightedGPA.HasValue ? $"{snap.OverallWeightedGPA.Value:F2} / 4.3" : "--";
                     var overallScore = snap.OverallWeightedAverageScore.HasValue ? $"{snap.OverallWeightedAverageScore.Value:F2} 分" : "--";
                     int passCount = allGrades.Count(g => g.Passed);
-                    SetCard(0, "全学程加权 GPA", overallGpa, "全部已修读计点课程加权", Brushes.DodgerBlue);
+                    var gpaSubtitle = latestYearRank != null
+                        ? $"{latestYearRank.AcademicYear} 专业第 {latestYearRank.MajorRank} 名（总绩点 {latestYearRank.TotalGpaPoints}）"
+                        : "全部已修读计点课程加权";
+                    SetCard(0, "全学程加权 GPA", overallGpa, gpaSubtitle, Brushes.DodgerBlue);
                     SetCard(1, "全学程加权平均分", overallScore, "按课程学分加权折算", Brushes.MediumPurple);
                     SetCard(2, "累计获得学分", $"{snap.TotalEarnedCredits:F1} 学分", $"共 {groups.Count} 个学期", Brushes.Teal);
                     var passRate = allGrades.Count == 0 ? 100 : Math.Round(passCount * 100.0 / allGrades.Count);
@@ -498,7 +459,11 @@ public sealed class AcademicWindow : Window
                 else if (activeGroup != null)
                 {
                     var grades = activeGroup.Grades;
-                    _sectionTitleLabel.Text = $"{activeGroup.TermName} 成绩明细（共 {grades.Count} 门）";
+                    var matchedYearRank = snap?.YearGpaRanks.FirstOrDefault(r => TermBelongsToYear(activeGroup.TermName, r.AcademicYear));
+                    var rankScopeNote = "注：单科排名仅含85分/良及以上";
+                    _sectionTitleLabel.Text = matchedYearRank != null
+                        ? $"{activeGroup.TermName} 成绩明细（共 {grades.Count} 门 · {matchedYearRank.AcademicYear} 学年专业第 {matchedYearRank.MajorRank} 名，总绩点 {matchedYearRank.TotalGpaPoints} · {rankScopeNote}）"
+                        : $"{activeGroup.TermName} 成绩明细（共 {grades.Count} 门 · {rankScopeNote}）";
                     var termGpa = activeGroup.WeightedGPA.HasValue ? $"{activeGroup.WeightedGPA.Value:F2}" : "--";
                     var termScore = activeGroup.WeightedAverageScore.HasValue ? $"{activeGroup.WeightedAverageScore.Value:F2} 分" : "--";
                     var overallGpa = snap?.OverallWeightedGPA.HasValue == true ? $"{snap.OverallWeightedGPA.Value:F2}" : "--";
@@ -524,6 +489,7 @@ public sealed class AcademicWindow : Window
                 _dataGrid.Columns.Add(new DataGridTextColumn { Header = "学分", Binding = new System.Windows.Data.Binding("Credits"), Width = 65 });
                 _dataGrid.Columns.Add(new DataGridTextColumn { Header = "绩点", Binding = new System.Windows.Data.Binding("Gpa"), Width = 65 });
                 _dataGrid.Columns.Add(new DataGridTextColumn { Header = "成绩", Binding = new System.Windows.Data.Binding("ScoreText"), Width = 80 });
+                _dataGrid.Columns.Add(new DataGridTextColumn { Header = "专业排名", Binding = new System.Windows.Data.Binding("MajorRankText"), Width = 85 });
                 _dataGrid.Columns.Add(new DataGridTextColumn { Header = "课程代码", Binding = new System.Windows.Data.Binding("CourseCode"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
 
                 break;
@@ -535,14 +501,13 @@ public sealed class AcademicWindow : Window
                 var now = DateTime.Now;
                 var upcoming = allExams.Where(e => !e.IsFinished(now)).OrderBy(e => e.ExamStartDate ?? DateTime.MaxValue).ToList();
                 var finished = allExams.Where(e => e.IsFinished(now)).OrderByDescending(e => e.ExamStartDate ?? DateTime.MinValue).ToList();
-                var forecasts = CourseExamForecastService.Upcoming(CourseScheduleService.Shared.CurrentSchedule, allExams, now);
+
+                var nextCampusEvent = CampusCalendarService.UpcomingEvents(now: now).FirstOrDefault();
+                var nextEventText = nextCampusEvent != null ? $" · 下一项：{nextCampusEvent.Title} ({nextCampusEvent.DateRange})" : "";
+
                 _sectionTitleLabel.Text = allExams.Count == 0
-                    ? $"教务正式考试安排与校历里程碑（{milestone.SemesterName} · 暂未发布排考）"
-                    : $"教务正式考试安排（共 {allExams.Count} 场，待考 {upcoming.Count} 场 · {milestone.SemesterName}）";
-                _forecastSectionTitle.Text = forecasts.Count == 0
-                    ? "期末考试预测 · 当前无可展示项目（按最后一课所在周暂定次次周周一）"
-                    : $"期末考试预测（{forecasts.Count} 个教学班 · 按最后一课所在周暂定次次周周一，最终以教务安排为准）";
-                _forecastDataGrid.ItemsSource = forecasts;
+                    ? $"{milestone.CampusName} · {milestone.SemesterName}（暂未发布排考）{nextEventText}"
+                    : $"{milestone.CampusName} · 考试安排（共 {allExams.Count} 场，待考 {upcoming.Count} 场 · {milestone.SemesterName}）{nextEventText}";
 
                 var nextExam = upcoming.FirstOrDefault();
                 if (nextExam != null)
@@ -552,19 +517,76 @@ public sealed class AcademicWindow : Window
                 }
                 else
                 {
-                    SetCard(0, "正式考试安排", "暂无待考科目", allExams.Count == 0 ? "教务系统尚未公布；预测日期见下方" : "本学期正式考试已全部结束", Brushes.SeaGreen);
-                    SetCard(1, "期末考试周倒计时", milestone.DaysUntilExamWeek > 0 ? $"约 {milestone.DaysUntilExamWeek} 天" : "已进入期末阶段", $"待考 {upcoming.Count} 场 / 已考 {finished.Count} 场", Brushes.DodgerBlue);
+                    SetCard(0, "最近一场考试", "暂无待考科目", allExams.Count == 0 ? "教务系统尚未公布本学期排考" : "本学期考试已全部结束", Brushes.SeaGreen);
+                    // 与 macOS 端一致：优先展示官方考试周起止日期
+                    string examWeekText = string.Join(" 至 ", new[] { milestone.ExamWeekStartDateString, milestone.ExamWeekEndDateString }
+                        .Where(x => !string.IsNullOrWhiteSpace(x)));
+                    SetCard(1, "期末考试周倒计时",
+                        milestone.DaysUntilExamWeek > 0 ? $"还有 {milestone.DaysUntilExamWeek} 天" : "已进入期末阶段",
+                        string.IsNullOrEmpty(examWeekText) ? $"待考 {upcoming.Count} 场 / 已考 {finished.Count} 场" : $"官方考试周：{examWeekText}",
+                        Brushes.DodgerBlue);
                 }
-                SetCard(2, "本学期校历进度", $"{milestone.CurrentWeekText} ({milestone.ProgressPercentage:F0}%)", $"{milestone.StartDateString} ~ {milestone.EndDateString}", Brushes.Teal);
-                SetCard(3, $"距离{milestone.VacationName}放假", milestone.DaysUntilVacation > 0 ? $"还有 {milestone.DaysUntilVacation} 天" : "假期进行中", $"学期结束日：{milestone.EndDateString}", Brushes.MediumPurple);
+                SetCard(2, "本学期校历进度", $"第 {milestone.CurrentWeek}/{milestone.TotalWeeks} 周 ({milestone.ProgressPercentage:F0}%)", $"{milestone.StartDateString} ~ {milestone.EndDateString} · 官方校历", Brushes.Teal);
+                SetCard(3, $"距离{milestone.VacationName}放假", milestone.DaysUntilVacation > 0 ? $"还有 {milestone.DaysUntilVacation} 天" : "假期进行中", $"{milestone.CampusName} · 学期结束日：{milestone.EndDateString}", Brushes.MediumPurple);
+
+                // 期末考试预测（对照 macOS CourseExamForecastService）：官方未排考的课程给出推算日期
+                var forecasts = CourseExamForecastService.Upcoming(
+                    CourseScheduleService.Shared.CurrentSchedule, allExams, now);
 
                 _dataGrid.Columns.Add(new DataGridTextColumn { Header = "考试科目", Binding = new System.Windows.Data.Binding("CourseName"), Width = 220 });
-                _dataGrid.Columns.Add(new DataGridTextColumn { Header = "考试日期与时间", Binding = new System.Windows.Data.Binding("DateTimeString"), Width = 180 });
-                _dataGrid.Columns.Add(new DataGridTextColumn { Header = "倒计时", Binding = new System.Windows.Data.Binding("CountdownBadgeText()"), Width = 100 });
-                _dataGrid.Columns.Add(new DataGridTextColumn { Header = "考试考场", Binding = new System.Windows.Data.Binding("DisplayLocation"), Width = 220 });
-                _dataGrid.Columns.Add(new DataGridTextColumn { Header = "考试性质", Binding = new System.Windows.Data.Binding("ExamType"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
+                _dataGrid.Columns.Add(new DataGridTextColumn { Header = "考试日期与时间", Binding = new System.Windows.Data.Binding("DateTimeText"), Width = 200 });
+                _dataGrid.Columns.Add(new DataGridTextColumn { Header = "倒计时", Binding = new System.Windows.Data.Binding("CountdownText"), Width = 110 });
+                _dataGrid.Columns.Add(new DataGridTextColumn { Header = "考试考场", Binding = new System.Windows.Data.Binding("LocationText"), Width = 200 });
+                _dataGrid.Columns.Add(new DataGridTextColumn { Header = "考试性质", Binding = new System.Windows.Data.Binding("NatureText"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
 
-                _dataGrid.ItemsSource = upcoming.Concat(finished).ToList();
+                var examRows = new List<ExamRowItem>();
+                foreach (var exam in upcoming)
+                {
+                    examRows.Add(new ExamRowItem
+                    {
+                        CourseName = exam.CourseName,
+                        DateTimeText = $"{exam.DateString} {exam.StartTimeString}~{exam.EndTimeString}".Trim(),
+                        CountdownText = exam.CountdownBadgeText(now),
+                        LocationText = exam.DisplayLocation,
+                        NatureText = exam.ExamType ?? "期末考试",
+                        SortDate = exam.ExamStartDate ?? DateTime.MaxValue
+                    });
+                }
+                foreach (var forecast in forecasts)
+                {
+                    var predicted = CourseCalendarHelper.ParseDate(forecast.PredictedDateString, "00:00") ?? DateTime.MaxValue;
+                    var days = predicted == DateTime.MaxValue
+                        ? 0
+                        : Math.Max(0, (predicted.Date - now.Date).Days);
+                    examRows.Add(new ExamRowItem
+                    {
+                        CourseName = forecast.CourseName,
+                        DateTimeText = forecast.PredictedDateDisplayText,
+                        CountdownText = $"还有 {days} 天",
+                        LocationText = "待排考",
+                        NatureText = "期末考试（预计）",
+                        IsForecast = true,
+                        SortDate = predicted
+                    });
+                }
+                foreach (var exam in finished)
+                {
+                    examRows.Add(new ExamRowItem
+                    {
+                        CourseName = exam.CourseName,
+                        DateTimeText = $"{exam.DateString} {exam.StartTimeString}~{exam.EndTimeString}".Trim(),
+                        CountdownText = "已结束",
+                        LocationText = exam.DisplayLocation,
+                        NatureText = exam.ExamType ?? "期末考试",
+                        SortDate = exam.ExamStartDate ?? DateTime.MinValue
+                    });
+                }
+
+                if (forecasts.Count > 0)
+                {
+                    _sectionTitleLabel.Text += $" · 另推算 {forecasts.Count} 门预计考试";
+                }
+                _dataGrid.ItemsSource = examRows;
                 break;
 
             case 2:
@@ -693,19 +715,39 @@ public sealed class AcademicWindow : Window
             .Select(time => time!.Value)
             .DefaultIfEmpty()
             .Max();
-        if (!string.IsNullOrWhiteSpace(snapshot?.LastErrorMessage))
-        {
-            _statusLabel.Text = lastSync != default
-                ? $"同步失败：{snapshot.LastErrorMessage}；上次成功同步：{lastSync:MM-dd HH:mm:ss}"
-                : $"同步失败：{snapshot.LastErrorMessage}";
-        }
-        else if (lastSync != default)
+        if (lastSync != default)
         {
             _statusLabel.Text = $"上次同步：{lastSync:MM-dd HH:mm:ss}（每 15 分钟后台静默检测新出分）";
+        }
+        else if (!string.IsNullOrWhiteSpace(snapshot?.LastErrorMessage))
+        {
+            _statusLabel.Text = $"同步提示：{snapshot.LastErrorMessage}";
         }
         else
         {
             _statusLabel.Text = "尚未同步，点击右上角「立即同步」拉取数据";
         }
+    }
+
+    /// <summary>学期名（如 2024-2025-1）是否归属某学年（如 2024-2025）。</summary>
+    private static bool TermBelongsToYear(string termName, string academicYear)
+    {
+        if (string.IsNullOrEmpty(termName) || string.IsNullOrEmpty(academicYear)) return false;
+        return termName.StartsWith(academicYear, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 考试列表行：统一承载「官方待考 / 期末预测 / 已结束」三类记录，
+    /// 让预测行能以「预计」标注混排在官方安排里（对照 macOS 独立预测表）。
+    /// </summary>
+    private sealed class ExamRowItem
+    {
+        public string CourseName { get; set; } = string.Empty;
+        public string DateTimeText { get; set; } = string.Empty;
+        public string CountdownText { get; set; } = string.Empty;
+        public string LocationText { get; set; } = string.Empty;
+        public string NatureText { get; set; } = string.Empty;
+        public bool IsForecast { get; set; }
+        public DateTime SortDate { get; set; }
     }
 }

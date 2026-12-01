@@ -26,3 +26,15 @@ HFUTCampusNet.app/
 # 临时文件与脚本
 /tmp/
 *.log
+
+# .NET / WPF 构建产物（Windows 端）
+HFUTCampusNet-Windows/bin/
+HFUTCampusNet-Windows/obj/
+HFUTCampusNet-Windows/publish/
+HFUTCampusNet-Windows/.vs/
+*.pdb
+*.deps.json
+*.runtimeconfig.json
+
+# 本地工作数据（会话记忆、构建检查输出等）
+.workbuddy/

@@ -210,6 +210,9 @@ public sealed class ThemeManager
         : new SolidColorBrush(Color.FromArgb(40, 0, 0, 0));
 
     public Brush Accent => new SolidColorBrush(Color.FromRgb(10, 132, 255));
+    public Brush Primary => Accent;
+    public Brush SurfaceCard => CardBackground;
+    public Brush BorderSubtle => CardBorderBrush;
 
     public Brush Danger => new SolidColorBrush(Color.FromRgb(255, 59, 48));
 

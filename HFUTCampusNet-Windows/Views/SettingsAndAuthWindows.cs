@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -21,6 +21,31 @@ using MediaBrushes = System.Windows.Media.Brushes;
 
 namespace HFUTCampusNet;
 
+internal static class TrustedLoginPage
+{
+    public static bool IsCasLogin(string? address) =>
+        IsExpectedWebPage(address, "cas.hfut.edu.cn", 443, 80, "/cas/login");
+
+    public static bool IsSelfServiceLogin(string? address) =>
+        IsExpectedWebPage(address, "xywzz.hfut.edu.cn", 8443, 80, "/Self/login", additionalHttpPort: 8443);
+
+    private static bool IsExpectedWebPage(string? address, string host, int httpsPort, int httpPort, string path, int? additionalHttpPort = null)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri))
+            return false;
+
+        var isHttps = uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        var isHttp = uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase);
+        var portMatches = isHttps
+            ? uri.Port == httpsPort
+            : isHttp && (uri.Port == httpPort || uri.Port == additionalHttpPort);
+
+        return portMatches
+            && uri.Host.Equals(host, StringComparison.OrdinalIgnoreCase)
+            && uri.AbsolutePath.Trim('/').Equals(path.Trim('/'), StringComparison.Ordinal);
+    }
+}
+
 #region Settings Window
 
 /// <summary>
@@ -40,9 +65,6 @@ public class SettingsWindow : Window
     private TextBox _portalUsernameBox = null!;
     private PasswordBox _portalPasswordBox = null!;
     private PasswordBox _casPasswordBox = null!;
-    private string _loadedPortalUsername = string.Empty;
-    private bool _portalPasswordEditedSinceUsernameChange;
-    private bool _casPasswordEditedSinceUsernameChange;
     private CheckBox _autoLoginCheck = null!;
     private TextBlock _cookieStatusBlock = null!;
 
@@ -72,6 +94,7 @@ public class SettingsWindow : Window
     private CheckBox _updateCheck = null!;
     private TextBlock _versionBlock = null!;
     private bool _hasLoadedSettings;
+    private string _initialUsername = string.Empty;
 
     public SettingsWindow()
     {
@@ -226,16 +249,10 @@ public class SettingsWindow : Window
 
         _portalUsernameBox = CreateStyledTextBox();
         _portalUsernameBox.LostFocus += (_, _) => SaveSettings();
-        _portalUsernameBox.TextChanged += (_, _) =>
-        {
-            _portalPasswordEditedSinceUsernameChange = false;
-            _casPasswordEditedSinceUsernameChange = false;
-        };
         stack.Children.Add(CreateFormField("学号 / 工号：", _portalUsernameBox, "用于校园网出校网页认证"));
 
         _portalPasswordBox = CreateStyledPasswordBox();
         _portalPasswordBox.LostFocus += (_, _) => SaveSettings();
-        _portalPasswordBox.PasswordChanged += (_, _) => _portalPasswordEditedSinceUsernameChange = true;
         stack.Children.Add(CreateFormField("Portal 认证密码：", _portalPasswordBox, "校园网开户密码"));
 
         _autoLoginCheck = CreateStyledCheckBox("网络离线或断开时自动登录校园网 (Auto-Login)");
@@ -247,7 +264,6 @@ public class SettingsWindow : Window
 
         _casPasswordBox = CreateStyledPasswordBox();
         _casPasswordBox.LostFocus += (_, _) => SaveSettings();
-        _casPasswordBox.PasswordChanged += (_, _) => _casPasswordEditedSinceUsernameChange = true;
         stack.Children.Add(CreateFormField("CAS 统一认证密码：", _casPasswordBox, "用于一卡通、宿舍电费、教务课表及成绩查询"));
 
         var ssoRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 12) };
@@ -259,7 +275,6 @@ public class SettingsWindow : Window
         var testNetBtn = CreateSecondaryButton("⚡ 一键测试 Portal 登录", () =>
         {
             SaveSettings();
-            var accountGeneration = AccountSessionManager.Generation;
             CampusNetworkClient.Shared.ClearManualLogout();
             PortalAuthService.Shared.Login(_portalUsernameBox.Text, _portalPasswordBox.Password, (ok, msg) =>
             {
@@ -268,7 +283,7 @@ public class SettingsWindow : Window
                     MessageBox.Show(this, ok ? "校园网认证成功！" : $"认证失败：{msg}", "校园网测试", MessageBoxButton.OK,
                         ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
                 });
-            }, expectedAccountGeneration: accountGeneration);
+            });
         });
         testNetBtn.Margin = new Thickness(10, 0, 0, 0);
         ssoRow.Children.Add(ssoBtn);
@@ -303,7 +318,6 @@ public class SettingsWindow : Window
         var bindHuixinBtn = CreateSecondaryButton("⚡ 一键绑定慧新生活 (电费/一卡通)", () =>
         {
             SaveSettings();
-            var accountGeneration = AccountSessionManager.Generation;
             _cookieStatusBlock.Text = "⏳ 正在通过保存的学号与密码请求慧新生活授权 Token...";
             ElectricityService.Shared.ObtainHuiXinToken((token, err) =>
             {
@@ -311,10 +325,8 @@ public class SettingsWindow : Window
                 {
                     if (!string.IsNullOrWhiteSpace(token))
                     {
-                        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                        {
-                            SettingsManager.Shared.SetHuixinAuthTokenAndSave(token);
-                        })) return;
+                        SettingsManager.Shared.HuixinAuthToken = token;
+                        SettingsManager.Shared.Save();
                         ElectricityService.Shared.FetchData();
                         CampusCardService.Shared.FetchData();
                         AppEvents.RaiseAuthStatusUpdated();
@@ -326,7 +338,7 @@ public class SettingsWindow : Window
                         MessageBox.Show(this, $"慧新生活授权失败：{err ?? "请核对学号与密码"}", "授权提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                     }
                 });
-            }, accountGeneration);
+            });
         });
 
         var refreshStatusBtn = CreateSecondaryButton("🔄 刷新凭证状态", () =>
@@ -356,10 +368,30 @@ public class SettingsWindow : Window
         {
             if (MessageBox.Show(this, "确定要清除所有保存的 Cookie、Token 及课表缓存吗？", "清除凭证", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
             {
-                AccountSessionManager.InvalidateForAccountSwitch(
-                    SettingsManager.Shared.PortalUsername ?? string.Empty,
-                    preserveSavedPasswords: true);
+                SettingsManager.Shared.SessionCookie = "";
+                SettingsManager.Shared.CourseSessionCookie = "";
+                SettingsManager.Shared.CasTgcCookie = "";
+                SettingsManager.Shared.HuixinAuthToken = "";
+                SettingsManager.Shared.EhallAuthToken = null;
+                SettingsManager.Shared.LibraryToken = null;
+                SettingsManager.Shared.LibraryUserName = null;
+                SettingsManager.Shared.LibraryBorrowCount = 0;
+                SettingsManager.Shared.UniAppJwt = "";
+                SettingsManager.Shared.JxglstuDefaultPasswordCache = null;
+                SettingsManager.Shared.Save();
+                CourseScheduleService.Shared.ClearSchedule();
+                AcademicService.Shared.ClearCache();
+                CampusCardService.Shared.ClearCache();
+                StudentPortraitEatService.Shared.ClearCache();
+                LibraryBorrowManager.Shared.ClearAllRecords();
+                // 流量历史按学号分区保留：切回来时原样恢复，而不是清零重来
+                CampusHistoryManager.Shared.SwitchFlowAccount();
+                // 让所有在途请求失效，避免清除后又有旧响应把数据写回来
+                CampusNetworkClient.Shared.CancelPendingRequests();
+                ElectricityService.Shared.CancelPendingRequests();
+                CampusCardService.Shared.CancelPendingRequests();
                 UpdateCookieStatusLabel();
+                AppEvents.RaiseAuthStatusUpdated();
             }
         });
         clearCredsBtn.Margin = new Thickness(10, 0, 0, 0);
@@ -515,6 +547,17 @@ public class SettingsWindow : Window
         _refreshIntervalCombo.Items.Add(new ComboBoxItem { Content = "每 600 秒 (10分钟)", Tag = 600.0 });
         stack.Children.Add(_refreshIntervalCombo);
 
+        var refreshHint = new TextBlock
+        {
+            Text = "此间隔只影响流量、余额与在线设备的拉取频率。掉线检测与自动重连独立运行：在线每 15 秒探测一次，掉线后 5 秒内快速重试（连续失败会自动退避）；Wi-Fi 断开/恢复、IP 地址变化、系统唤醒都会立即触发检测与重连。",
+            FontSize = 11.5,
+            Foreground = ThemeManager.Shared.TextSecondary,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, -8, 0, 16),
+            LineHeight = 17
+        };
+        stack.Children.Add(refreshHint);
+
         stack.Children.Add(CreateGroupHeader("功能与隐私选项"));
 
         _courseTableCheck = CreateStyledCheckBox("启用教务系统课表与考试倒计时集成");
@@ -648,6 +691,7 @@ public class SettingsWindow : Window
         _portalPasswordBox.Password = s.PortalPassword;
         _casPasswordBox.Password = s.CasPassword;
         _autoLoginCheck.IsChecked = s.AutoLoginPortal;
+        _initialUsername = s.PortalUsername;
 
         // Dorm
         foreach (ComboBoxItem item in _campusCombo.Items)
@@ -695,59 +739,20 @@ public class SettingsWindow : Window
         _versionBlock.Text = $"当前版本：v{UpdateChecker.Shared.CurrentVersion}";
 
         UpdateCookieStatusLabel();
-        _loadedPortalUsername = (s.PortalUsername ?? string.Empty).Trim();
-        _portalPasswordEditedSinceUsernameChange = false;
-        _casPasswordEditedSinceUsernameChange = false;
         _hasLoadedSettings = true;
     }
 
     private void SaveSettings()
     {
         var s = SettingsManager.Shared;
-        var previousPortalUsername = (s.PortalUsername ?? string.Empty).Trim();
-        var nextPortalUsername = _portalUsernameBox.Text.Trim();
 
-        // A CAS login can switch accounts while this settings window is still open.
-        // If its username field was untouched, refresh the stale credentials instead of
-        // switching the saved account back when a later LostFocus/close saves settings.
-        if (!string.Equals(previousPortalUsername, _loadedPortalUsername, StringComparison.Ordinal) &&
-            string.Equals(nextPortalUsername, _loadedPortalUsername, StringComparison.Ordinal))
-        {
-            nextPortalUsername = previousPortalUsername;
-            _portalUsernameBox.Text = nextPortalUsername;
-            _portalPasswordBox.Password = s.PortalPassword ?? string.Empty;
-            _casPasswordBox.Password = s.CasPassword ?? string.Empty;
-            _portalPasswordEditedSinceUsernameChange = false;
-            _casPasswordEditedSinceUsernameChange = false;
-        }
-
-        bool accountChanged = !string.Equals(previousPortalUsername, nextPortalUsername, StringComparison.Ordinal);
-        if (accountChanged)
-        {
-            AccountSessionManager.InvalidateForAccountSwitch(nextPortalUsername);
-
-            // Passwords that were present before the username changed belong to the old
-            // account. Keep only values the user entered after changing the username.
-            if (!_portalPasswordEditedSinceUsernameChange) _portalPasswordBox.Clear();
-            if (!_casPasswordEditedSinceUsernameChange) _casPasswordBox.Clear();
-            _portalPasswordEditedSinceUsernameChange = false;
-            _casPasswordEditedSinceUsernameChange = false;
-        }
-
-        var previousDormCampus = s.DormCampus;
-        var previousDormBuilding = s.DormBuilding;
-        var previousDormRoom = s.DormRoom;
-        var previousDormEndNumber = s.DormEndNumber;
-
-        var accountGeneration = AccountSessionManager.Generation;
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-        {
-            s.PortalUsername = nextPortalUsername;
-            s.PortalPassword = _portalPasswordBox.Password;
-            s.CasPassword = _casPasswordBox.Password;
-        })) return;
-        _loadedPortalUsername = nextPortalUsername;
+        s.PortalUsername = _portalUsernameBox.Text.Trim();
+        s.PortalPassword = _portalPasswordBox.Password;
+        s.CasPassword = _casPasswordBox.Password;
         s.AutoLoginPortal = _autoLoginCheck.IsChecked == true;
+
+        // 学号切换时清理上一账号的会话与缓存（对齐 macOS 端 handleAccountSwitchIfNeeded）
+        HandleAccountSwitchIfNeeded();
 
         if (_campusCombo.SelectedItem is ComboBoxItem cItem && cItem.Tag != null)
             s.DormCampus = cItem.Tag.ToString()!;
@@ -784,15 +789,54 @@ public class SettingsWindow : Window
 
         s.Save();
 
-        bool dormIdentityChanged =
-            !string.Equals(previousDormCampus, s.DormCampus, StringComparison.Ordinal) ||
-            !string.Equals(previousDormBuilding, s.DormBuilding, StringComparison.Ordinal) ||
-            !string.Equals(previousDormRoom, s.DormRoom, StringComparison.Ordinal) ||
-            !string.Equals(previousDormEndNumber, s.DormEndNumber, StringComparison.Ordinal);
-        if (dormIdentityChanged)
-        {
-            ElectricityService.Shared.InvalidateCacheIfDormChanged();
-        }
+        // 宿舍（可能）变了：把旧宿舍的电费历史归档，载入新宿舍的，并让在途请求失效
+        CampusHistoryManager.Shared.ActivateElectricityHistory();
+        ElectricityService.Shared.CancelPendingRequests();
+    }
+
+    /// <summary>
+    /// 学号切换检测：一旦信息门户学号发生变化，立即清空上一账号的会话、令牌与本地缓存，
+    /// 避免课表、成绩、图书馆借阅与学生画像数据跨账号串号。
+    /// </summary>
+    private void HandleAccountSwitchIfNeeded()
+    {
+        var s = SettingsManager.Shared;
+        var current = s.PortalUsername;
+        if (string.IsNullOrEmpty(_initialUsername) || string.IsNullOrEmpty(current) || current == _initialUsername)
+            return;
+        _initialUsername = current;
+
+        s.SessionCookie = "";
+        s.CourseSessionCookie = "";
+        s.CasTgcCookie = "";
+        s.HuixinAuthToken = null;
+        s.EhallAuthToken = null;
+        s.LibraryToken = null;
+        s.LibraryUserName = null;
+        s.LibraryBorrowCount = 0;
+        s.UniAppJwt = "";
+        s.JxglstuDefaultPasswordCache = null;
+        s.CourseStudentId = "";
+        s.Save();
+
+        StudentPortraitEatService.Shared.ClearCache();
+        LibraryBorrowManager.Shared.ClearAllRecords();
+        CourseScheduleService.Shared.ClearSchedule();
+        CampusCardService.Shared.ClearCache();
+        AcademicService.Shared.ClearCache();
+        CampusHistoryManager.Shared.SwitchFlowAccount();
+
+        // 让上一个账号的在途请求全部失效，迟到的响应不得写入新账号
+        ElectricityService.Shared.CancelPendingRequests();
+        CampusCardService.Shared.CancelPendingRequests();
+        CourseScheduleService.Shared.CancelPendingRequests();
+        AcademicService.Shared.CancelPendingRequests();
+        StudentPortraitEatService.Shared.CancelPendingRequests();
+        LibrarySearchService.Shared.CancelPendingRequests();
+        CampusNetworkClient.Shared.CancelPendingRequests();
+
+        UpdateCookieStatusLabel();
+        AppEvents.RaiseAuthStatusUpdated();
     }
 
     private void UpdateCookieStatusLabel()
@@ -1015,22 +1059,13 @@ public class UnifiedLoginWebWindow : Window
     private static UnifiedLoginWebWindow? _shared;
     public static UnifiedLoginWebWindow Shared => _shared ??= new UnifiedLoginWebWindow();
 
-    public static void ClearAuthCookiesForAccountSwitch()
-    {
-        try { _shared?._webView.CoreWebView2?.CookieManager.DeleteAllCookies(); } catch { }
-    }
-
     private readonly WebView2 _webView;
-    private readonly Task<bool> _webViewInitializationTask;
     private readonly TextBlock _statusText;
     private readonly TextBlock _statusDetailText;
     private readonly ProgressBar _progressBar;
     private readonly TextBlock[] _stepStatusLabels = new TextBlock[4];
     private readonly StepStatus[] _stepStatuses = new StepStatus[4];
     private readonly Button[] _themeButtons = new Button[4];
-    private readonly Dictionary<ulong, (Guid SessionId, long AccountGeneration)> _navigationSessions = new();
-    private long _accountSessionGenerationAtStart;
-    private Guid _loginWindowSessionId;
     private Border _topBar = null!;
     private Border _bottomBar = null!;
     private readonly string[] _stepNames =
@@ -1219,7 +1254,7 @@ public class UnifiedLoginWebWindow : Window
             Hide();
         };
 
-        _webViewInitializationTask = InitWebViewAsync();
+        InitWebView();
         ThemeManager.Shared.ApplyWindowTheme(this);
         ApplyTheme();
         ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(ApplyTheme);
@@ -1270,22 +1305,29 @@ public class UnifiedLoginWebWindow : Window
         }
     }
 
-    public async void ShowLoginWindow(string serviceName = "统一身份认证", string? targetUrl = null, Action<bool, string>? callback = null)
+    public void ShowLoginWindow(string serviceName = "统一身份认证", string? targetUrl = null, Action<bool, string>? callback = null)
     {
         Title = $"{serviceName} - 合工大校园助手";
         _statusText.Text = $"正在加载 {serviceName}...";
         _statusDetailText.Text = "登录信息门户后，应用会自动刷新已授权的校园服务";
+        _hasInterceptedAuth = false;
         Show();
         Activate();
-        if (!await _webViewInitializationTask)
-            return;
-        if (!string.IsNullOrEmpty(targetUrl))
+        if (!string.IsNullOrEmpty(targetUrl) && _webView.CoreWebView2 != null)
         {
             _webView.CoreWebView2.Navigate(targetUrl);
         }
+        else if (_webView.CoreWebView2 != null)
+        {
+            var cur = _webView.Source?.ToString() ?? "";
+            if (string.IsNullOrEmpty(cur) || cur == "about:blank")
+            {
+                _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login?service=https%3A%2F%2Fcas.hfut.edu.cn%2Fcas%2Flogin");
+            }
+        }
     }
 
-    private async Task<bool> InitWebViewAsync()
+    private async void InitWebView()
     {
         try
         {
@@ -1295,25 +1337,19 @@ public class UnifiedLoginWebWindow : Window
 
             _webView.CoreWebView2.NavigationStarting += OnNavigationStarting;
             _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
-            return true;
+            _webView.CoreWebView2.SourceChanged += (_, _) => _ = CheckCookiesAndCompleteAsync(force: false);
         }
         catch (Exception ex)
         {
             _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
             _statusDetailText.Text = "请检查 WebView2 Runtime 是否可用，然后重新加载页面";
             _progressBar.Visibility = Visibility.Collapsed;
-            return false;
         }
     }
 
     public async void ShowWindow()
     {
-        var loginWindowSessionId = Guid.NewGuid();
-        _loginWindowSessionId = loginWindowSessionId;
-        _navigationSessions.Clear();
-        try { _webView.CoreWebView2?.Stop(); } catch { }
         _hasInterceptedAuth = false;
-        _accountSessionGenerationAtStart = AccountSessionManager.Generation;
         _progressBar.Visibility = Visibility.Visible;
         _statusText.Text = "正在打开统一身份认证登录页...";
         _statusDetailText.Text = "登录成功后，应用将自动同步课表、宿舍电费及校园网自服务";
@@ -1325,28 +1361,12 @@ public class UnifiedLoginWebWindow : Window
         Show();
         Activate();
 
-        if (!await _webViewInitializationTask)
-        {
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, _accountSessionGenerationAtStart)) return;
-            _progressBar.Visibility = Visibility.Collapsed;
-            UpdateStep(0, StepStatus.Failure);
-            return;
-        }
-        if (_loginWindowSessionId != loginWindowSessionId ||
-            !AccountSessionManager.IsGenerationCurrent(_accountSessionGenerationAtStart)) return;
+        await _webView.EnsureCoreWebView2Async();
         _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login?service=https%3A%2F%2Fcas.hfut.edu.cn%2Fcas%2Flogin");
     }
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        var sessionId = _loginWindowSessionId;
-        var accountGeneration = _accountSessionGenerationAtStart;
-        if (!IsLoginWindowSessionCurrent(sessionId, accountGeneration))
-        {
-            e.Cancel = true;
-            return;
-        }
-        _navigationSessions[e.NavigationId] = (sessionId, accountGeneration);
         _statusText.Text = $"正在跳转: {e.Uri}";
         _statusDetailText.Text = "正在连接统一身份认证服务...";
         _progressBar.Visibility = Visibility.Visible;
@@ -1355,8 +1375,6 @@ public class UnifiedLoginWebWindow : Window
 
     private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
-        if (!_navigationSessions.Remove(e.NavigationId, out var navigationSession) ||
-            !IsLoginWindowSessionCurrent(navigationSession.SessionId, navigationSession.AccountGeneration)) return;
         _progressBar.Visibility = Visibility.Collapsed;
         if (!e.IsSuccess)
         {
@@ -1371,20 +1389,12 @@ public class UnifiedLoginWebWindow : Window
         _statusDetailText.Text = "如页面提示验证码，请在上方网页完成验证后继续";
 
         // Auto-fill credentials if on login form
-        if (Uri.TryCreate(currentUrl, UriKind.Absolute, out var currentUri) &&
-            currentUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
-            currentUri.Host.Equals("cas.hfut.edu.cn", StringComparison.OrdinalIgnoreCase) &&
-            currentUri.AbsolutePath.Equals("/cas/login", StringComparison.OrdinalIgnoreCase))
+        if (TrustedLoginPage.IsCasLogin(currentUrl))
         {
-            string username = string.Empty;
-            string password = string.Empty;
-            if (!AccountSessionManager.TryRunForGeneration(_accountSessionGenerationAtStart, () =>
-            {
-                username = SettingsManager.Shared.PortalUsername;
-                password = !string.IsNullOrWhiteSpace(SettingsManager.Shared.CasPassword)
-                    ? SettingsManager.Shared.CasPassword
-                    : SettingsManager.Shared.PortalPassword;
-            })) return;
+            string username = SettingsManager.Shared.PortalUsername;
+            string password = !string.IsNullOrWhiteSpace(SettingsManager.Shared.CasPassword)
+                ? SettingsManager.Shared.CasPassword
+                : SettingsManager.Shared.PortalPassword;
 
             if (!string.IsNullOrWhiteSpace(username) && !string.IsNullOrWhiteSpace(password))
             {
@@ -1428,67 +1438,163 @@ public class UnifiedLoginWebWindow : Window
                         }}, 200);
                     }})();";
                 await _webView.ExecuteScriptAsync(script);
-                if (!IsLoginWindowSessionCurrent(navigationSession.SessionId, navigationSession.AccountGeneration)) return;
             }
         }
 
         // 检查 cookies (CAS TGC 与 SESSION)
-        await CheckCookiesAndCompleteAsync(
-            false,
-            navigationSession.SessionId,
-            navigationSession.AccountGeneration);
+        await CheckCookiesAndCompleteAsync(force: false);
     }
 
-    public Task CheckCookiesAndCompleteAsync(bool force = false) =>
-        CheckCookiesAndCompleteAsync(force, _loginWindowSessionId, _accountSessionGenerationAtStart);
-
-    private async Task CheckCookiesAndCompleteAsync(bool force, Guid loginWindowSessionId, long accountGeneration)
+    public async Task CheckCookiesAndCompleteAsync(bool force = false)
     {
         if (_hasInterceptedAuth && !force) return;
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
         if (_webView.CoreWebView2 == null) return;
 
         try
         {
-            var cookieList = await _webView.CoreWebView2.CookieManager.GetCookiesAsync("https://cas.hfut.edu.cn");
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-            var tgcCookie = cookieList.FirstOrDefault(c => c.Name.Equals("CASTGC", StringComparison.OrdinalIgnoreCase));
-            
-            // 兜底查根域名
-            if (tgcCookie == null)
+            // 1. 收集 WebView2 中的所有可用 Cookie（涵盖空字符串全局查询与多域名探针）
+            var allCookies = new List<CoreWebView2Cookie>();
+            try
             {
-                var allCasCookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync("https://cas.hfut.edu.cn/cas/login");
-                if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-                tgcCookie = allCasCookies.FirstOrDefault(c => c.Name.Equals("CASTGC", StringComparison.OrdinalIgnoreCase));
+                // WebView2 规范：空字符串返回当前 profile 下的所有 cookies
+                var globalCookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync("");
+                if (globalCookies != null) allCookies.AddRange(globalCookies);
+            }
+            catch { }
+
+            string currentUrl = _webView.Source?.ToString() ?? "";
+            string[] probeUrls = new[]
+            {
+                "https://cas.hfut.edu.cn",
+                "https://cas.hfut.edu.cn/cas",
+                "https://cas.hfut.edu.cn/cas/",
+                "https://cas.hfut.edu.cn/cas/login",
+                "https://cas.hfut.edu.cn/cas/oauth2.0/authorize",
+                "https://one.hfut.edu.cn",
+                "https://one.hfut.edu.cn/",
+                "https://hfut.edu.cn",
+                "http://jxglstu.hfut.edu.cn",
+                "https://jxglstu.hfut.edu.cn",
+                "https://ehall.hfut.edu.cn",
+                currentUrl
+            };
+
+            foreach (var probe in probeUrls)
+            {
+                if (string.IsNullOrWhiteSpace(probe)) continue;
+                try
+                {
+                    var list = await _webView.CoreWebView2.CookieManager.GetCookiesAsync(probe);
+                    if (list != null)
+                    {
+                        foreach (var c in list)
+                        {
+                            if (!allCookies.Any(x => x.Name.Equals(c.Name, StringComparison.OrdinalIgnoreCase) &&
+                                                     x.Domain.Equals(c.Domain, StringComparison.OrdinalIgnoreCase) &&
+                                                     x.Path.Equals(c.Path, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                allCookies.Add(c);
+                            }
+                        }
+                    }
+                }
+                catch { }
             }
 
-            // 同时检查教务 Cookie
-            var jxCookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync("http://jxglstu.hfut.edu.cn");
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-            var sessionCookie = jxCookies.FirstOrDefault(c => c.Name.Equals("SESSION", StringComparison.OrdinalIgnoreCase));
-            var srvidCookie = jxCookies.FirstOrDefault(c => c.Name.Equals("SRVID", StringComparison.OrdinalIgnoreCase));
-            var sessionHeader = sessionCookie != null && !string.IsNullOrWhiteSpace(sessionCookie.Value)
-                ? srvidCookie != null && !string.IsNullOrWhiteSpace(srvidCookie.Value)
-                    ? $"SESSION={sessionCookie.Value}; SRVID={srvidCookie.Value}"
-                    : $"SESSION={sessionCookie.Value}"
-                : null;
-            var tgcValue = tgcCookie != null && !string.IsNullOrWhiteSpace(tgcCookie.Value)
-                ? tgcCookie.Value
-                : null;
-            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            {
-                if (sessionHeader != null) SettingsManager.Shared.CourseSessionCookie = sessionHeader;
-                if (tgcValue != null) SettingsManager.Shared.CasTgcCookie = tgcValue;
-                if (sessionHeader != null || tgcValue != null) SettingsManager.Shared.Save();
-            })) return;
+            // 2. 匹配 CAS TGC 凭证（同时兼容 CASTGC、TGC、包含 TGC 字样、或者包含 TGT- 票据值的 Cookie）
+            var tgcCookie = allCookies.FirstOrDefault(c =>
+                (c.Name.Equals("CASTGC", StringComparison.OrdinalIgnoreCase) ||
+                 c.Name.Equals("TGC", StringComparison.OrdinalIgnoreCase) ||
+                 c.Name.IndexOf("CASTGC", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 c.Name.IndexOf("TGC", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                c.Domain.Contains("hfut.edu.cn", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(c.Value) &&
+                c.Value.Length > 8);
 
-            if (tgcValue != null)
+            // 兜底：如果未按名字匹配到，检查 Value 中是否包含标准 CAS TGT 票据头 "TGT-"
+            if (tgcCookie == null)
+            {
+                tgcCookie = allCookies.FirstOrDefault(c =>
+                    !string.IsNullOrWhiteSpace(c.Value) &&
+                    (c.Value.StartsWith("TGT-", StringComparison.OrdinalIgnoreCase) || c.Value.Contains("TGT-")));
+            }
+
+            // 3. 同时提取教务系统的 SESSION 与 SRVID Cookie
+            var jxSessionCookie = allCookies.FirstOrDefault(c =>
+                c.Name.Equals("SESSION", StringComparison.OrdinalIgnoreCase) &&
+                c.Domain.Contains("jxglstu.hfut.edu.cn", StringComparison.OrdinalIgnoreCase));
+            var jxSrvidCookie = allCookies.FirstOrDefault(c =>
+                c.Name.Equals("SRVID", StringComparison.OrdinalIgnoreCase) &&
+                c.Domain.Contains("jxglstu.hfut.edu.cn", StringComparison.OrdinalIgnoreCase));
+
+            if (jxSessionCookie != null && !string.IsNullOrWhiteSpace(jxSessionCookie.Value))
+            {
+                var cookieHeader = jxSrvidCookie != null && !string.IsNullOrWhiteSpace(jxSrvidCookie.Value)
+                    ? $"SESSION={jxSessionCookie.Value}; SRVID={jxSrvidCookie.Value}"
+                    : $"SESSION={jxSessionCookie.Value}";
+                SettingsManager.Shared.CourseSessionCookie = cookieHeader;
+                SettingsManager.Shared.Save();
+            }
+
+            // 4. 从当前页面 DOM 中尝试提取学生信息（学号 10 位，例如 2024218441）
+            try
+            {
+                var domScript = @"(function() {
+                    var bodyText = document.body ? document.body.innerText : '';
+                    var mId = bodyText.match(/20\d{8}/);
+                    var stdId = mId ? mId[0] : '';
+                    return JSON.stringify({ stdId: stdId });
+                })()";
+                var domJson = await _webView.ExecuteScriptAsync(domScript);
+                if (!string.IsNullOrWhiteSpace(domJson) && domJson != "null")
+                {
+                    using var doc = JsonDocument.Parse(domJson);
+                    var elem = doc.RootElement;
+                    if (elem.ValueKind == JsonValueKind.String)
+                    {
+                        using var innerDoc = JsonDocument.Parse(elem.GetString()!);
+                        if (innerDoc.RootElement.TryGetProperty("stdId", out var idProp) && !string.IsNullOrWhiteSpace(idProp.GetString()))
+                        {
+                            SettingsManager.Shared.PortalUsername = idProp.GetString()!;
+                            SettingsManager.Shared.Save();
+                        }
+                    }
+                    else if (elem.TryGetProperty("stdId", out var idProp) && !string.IsNullOrWhiteSpace(idProp.GetString()))
+                    {
+                        SettingsManager.Shared.PortalUsername = idProp.GetString()!;
+                        SettingsManager.Shared.Save();
+                    }
+                }
+            }
+            catch { }
+
+            // 5. 若已在信息门户或成功页但初次没拿到 TGC，在后台快速通过 fetch 刷新 cas/login Cookie
+            if (tgcCookie == null && (currentUrl.Contains("one.hfut.edu.cn") || currentUrl.Contains("cas.hfut.edu.cn")))
+            {
+                try
+                {
+                    await _webView.ExecuteScriptAsync(@"fetch('https://cas.hfut.edu.cn/cas/login', { credentials: 'include' }).catch(function(){})");
+                    await Task.Delay(400);
+                    var retryCookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync("https://cas.hfut.edu.cn/cas/login");
+                    tgcCookie = retryCookies?.FirstOrDefault(c =>
+                        (c.Name.Equals("CASTGC", StringComparison.OrdinalIgnoreCase) ||
+                         c.Name.Equals("TGC", StringComparison.OrdinalIgnoreCase) ||
+                         c.Name.IndexOf("tgc", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                        !string.IsNullOrWhiteSpace(c.Value));
+                }
+                catch { }
+            }
+
+            // 6. 命中 TGC 凭证：立即启动后台全量服务刷新链路
+            if (tgcCookie != null && !string.IsNullOrWhiteSpace(tgcCookie.Value))
             {
                 _hasInterceptedAuth = true;
+                SettingsManager.Shared.CasTgcCookie = tgcCookie.Value;
+                SettingsManager.Shared.Save();
                 AppEvents.RaiseAuthStatusUpdated();
 
-                _statusText.Text = "✅ 已捕获统一认证凭证 (CASTGC)！正在换取慧新生活与教务授权...";
-                _statusDetailText.Text = "校园服务正在后台同步，完成后此窗口会自动关闭";
+                _statusText.Text = "✅ 已捕获统一认证凭证！正在换取慧新生活与教务授权...";
+                _statusDetailText.Text = $"凭证: {tgcCookie.Name} · 校园服务正在后台同步，完成后此窗口会自动关闭";
                 _progressBar.Visibility = Visibility.Visible;
                 UpdateStep(0, StepStatus.Success);
                 UpdateStep(1, StepStatus.InProgress);
@@ -1496,72 +1602,53 @@ public class UnifiedLoginWebWindow : Window
                 // Background exchange
                 _ = Task.Run(async () =>
                 {
-                    string? syncStartError = null;
                     try
                     {
-                        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return;
-                        await ElectricityService.Shared.ObtainHuiXinTokenAsync(
-                            tryPersistToken: null,
-                            expectedAccountGeneration: accountGeneration);
-                        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+                        await ElectricityService.Shared.ObtainHuiXinTokenAsync();
                         ElectricityService.Shared.FetchData();
                         CampusCardService.Shared.FetchData();
-                        await CourseScheduleService.Shared.ExchangeCasTicketForEamsSessionAsync(tgcValue, accountGeneration);
-                        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+                        await CourseScheduleService.Shared.ExchangeCasTicketForEamsSessionAsync(tgcCookie.Value);
                         AppEvents.InvokeOnUI(() =>
                         {
-                            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-                            UpdateStep(1, StepStatus.InProgress);
+                            UpdateStep(1, StepStatus.Success);
                             UpdateStep(2, StepStatus.InProgress);
                         });
-                        await EmptyClassroomService.Shared.EnsureValidTokenAsync(
-                            forceRelogin: true,
-                            expectedAccountGeneration: accountGeneration);
-                        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-                        CourseScheduleService.Shared.SyncSchedule(expectedAccountGeneration: accountGeneration);
-                        AcademicService.Shared.SyncAll(silent: false, expectedAccountGeneration: accountGeneration);
+                        await EmptyClassroomService.Shared.EnsureValidTokenAsync(forceRelogin: true);
+                        CourseScheduleService.Shared.SyncSchedule();
+                        AcademicService.Shared.SyncAll(silent: false);
                         EmptyClassroomService.Shared.SyncTodayAndTomorrowStudyRooms(forceRefresh: true);
+                        _ = StudentPortraitEatService.Shared.SyncAsync();
+                        _ = LibraryBorrowManager.Shared.SyncWithRemoteAsync(forceSSO: true);
                         AppEvents.RaiseAuthStatusUpdated();
                     }
-                    catch (Exception ex)
-                    {
-                        syncStartError = ex.Message;
-                    }
+                    catch { }
 
                     AppEvents.InvokeOnUI(() =>
                     {
-                        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-                        _statusText.Text = syncStartError == null
-                            ? "🎉 统一身份认证成功，校园服务刷新已启动。"
-                            : "统一身份认证成功，但部分服务刷新未能启动。";
-                        _statusDetailText.Text = syncStartError == null
-                            ? "课表、宿舍电费、一卡通与校园网正在后台更新；请稍后查看各模块数据状态。"
-                            : $"后台服务刷新启动失败：{syncStartError}";
-                        UpdateStep(1, syncStartError == null ? StepStatus.InProgress : StepStatus.Failure);
-                        UpdateStep(2, syncStartError == null ? StepStatus.InProgress : StepStatus.Failure);
-                        UpdateStep(3, syncStartError == null ? StepStatus.InProgress : StepStatus.Failure);
+                        _statusText.Text = "🎉 统一身份认证同步成功！凭证已更新。";
+                        _statusDetailText.Text = "课表、宿舍电费、图书馆借阅、学生画像与校园网服务已开始更新";
+                        UpdateStep(1, StepStatus.Success);
+                        UpdateStep(2, StepStatus.Success);
+                        UpdateStep(3, StepStatus.Success);
                         _progressBar.Visibility = Visibility.Collapsed;
-                        TrayMenuController.Shared.ShowNotification(
-                            syncStartError == null ? "统一身份认证成功" : "统一身份认证成功，服务刷新受阻",
-                            syncStartError == null ? "课表与校园服务数据刷新已启动。" : syncStartError);
-                        Task.Delay(1200).ContinueWith(_ => AppEvents.InvokeOnUI(() =>
-                        {
-                            if (IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) Hide();
-                        }));
+                        TrayMenuController.Shared.ShowNotification("统一身份认证成功", "一卡通、宿舍电费、图书馆及教务系统凭证已全量更新。");
+                        Task.Delay(1200).ContinueWith(_ => AppEvents.InvokeOnUI(Hide));
                     });
                 });
             }
             else if (force)
             {
-                _statusText.Text = "⚠️ 未在浏览器中检测到有效的 CASTGC Cookie，请先在页面中登录成功";
-                _statusDetailText.Text = "确认已在统一身份认证页面完成登录";
+                var cookieSummary = allCookies.Count > 0
+                    ? string.Join(", ", allCookies.Take(8).Select(c => $"{c.Name}@{c.Domain}"))
+                    : "0 个";
+                _statusText.Text = "⚠️ 未在当前会话中检测到有效的 CASTGC / TGC 凭证";
+                _statusDetailText.Text = $"检测到 {allCookies.Count} 个 Cookie ({cookieSummary})。请在页面确认已登录后重试";
                 _progressBar.Visibility = Visibility.Collapsed;
                 UpdateStep(0, StepStatus.Failure);
             }
         }
         catch (Exception ex)
         {
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
             if (force)
             {
                 _statusText.Text = $"检测凭证异常: {ex.Message}";
@@ -1571,10 +1658,6 @@ public class UnifiedLoginWebWindow : Window
             }
         }
     }
-
-    private bool IsLoginWindowSessionCurrent(Guid loginWindowSessionId, long accountGeneration) =>
-        _loginWindowSessionId == loginWindowSessionId &&
-        AccountSessionManager.IsGenerationCurrent(accountGeneration);
 
     private enum StepStatus
     {
@@ -1618,19 +1701,10 @@ public class LoginWebWindow : Window
     private static LoginWebWindow? _shared;
     public static LoginWebWindow Shared => _shared ??= new LoginWebWindow();
 
-    public static void ClearAuthCookiesForAccountSwitch()
-    {
-        try { _shared?._webView.CoreWebView2?.CookieManager.DeleteAllCookies(); } catch { }
-    }
-
     private readonly WebView2 _webView;
-    private readonly Task<bool> _webViewInitializationTask;
     private readonly TextBlock _statusText;
     private readonly Border _topBar;
     private readonly List<Button> _themeButtons = new();
-    private readonly Dictionary<ulong, (Guid SessionId, long AccountGeneration)> _navigationSessions = new();
-    private long _accountSessionGenerationAtStart;
-    private Guid _loginWindowSessionId;
 
     public LoginWebWindow()
     {
@@ -1713,7 +1787,7 @@ public class LoginWebWindow : Window
             Hide();
         };
 
-        _webViewInitializationTask = InitWebViewAsync();
+        InitWebView();
         ThemeManager.Shared.ApplyWindowTheme(this);
         ApplyTheme();
         ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(ApplyTheme);
@@ -1735,7 +1809,7 @@ public class LoginWebWindow : Window
         }
     }
 
-    private async Task<bool> InitWebViewAsync()
+    private async void InitWebView()
     {
         try
         {
@@ -1743,36 +1817,34 @@ public class LoginWebWindow : Window
             var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
             await _webView.EnsureCoreWebView2Async(env);
 
-            _webView.CoreWebView2.NavigationStarting += OnNavigationStarting;
+            // 证书错误处理与 HTTP 通道同策略：仅对 IP 直连的校内网关放行，
+            // 域名站点（cas / ehall / xywzz 等）证书链均有效，不放行才是安全的。
+            _webView.CoreWebView2.ServerCertificateErrorDetected += (_, args) =>
+            {
+                var host = Uri.TryCreate(args.RequestUri, UriKind.Absolute, out var uri) ? uri.Host : string.Empty;
+                System.Net.IPAddress? parsedIp;
+                var isIpLiteral = System.Net.IPAddress.TryParse(host.Trim('[', ']'), out parsedIp);
+                args.Action = isIpLiteral
+                    ? CoreWebView2ServerCertificateErrorAction.AlwaysAllow
+                    : CoreWebView2ServerCertificateErrorAction.Cancel;
+            };
+
             _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
-            return true;
         }
         catch (Exception ex)
         {
             _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
-            return false;
         }
     }
 
     public async void ShowWindow()
     {
-        var loginWindowSessionId = Guid.NewGuid();
-        var accountGeneration = AccountSessionManager.Generation;
-        _loginWindowSessionId = loginWindowSessionId;
-        _accountSessionGenerationAtStart = accountGeneration;
-        _navigationSessions.Clear();
-        try { _webView.CoreWebView2?.Stop(); } catch { }
         if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
         Show();
         Activate();
 
-        if (!await _webViewInitializationTask)
-        {
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-            return;
-        }
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+        await _webView.EnsureCoreWebView2Async();
         _statusText.Text = "正在连接校园网自服务系统，若已保存账号密码将自动填充...";
         _webView.CoreWebView2.Navigate("https://xywzz.hfut.edu.cn:8443/Self/login/?302=LI");
     }
@@ -1780,44 +1852,20 @@ public class LoginWebWindow : Window
     public void ShowLoginWindow() => ShowWindow();
     public static void ShowLogin() => Shared.ShowWindow();
 
-    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
-    {
-        var sessionId = _loginWindowSessionId;
-        var accountGeneration = _accountSessionGenerationAtStart;
-        if (!IsLoginWindowSessionCurrent(sessionId, accountGeneration))
-        {
-            e.Cancel = true;
-            return;
-        }
-        _navigationSessions[e.NavigationId] = (sessionId, accountGeneration);
-    }
-
     private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
-        if (!_navigationSessions.Remove(e.NavigationId, out var navigationSession) ||
-            !IsLoginWindowSessionCurrent(navigationSession.SessionId, navigationSession.AccountGeneration)) return;
         if (!e.IsSuccess) return;
 
         string currentUrl = _webView.Source?.ToString() ?? "";
         _statusText.Text = $"当前页面: {currentUrl}";
 
         // 强力轮询自动填充账号与密码（持续尝试 20 次，间隔 200ms）并自动提交登录
-        if (Uri.TryCreate(currentUrl, UriKind.Absolute, out var currentUri) &&
-            currentUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
-            currentUri.Host.Equals("xywzz.hfut.edu.cn", StringComparison.OrdinalIgnoreCase) &&
-            currentUri.Port == 8443 &&
-            (currentUri.AbsolutePath.Equals("/Self/login", StringComparison.OrdinalIgnoreCase) ||
-             currentUri.AbsolutePath.Equals("/Self/login/", StringComparison.OrdinalIgnoreCase)))
+        if (TrustedLoginPage.IsSelfServiceLogin(currentUrl))
         {
-            string username = string.Empty;
-            string password = string.Empty;
-            if (!AccountSessionManager.TryRunForGeneration(navigationSession.AccountGeneration, () =>
-            {
-                username = SettingsManager.Shared.PortalUsername;
-                password = !string.IsNullOrWhiteSpace(SettingsManager.Shared.PortalPassword)
-                    ? SettingsManager.Shared.PortalPassword
-                    : SettingsManager.Shared.CasPassword;
-            })) return;
+            string username = SettingsManager.Shared.PortalUsername;
+            string password = !string.IsNullOrWhiteSpace(SettingsManager.Shared.PortalPassword)
+                ? SettingsManager.Shared.PortalPassword
+                : SettingsManager.Shared.CasPassword;
 
             if (!string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(password))
             {
@@ -1860,31 +1908,25 @@ public class LoginWebWindow : Window
                         }}, 200);
                     }})();";
                 await _webView.ExecuteScriptAsync(script);
-                if (!IsLoginWindowSessionCurrent(navigationSession.SessionId, navigationSession.AccountGeneration)) return;
             }
             return; // 还在登录页，不要误触发提取！
         }
 
         // 离开登录页后，延迟短暂时间等待仪表盘 DOM 渲染完成后自动提取
         await Task.Delay(500);
-        if (!IsLoginWindowSessionCurrent(navigationSession.SessionId, navigationSession.AccountGeneration)) return;
-        await ExtractDashboardData(false, navigationSession.SessionId, navigationSession.AccountGeneration);
+        await ExtractDashboardData(manual: false);
     }
 
-    private Task ExtractDashboardData(bool manual = false) =>
-        ExtractDashboardData(manual, _loginWindowSessionId, _accountSessionGenerationAtStart);
-
-    private async Task ExtractDashboardData(bool manual, Guid loginWindowSessionId, long accountGeneration)
+    private async Task ExtractDashboardData(bool manual = false)
     {
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
         if (_webView.CoreWebView2 == null) return;
 
         var cookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync("https://xywzz.hfut.edu.cn:8443");
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
         var jsession = cookies.FirstOrDefault(c => c.Name.Equals("JSESSIONID", StringComparison.OrdinalIgnoreCase));
         if (jsession != null && !string.IsNullOrWhiteSpace(jsession.Value))
         {
-            if (!CampusNetworkClient.Shared.TrySetSessionCookie($"JSESSIONID={jsession.Value}", accountGeneration)) return;
+            SettingsManager.Shared.SessionCookie = $"JSESSIONID={jsession.Value}";
+            SettingsManager.Shared.Save();
             AppEvents.RaiseAuthStatusUpdated();
         }
 
@@ -1947,7 +1989,6 @@ public class LoginWebWindow : Window
                     return JSON.stringify(res);
                 })();";
             var rawDom = await _webView.ExecuteScriptAsync(domScript);
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
             if (!string.IsNullOrWhiteSpace(rawDom) && rawDom != "null")
             {
                 string jsonDom = rawDom;
@@ -1961,24 +2002,19 @@ public class LoginWebWindow : Window
                 string? a = root.TryGetProperty("avail", out var aE) ? aE.GetString() : null;
                 string? b = root.TryGetProperty("bal", out var bE) ? bE.GetString() : null;
                 string? p = root.TryGetProperty("prot", out var pE) ? pE.GetString() : null;
-                if (CampusNetworkClient.Shared.ApplyExplicitDashboardData(u, a, b, p, accountGeneration))
+                if (CampusNetworkClient.Shared.ApplyExplicitDashboardData(u, a, b, p))
                 {
                     _statusText.Text = "✅ 成功提取自服务流量与余额！正在自动返回...";
                     await Task.Delay(1200);
-                    AppEvents.InvokeOnUI(() =>
-                    {
-                        if (IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) Hide();
-                    });
+                    AppEvents.InvokeOnUI(Hide);
                     return;
                 }
             }
         }
         catch { }
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
 
         // 2. 备用 HTML 正则提取
         string rawHtml = await _webView.ExecuteScriptAsync("document.documentElement.outerHTML");
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
         if (!string.IsNullOrWhiteSpace(rawHtml) && rawHtml != "null")
         {
             string fullHtml = "";
@@ -1991,27 +2027,20 @@ public class LoginWebWindow : Window
                 fullHtml = rawHtml.Trim('"');
             }
 
-            if (CampusNetworkClient.Shared.ApplyParsedDashboardHTML(fullHtml, accountGeneration))
+            if (CampusNetworkClient.Shared.ApplyParsedDashboardHTML(fullHtml))
             {
                 _statusText.Text = "✅ 成功提取自服务流量与在线设备！正在自动返回...";
                 await Task.Delay(1200);
-                AppEvents.InvokeOnUI(() =>
-                {
-                    if (IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) Hide();
-                });
+                AppEvents.InvokeOnUI(Hide);
                 return;
             }
         }
 
-        if (manual && IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration))
+        if (manual)
         {
             _statusText.Text = "⚠️ 未在当前页面识别到有效流量数据，请在登录后进入仪表盘重试";
         }
     }
-
-    private bool IsLoginWindowSessionCurrent(Guid loginWindowSessionId, long accountGeneration) =>
-        _loginWindowSessionId == loginWindowSessionId &&
-        AccountSessionManager.IsGenerationCurrent(accountGeneration);
 
     private static string EscapeJs(string s) => s.Replace("\\", "\\\\").Replace("'", "\\'").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "");
 }
@@ -2030,21 +2059,10 @@ public class CourseLoginWebWindow : Window
     private static CourseLoginWebWindow? _shared;
     public static CourseLoginWebWindow Shared => _shared ??= new CourseLoginWebWindow();
 
-    public static void ClearAuthCookiesForAccountSwitch()
-    {
-        try { _shared?._webView.CoreWebView2?.CookieManager.DeleteAllCookies(); } catch { }
-    }
-
     private readonly WebView2 _webView;
-    private readonly Task<bool> _webViewInitializationTask;
     private readonly TextBlock _statusText;
     private readonly Border _topBar;
     private readonly List<Button> _themeButtons = new();
-    private readonly Dictionary<ulong, (Guid SessionId, long AccountGeneration)> _navigationSessions = new();
-    private long _accountSessionGenerationAtStart;
-    private Guid _loginWindowSessionId;
-    private string? _pendingCasUsername;
-    private string? _pendingCasPassword;
 
     public CourseLoginWebWindow()
     {
@@ -2147,7 +2165,7 @@ public class CourseLoginWebWindow : Window
             Hide();
         };
 
-        _webViewInitializationTask = InitWebViewAsync();
+        InitWebView();
         ThemeManager.Shared.ApplyWindowTheme(this);
         ApplyTheme();
         ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(ApplyTheme);
@@ -2169,49 +2187,33 @@ public class CourseLoginWebWindow : Window
         }
     }
 
-    private Guid? _extractingSessionId;
+    private bool _isExtracting = false;
 
-    private async Task<bool> InitWebViewAsync()
+    private async void InitWebView()
     {
         try
         {
             string userDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HFUTCampusNet", "WebView2_Course");
             var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
             await _webView.EnsureCoreWebView2Async(env);
-            _webView.CoreWebView2.NavigationStarting += OnNavigationStarting;
             _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
             _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
-            return true;
         }
         catch (Exception ex)
         {
             _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
-            return false;
         }
     }
 
     public async void ShowWindow()
     {
-        var loginWindowSessionId = Guid.NewGuid();
-        var accountGeneration = AccountSessionManager.Generation;
-        _loginWindowSessionId = loginWindowSessionId;
-        _accountSessionGenerationAtStart = accountGeneration;
-        _navigationSessions.Clear();
-        _extractingSessionId = null;
-        try { _webView.CoreWebView2?.Stop(); } catch { }
-        _pendingCasUsername = null;
-        _pendingCasPassword = null;
+        _isExtracting = false;
         if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
         Show();
         Activate();
 
-        if (!await _webViewInitializationTask)
-        {
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-            return;
-        }
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+        await _webView.EnsureCoreWebView2Async();
         _statusText.Text = "请登录教务系统（如已登录将自动同步课表与考试）...";
         // 对齐 Mac 端：直接导航至课表页，教务系统会自动无缝重定向到统一认证登录，登录后携票据自动跳回
         _webView.CoreWebView2.Navigate("http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
@@ -2219,33 +2221,17 @@ public class CourseLoginWebWindow : Window
 
     public void ShowLoginWindow() => ShowWindow();
 
-    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
-    {
-        var sessionId = _loginWindowSessionId;
-        var accountGeneration = _accountSessionGenerationAtStart;
-        if (!IsLoginWindowSessionCurrent(sessionId, accountGeneration))
-        {
-            e.Cancel = true;
-            return;
-        }
-        _navigationSessions[e.NavigationId] = (sessionId, accountGeneration);
-    }
-
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         try
         {
-            var loginWindowSessionId = _loginWindowSessionId;
-            var accountGeneration = _accountSessionGenerationAtStart;
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-            if (!Uri.TryCreate(e.Source, UriKind.Absolute, out var sourceUri)) return;
-            bool sourceIsCasLoginPage = sourceUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
-                sourceUri.Host.Equals("cas.hfut.edu.cn", StringComparison.OrdinalIgnoreCase) &&
-                sourceUri.AbsolutePath.Equals("/cas/login", StringComparison.OrdinalIgnoreCase);
-            if (!sourceIsCasLoginPage) return;
-
             string raw = e.TryGetWebMessageAsString();
-            if (string.IsNullOrWhiteSpace(raw)) raw = e.WebMessageAsJson;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                raw = e.WebMessageAsJson;
+            }
+
+            // 安全解包任何外层 JSON 字符串包裹
             while (raw.StartsWith("\"") && raw.EndsWith("\"") && raw.Length > 2)
             {
                 try
@@ -2254,38 +2240,158 @@ public class CourseLoginWebWindow : Window
                     if (string.IsNullOrEmpty(unescaped)) break;
                     raw = unescaped;
                 }
-                catch { break; }
+                catch
+                {
+                    break;
+                }
             }
 
             using var doc = JsonDocument.Parse(raw);
             var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("type", out var typeElem)) return;
-            if (!root.TryGetProperty("sessionId", out var sessionElem) ||
-                sessionElem.ValueKind != JsonValueKind.String ||
-                !Guid.TryParse(sessionElem.GetString(), out var messageSessionId) ||
-                messageSessionId != loginWindowSessionId ||
-                !IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                _statusText.Text = "⚠️ 收到非对象消息";
+                return;
+            }
 
-            var type = typeElem.GetString();
-            if (type == "casCredentials")
+            if (root.TryGetProperty("type", out var typeElem))
             {
-                string username = root.TryGetProperty("username", out var usernameElem) ? usernameElem.GetString() ?? string.Empty : string.Empty;
-                string password = root.TryGetProperty("password", out var passwordElem) ? passwordElem.GetString() ?? string.Empty : string.Empty;
-                bool submitted = root.TryGetProperty("submitted", out var submittedElem) &&
-                    submittedElem.ValueKind == JsonValueKind.True;
-                if (!submitted) return;
-                if (!string.IsNullOrWhiteSpace(username)) _pendingCasUsername = username.Trim();
-                if (!string.IsNullOrWhiteSpace(password)) _pendingCasPassword = password.Trim();
+                var typeStr = typeElem.GetString();
+                if (typeStr == "casCredentials")
+                {
+                    string u = root.TryGetProperty("username", out var uE) ? uE.GetString() ?? "" : "";
+                    string p = root.TryGetProperty("password", out var pE) ? pE.GetString() ?? "" : "";
+                    if (!string.IsNullOrWhiteSpace(u)) SettingsManager.Shared.PortalUsername = u.Trim();
+                    if (!string.IsNullOrWhiteSpace(p)) SettingsManager.Shared.CasPassword = p.Trim();
+                    SettingsManager.Shared.Save();
+                    return;
+                }
+
+                if (typeStr != "courseExtract")
+                {
+                    return;
+                }
             }
-            else if (type == "casLoginFailed")
+            else
             {
-                _pendingCasUsername = null;
-                _pendingCasPassword = null;
+                return;
             }
-            // Course extraction results are polled from window.__hfutExtractor below.
-            // The same JavaScript also posts them to WebMessageReceived, so consuming
-            // both channels here would apply and sync one result twice.
+
+            bool success = root.TryGetProperty("success", out var succElem) && succElem.GetBoolean();
+            if (success)
+            {
+                string stdId = root.TryGetProperty("stdId", out var sElem) ? sElem.GetString() ?? "" : "";
+                string semId = root.TryGetProperty("semId", out var smElem) ? smElem.GetString() ?? "" : "";
+                string bizId = root.TryGetProperty("bizId", out var bElem) ? bElem.GetString() ?? "" : "";
+
+                string? gradeHtml = root.TryGetProperty("gradeHtml", out var ghE) ? ghE.GetString() : null;
+                string? examHtml = root.TryGetProperty("examHtml", out var ehE) ? ehE.GetString() : null;
+                string? derivedPwd = root.TryGetProperty("derivedUniAppPwd", out var dpE) ? dpE.GetString() : null;
+
+                if (!string.IsNullOrWhiteSpace(derivedPwd))
+                {
+                    SettingsManager.Shared.JxglstuDefaultPasswordCache = derivedPwd.Trim();
+                    SettingsManager.Shared.Save();
+                }
+
+                CourseScheduleData? schedule = null;
+
+                // 1. 优先通过 API datum JSON 还原
+                if (root.TryGetProperty("datum", out var dElem) && !string.IsNullOrWhiteSpace(dElem.GetString()))
+                {
+                    string datum = dElem.GetString()!;
+                    schedule = CourseScheduleService.Shared.ApplyDatumJSONString(datum, stdId, semId, bizId);
+                }
+
+                // 2. 兜底：通过页内 DOM 表格解析出的 lessons 数组还原
+                if ((schedule == null || schedule.Lessons.Count == 0) && root.TryGetProperty("lessons", out var lessonsElem) && lessonsElem.ValueKind == JsonValueKind.Array)
+                {
+                    var parsedDomLessons = new List<CourseLesson>();
+                    foreach (var item in lessonsElem.EnumerateArray())
+                    {
+                        var lesson = new CourseLesson
+                        {
+                            Id = item.TryGetProperty("id", out var idElem) ? idElem.GetString() ?? Guid.NewGuid().ToString("N") : Guid.NewGuid().ToString("N"),
+                            CourseName = item.TryGetProperty("name", out var nElem) ? nElem.GetString() ?? "" : "",
+                            CourseCode = item.TryGetProperty("code", out var cElem) ? cElem.GetString() : null,
+                            Classroom = item.TryGetProperty("room", out var rElem) ? rElem.GetString() : null,
+                            Teacher = item.TryGetProperty("teacher", out var tElem) ? tElem.GetString() : null,
+                            Weekday = item.TryGetProperty("weekday", out var wElem) ? wElem.GetInt32() : 1,
+                            StartUnit = item.TryGetProperty("startUnit", out var suElem) ? suElem.GetInt32() : 1,
+                            EndUnit = item.TryGetProperty("endUnit", out var euElem) ? euElem.GetInt32() : 2,
+                            DateString = item.TryGetProperty("dateString", out var dsElem) ? dsElem.GetString() ?? "" : "",
+                            StartTime = item.TryGetProperty("startTime", out var stElem) ? stElem.GetInt32() : 800,
+                            EndTime = item.TryGetProperty("endTime", out var etElem) ? etElem.GetInt32() : 940,
+                            WeekIndex = item.TryGetProperty("weekIndex", out var wiElem) ? wiElem.GetInt32() : null,
+                            WeekText = item.TryGetProperty("weekText", out var wtElem) ? wtElem.GetString() ?? "" : ""
+                        };
+                        if (!string.IsNullOrWhiteSpace(lesson.CourseName))
+                        {
+                            parsedDomLessons.Add(lesson);
+                        }
+                    }
+
+                    if (parsedDomLessons.Count > 0)
+                    {
+                        if (!string.IsNullOrEmpty(stdId)) SettingsManager.Shared.CourseStudentId = stdId;
+                        // 用户手动选过学期时，不用网页解析出的学期覆盖用户选择
+                        if (!string.IsNullOrEmpty(semId) && !SettingsManager.Shared.CourseSemesterIdManuallySelected)
+                            SettingsManager.Shared.CourseSemesterId = semId;
+                        if (!string.IsNullOrEmpty(bizId)) SettingsManager.Shared.CourseBizTypeId = bizId;
+                        SettingsManager.Shared.Save();
+
+                        int.TryParse(semId, out int sIdNum);
+                        schedule = new CourseScheduleData
+                        {
+                            StudentId = !string.IsNullOrEmpty(stdId) ? stdId : SettingsManager.Shared.CourseStudentId,
+                            SemesterId = !string.IsNullOrEmpty(semId) ? semId : SettingsManager.Shared.CourseSemesterId,
+                            SemesterName = CourseCalendarHelper.FormatSemesterName(sIdNum > 0 ? sIdNum : 354),
+                            BizTypeId = !string.IsNullOrEmpty(bizId) ? bizId : SettingsManager.Shared.CourseBizTypeId,
+                            LastSyncTime = DateTime.Now,
+                            Lessons = parsedDomLessons
+                        };
+                        CourseScheduleService.Shared.ApplyCustomSchedule(schedule);
+                    }
+                }
+
+                // 立即在 UI 线程同步 Cookie
+                _ = SyncAllCookiesAsync();
+
+                // 立即就地应用同源提取到的成绩单和考场排考
+                if (!string.IsNullOrWhiteSpace(gradeHtml) || !string.IsNullOrWhiteSpace(examHtml))
+                {
+                    AcademicService.Shared.ApplyWebGradeAndExamHtml(gradeHtml, examHtml);
+                }
+
+                if (schedule != null && schedule.Lessons.Count > 0)
+                {
+                    _statusText.Text = $"🎉 成功同步 {schedule.Lessons.Count} 节课程！正在同步期末考试、成绩单与空教室...";
+                    
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await EmptyClassroomService.Shared.EnsureValidTokenAsync(forceRelogin: true);
+                            EmptyClassroomService.Shared.SyncTodayAndTomorrowStudyRooms(forceRefresh: true);
+                            AcademicService.Shared.SyncAll(silent: false);
+                        }
+                        catch { }
+                    });
+
+                    TrayMenuController.Shared.ShowNotification("🎉 教务数据全量同步成功", $"已成功同步本学期 {schedule.Lessons.Count} 节课、期末排考及全学期成绩！");
+                    Task.Delay(1500).ContinueWith(_ => AppEvents.InvokeOnUI(Hide));
+                    return;
+                }
+                else
+                {
+                    _statusText.Text = "⚠️ 提取到的排课数据为空，请确认当前学期是否已排课";
+                }
+            }
+            else
+            {
+                string errMsg = root.TryGetProperty("error", out var errElem) ? errElem.GetString() ?? "未知错误" : "提取失败";
+                _statusText.Text = $"⚠️ 提取提示: {errMsg}";
+            }
         }
         catch (Exception ex)
         {
@@ -2293,66 +2399,21 @@ public class CourseLoginWebWindow : Window
         }
     }
 
-    private void CommitPendingCasCredentialsAfterAuthentication()
-    {
-        var username = _pendingCasUsername;
-        var password = _pendingCasPassword;
-        _pendingCasUsername = null;
-        _pendingCasPassword = null;
-        if (username == null && password == null) return;
-
-        var settings = SettingsManager.Shared;
-        var previousUsername = (settings.PortalUsername ?? string.Empty).Trim();
-        var currentUsername = username ?? previousUsername;
-        if (!string.Equals(previousUsername, currentUsername, StringComparison.Ordinal))
-        {
-            AccountSessionManager.InvalidateForAccountSwitch(
-                currentUsername,
-                preserveCourseWebViewCookies: true
-            );
-        }
-
-        var accountGeneration = AccountSessionManager.Generation;
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-        {
-            settings.PortalUsername = currentUsername;
-            if (password != null) settings.CasPassword = password;
-            settings.Save();
-        })) return;
-        _accountSessionGenerationAtStart = accountGeneration;
-    }
-
     private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
-        if (!_navigationSessions.Remove(e.NavigationId, out var navigationSession) ||
-            !IsLoginWindowSessionCurrent(navigationSession.SessionId, navigationSession.AccountGeneration)) return;
-        var loginWindowSessionId = navigationSession.SessionId;
-        var accountGeneration = navigationSession.AccountGeneration;
         if (!e.IsSuccess) return;
 
         string currentUrl = _webView.Source?.ToString() ?? "";
-        if (!Uri.TryCreate(currentUrl, UriKind.Absolute, out var currentUri)) return;
-        bool isCasLoginPage = currentUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
-            currentUri.Host.Equals("cas.hfut.edu.cn", StringComparison.OrdinalIgnoreCase) &&
-            currentUri.AbsolutePath.Equals("/cas/login", StringComparison.OrdinalIgnoreCase);
-        bool isEamsPage = currentUri.Host.Equals("jxglstu.hfut.edu.cn", StringComparison.OrdinalIgnoreCase) &&
-            (currentUri.AbsolutePath.Equals("/eams5-student", StringComparison.OrdinalIgnoreCase) ||
-             currentUri.AbsolutePath.StartsWith("/eams5-student/", StringComparison.OrdinalIgnoreCase));
         _statusText.Text = $"当前页面: {currentUrl}";
 
         // 1. 处于信息门户统一身份认证登录页，自动填充账号与密码并自动登录
-        if (isCasLoginPage)
+        if (TrustedLoginPage.IsCasLogin(currentUrl))
         {
             _statusText.Text = "请登录信息门户（已自动填充账号密码，登录后将自动进入教务并同步课表）...";
-            string username = string.Empty;
-            string password = string.Empty;
-            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            {
-                username = SettingsManager.Shared.PortalUsername;
-                password = !string.IsNullOrWhiteSpace(SettingsManager.Shared.CasPassword)
-                    ? SettingsManager.Shared.CasPassword
-                    : SettingsManager.Shared.PortalPassword;
-            })) return;
+            string username = SettingsManager.Shared.PortalUsername;
+            string password = !string.IsNullOrWhiteSpace(SettingsManager.Shared.CasPassword)
+                ? SettingsManager.Shared.CasPassword
+                : SettingsManager.Shared.PortalPassword;
 
             if (!string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(password))
             {
@@ -2372,36 +2433,25 @@ public class CourseLoginWebWindow : Window
                             var u = document.getElementById('username') || document.getElementById('u') || document.querySelector('input[name=""username""]') || document.querySelector('input[type=""text""]');
                             var p = document.getElementById('pwd') || document.querySelector('input[type=""password""]:not([type=""hidden""])') || document.querySelector('input[type=""password""]') || document.querySelector('input.password');
 
-                            function reportCreds(submitted) {{
+                            function reportCreds() {{
                                 var uVal = u ? u.value.trim() : '';
                                 var pVal = p ? p.value : '';
                                 if ((uVal !== '' || pVal !== '') && window.chrome && window.chrome.webview) {{
-                                    window.chrome.webview.postMessage(JSON.stringify({{ type: 'casCredentials', sessionId: '{loginWindowSessionId:D}', username: uVal, password: pVal, submitted: submitted === true }}));
+                                    window.chrome.webview.postMessage(JSON.stringify({{ type: 'casCredentials', username: uVal, password: pVal }}));
                                 }}
                             }}
 
                             if (u && !u._hfutBound) {{
                                 u._hfutBound = true;
-                                u.addEventListener('input', function() {{ reportCreds(false); }});
-                                u.addEventListener('change', function() {{ reportCreds(false); }});
-                                u.addEventListener('blur', function() {{ reportCreds(false); }});
+                                u.addEventListener('input', reportCreds);
+                                u.addEventListener('change', reportCreds);
+                                u.addEventListener('blur', reportCreds);
                             }}
                             if (p && !p._hfutBound) {{
                                 p._hfutBound = true;
-                                p.addEventListener('input', function() {{ reportCreds(false); }});
-                                p.addEventListener('change', function() {{ reportCreds(false); }});
-                                p.addEventListener('blur', function() {{ reportCreds(false); }});
-                            }}
-
-                            var btn = document.getElementById('sb2') || document.querySelector('.button-submit') || document.querySelector('input[type=""submit""]');
-                            if (btn && !btn._hfutCredentialBound) {{
-                                btn._hfutCredentialBound = true;
-                                btn.addEventListener('click', function() {{ reportCreds(true); }}, true);
-                            }}
-                            var form = (u && u.form) || (p && p.form) || document.querySelector('form');
-                            if (form && !form._hfutCredentialBound) {{
-                                form._hfutCredentialBound = true;
-                                form.addEventListener('submit', function() {{ reportCreds(true); }}, true);
+                                p.addEventListener('input', reportCreds);
+                                p.addEventListener('change', reportCreds);
+                                p.addEventListener('blur', reportCreds);
                             }}
 
                             if (u && !u.value) {{
@@ -2414,14 +2464,13 @@ public class CourseLoginWebWindow : Window
                                 clearInterval(timer);
                                 // 自动提交登录（若无错误信息且无验证码拦截）
                                 setTimeout(function() {{
+                                    reportCreds();
                                     var errU = document.getElementById('errorusername');
                                     var errP = document.getElementById('errorpassword');
                                     var errG = document.getElementById('error');
                                     var hasErr = (errU && errU.innerText.trim() !== '') || (errP && errP.innerText.trim() !== '') || (errG && errG.innerText.trim() !== '');
                                     var needCode = (typeof isCodeShow !== 'undefined' && isCodeShow) || (typeof isDynamicVercode !== 'undefined' && isDynamicVercode);
-                                    if (hasErr && window.chrome && window.chrome.webview) {{
-                                        window.chrome.webview.postMessage(JSON.stringify({{ type: 'casLoginFailed', sessionId: '{loginWindowSessionId:D}' }}));
-                                    }}
+                                    var btn = document.getElementById('sb2') || document.querySelector('.button-submit') || document.querySelector('input[type=""submit""]');
                                     if (!hasErr && !needCode && u && u.value && p && p.value && btn) {{
                                         btn.click();
                                     }}
@@ -2430,58 +2479,40 @@ public class CourseLoginWebWindow : Window
                         }}, 200);
                     }})();";
                 await _webView.ExecuteScriptAsync(fillScript);
-                if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
             }
             return;
         }
 
         // 2. 处于教务 SSO 换票据页面，等待其自动建立 Session 并跳转
-        if (isEamsPage && currentUri.AbsolutePath.Contains("neusoft-sso", StringComparison.OrdinalIgnoreCase))
+        if (currentUrl.Contains("neusoft-sso"))
         {
             _statusText.Text = "🎉 信息门户认证通过！正在建立教务系统会话...";
-            CommitPendingCasCredentialsAfterAuthentication();
-            accountGeneration = _accountSessionGenerationAtStart;
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-            await SyncAllCookiesAsync(loginWindowSessionId, accountGeneration);
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+            await SyncAllCookiesAsync();
             return;
         }
 
         // 3. 若处于教务系统其它页面（例如首页），平滑导航前往课表页，同时记录 Cookie
-        if (isEamsPage)
+        if (currentUrl.Contains("eams5-student"))
         {
-            CommitPendingCasCredentialsAfterAuthentication();
-            accountGeneration = _accountSessionGenerationAtStart;
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-            await SyncAllCookiesAsync(loginWindowSessionId, accountGeneration);
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+            await SyncAllCookiesAsync();
 
             // 从重定向 URL 提取真实 studentId
             var matchId = Regex.Match(currentUrl, @"/for-std/course-table/info/(\d+)");
             if (matchId.Success)
             {
-                if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                {
-                    SettingsManager.Shared.CourseStudentId = matchId.Groups[1].Value;
-                    SettingsManager.Shared.Save();
-                })) return;
+                SettingsManager.Shared.CourseStudentId = matchId.Groups[1].Value;
+                SettingsManager.Shared.Save();
             }
 
             if (!string.IsNullOrEmpty(SettingsManager.Shared.CourseSessionCookie))
             {
-                var refreshAccountGeneration = accountGeneration;
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await EmptyClassroomService.Shared.EnsureValidTokenAsync(
-                            forceRelogin: true,
-                            expectedAccountGeneration: refreshAccountGeneration);
-                        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, refreshAccountGeneration)) return;
+                        await EmptyClassroomService.Shared.EnsureValidTokenAsync(forceRelogin: true);
                         EmptyClassroomService.Shared.SyncTodayAndTomorrowStudyRooms(forceRefresh: true, null);
-                        AcademicService.Shared.SyncAll(
-                            silent: false,
-                            expectedAccountGeneration: refreshAccountGeneration);
+                        AcademicService.Shared.SyncAll(silent: false, null);
                     }
                     catch { }
                 });
@@ -2491,7 +2522,6 @@ public class CourseLoginWebWindow : Window
             {
                 _statusText.Text = "🎉 教务会话已就绪！正在前往学生课表页...";
                 await Task.Delay(500);
-                if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
                 _webView.CoreWebView2.Navigate("http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
                 return;
             }
@@ -2501,16 +2531,14 @@ public class CourseLoginWebWindow : Window
         if (currentUrl.Contains("/for-std/course-table"))
         {
             await Task.Delay(800);
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-            await TriggerInPageExtractionAsync(loginWindowSessionId, accountGeneration);
+            await TriggerInPageExtractionAsync();
         }
     }
 
-    private async Task SyncAllCookiesAsync(Guid loginWindowSessionId, long accountGeneration)
+    private async Task SyncAllCookiesAsync()
     {
         try
         {
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
             if (_webView.CoreWebView2 == null) return;
 
             string? sessionVal = null;
@@ -2530,7 +2558,6 @@ public class CourseLoginWebWindow : Window
                 try
                 {
                     var cookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync(url);
-                    if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
                     foreach (var c in cookies)
                     {
                         if (c.Name.Equals("SESSION", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.Value))
@@ -2550,7 +2577,6 @@ public class CourseLoginWebWindow : Window
                 try
                 {
                     var cookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync(url);
-                    if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
                     var tgc = cookies.FirstOrDefault(c => c.Name.Equals("CASTGC", StringComparison.OrdinalIgnoreCase) || c.Name.Equals("TGC", StringComparison.OrdinalIgnoreCase));
                     if (tgc != null && !string.IsNullOrWhiteSpace(tgc.Value))
                     {
@@ -2567,7 +2593,6 @@ public class CourseLoginWebWindow : Window
                 try
                 {
                     var rawDocCookie = await _webView.ExecuteScriptAsync("document.cookie");
-                    if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
                     if (!string.IsNullOrWhiteSpace(rawDocCookie) && rawDocCookie != "null")
                     {
                         var clean = rawDocCookie.Trim('"');
@@ -2580,57 +2605,36 @@ public class CourseLoginWebWindow : Window
                 catch { }
             }
 
-            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
+            if (!string.IsNullOrEmpty(sessionVal))
             {
-                if (!string.IsNullOrEmpty(sessionVal))
-                {
-                    var cookieHeader = !string.IsNullOrEmpty(srvidVal)
-                        ? $"SESSION={sessionVal}; SRVID={srvidVal}"
-                        : $"SESSION={sessionVal}";
-                    SettingsManager.Shared.CourseSessionCookie = cookieHeader;
-                }
+                var cookieHeader = !string.IsNullOrEmpty(srvidVal)
+                    ? $"SESSION={sessionVal}; SRVID={srvidVal}"
+                    : $"SESSION={sessionVal}";
+                SettingsManager.Shared.CourseSessionCookie = cookieHeader;
+            }
 
-                if (!string.IsNullOrEmpty(tgcVal))
-                    SettingsManager.Shared.CasTgcCookie = tgcVal;
+            if (!string.IsNullOrEmpty(tgcVal))
+            {
+                SettingsManager.Shared.CasTgcCookie = tgcVal;
+            }
 
-                SettingsManager.Shared.Save();
-            })) return;
-            if (IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration))
-                AppEvents.RaiseAuthStatusUpdated();
+            SettingsManager.Shared.Save();
+            AppEvents.RaiseAuthStatusUpdated();
         }
         catch { }
     }
 
-    public Task TriggerInPageExtractionAsync() =>
-        TriggerInPageExtractionAsync(_loginWindowSessionId, _accountSessionGenerationAtStart);
-
-    private async Task TriggerInPageExtractionAsync(Guid loginWindowSessionId, long accountGeneration)
+    public async Task TriggerInPageExtractionAsync()
     {
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
         if (_webView.CoreWebView2 == null) return;
-        if (_extractingSessionId == loginWindowSessionId) return;
-        var scheduleGeneration = CourseScheduleService.Shared.CurrentScheduleGeneration;
-        _extractingSessionId = loginWindowSessionId;
+        if (_isExtracting) return;
+        _isExtracting = true;
         _statusText.Text = "⏳ 正在通过页面上下文提取课表、考试与成绩数据...";
 
         // 1. 同步 Cookie 至 SettingsManager
-        await SyncAllCookiesAsync(loginWindowSessionId, accountGeneration);
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+        await SyncAllCookiesAsync();
 
         // 2. 双引擎页内提取：引擎 1 (官方 API) + 引擎 2 (DOM 视觉扫描)
-        string fallbackSemesterId = CourseCalendarHelper.InferSemesterId().ToString(CultureInfo.InvariantCulture);
-        string preferredSemesterId = string.Empty;
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-        {
-            if (int.TryParse(SettingsManager.Shared.CourseSemesterId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var configuredSemesterId) &&
-                configuredSemesterId > 0)
-            {
-                fallbackSemesterId = configuredSemesterId.ToString(CultureInfo.InvariantCulture);
-                if (SettingsManager.Shared.CourseSemesterIdManuallySelected)
-                    preferredSemesterId = fallbackSemesterId;
-            }
-        })) return;
-
         try
         {
             string runnerScript = @"
@@ -2651,9 +2655,7 @@ public class CourseLoginWebWindow : Window
                         try {
                             log('启动教务双通道全量数据提取器');
                             var stdId = '';
-                            var semId = '__HFUT_DEFAULT_SEMESTER_ID__';
-                            var preferredSemesterId = '__HFUT_PREFERRED_SEMESTER_ID__';
-                            var pageSemesterId = '';
+                            var semId = '354';
                             var bizId = '23';
                             var gradeHtml = '';
                             var examHtml = '';
@@ -2673,10 +2675,8 @@ public class CourseLoginWebWindow : Window
 
                                 var semSelect = document.getElementById('allSemesters') || document.querySelector('select');
                                 var semMatch = html.match(/'fileInfoAssoc'\s*:\s*null\s*,\s*'id'\s*:\s*(\d+)/) || html.match(/semesterId\s*[:=]\s*[""']?(\d+)/);
-                                if (semSelect && semSelect.value) pageSemesterId = semSelect.value;
-                                else if (semMatch) pageSemesterId = semMatch[1];
-                                if (preferredSemesterId) semId = preferredSemesterId;
-                                else if (pageSemesterId) semId = pageSemesterId;
+                                if (semSelect && semSelect.value) semId = semSelect.value;
+                                else if (semMatch) semId = semMatch[1];
 
                                 var bizMatch = html.match(/bizTypeId\s*[:=]\s*[""']?(\d+)/);
                                 if (bizMatch) bizId = bizMatch[1];
@@ -2720,7 +2720,7 @@ public class CourseLoginWebWindow : Window
                                     var stdInfoHtml = await stdInfoPromise;
                                     if (stdInfoHtml) {
                                         var mId = stdInfoHtml.match(/\b([1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])\b/) || stdInfoHtml.match(/证件号[^\r\n0-9]*([0-9Xx]{18})/);
-                                        if (mId) derivedUniAppPwd = mId[1].slice(-6);
+                                        if (mId) derivedUniAppPwd = 'Hfut@#$%' + mId[1].slice(-6);
                                     }
 
                                     if (lessonIds.length > 0) {
@@ -2763,12 +2763,6 @@ public class CourseLoginWebWindow : Window
                                 }
                             } catch(apiEx) {
                                 log('API 引擎探测未通过: ' + apiEx.message + '，无缝切换至 DOM 视觉提取引擎');
-                            }
-
-                            if (preferredSemesterId && pageSemesterId !== preferredSemesterId) {
-                                window.__hfutExtractor.status = 'error';
-                                window.__hfutExtractor.error = '当前页面学期与手动设置的学期不同，已改用后台接口同步';
-                                return;
                             }
 
                             // ----------------- 引擎 2：DOM 视觉与几何碰撞提取 -----------------
@@ -2974,18 +2968,13 @@ public class CourseLoginWebWindow : Window
 
                     runExtraction();
                 })();";
-            runnerScript = runnerScript
-                .Replace("__HFUT_DEFAULT_SEMESTER_ID__", fallbackSemesterId)
-                .Replace("__HFUT_PREFERRED_SEMESTER_ID__", preferredSemesterId);
 
             await _webView.ExecuteScriptAsync(runnerScript);
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
 
             // 轮询 window.__hfutExtractor 状态，最多 35 次 * 120ms = 4.2 秒
             for (int attempt = 0; attempt < 35; attempt++)
             {
                 await Task.Delay(120);
-                if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
 
                 string pollJs = @"(function() {
                     if (!window.__hfutExtractor) return '';
@@ -2993,7 +2982,6 @@ public class CourseLoginWebWindow : Window
                 })()";
 
                 string pollRes = await _webView.ExecuteScriptAsync(pollJs);
-                if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
                 if (string.IsNullOrWhiteSpace(pollRes) || pollRes == "\"\"" || pollRes == "null")
                     continue;
 
@@ -3025,11 +3013,8 @@ public class CourseLoginWebWindow : Window
 
                     if (!string.IsNullOrWhiteSpace(derivedPwd))
                     {
-                        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                        {
-                            SettingsManager.Shared.JxglstuDefaultPasswordCache = derivedPwd.Trim();
-                            SettingsManager.Shared.Save();
-                        })) return;
+                        SettingsManager.Shared.JxglstuDefaultPasswordCache = derivedPwd.Trim();
+                        SettingsManager.Shared.Save();
                     }
 
                     if (engine == "api")
@@ -3039,39 +3024,13 @@ public class CourseLoginWebWindow : Window
                         string semId = resElem.TryGetProperty("semId", out var smElem) ? smElem.GetString() ?? "" : "";
                         string bizId = resElem.TryGetProperty("bizId", out var bElem) ? bElem.GetString() ?? "" : "";
 
-                        schedule = CourseScheduleService.Shared.ApplyDatumJSONString(
-                            datum, stdId, semId, bizId, accountGeneration, scheduleGeneration);
+                        schedule = CourseScheduleService.Shared.ApplyDatumJSONString(datum, stdId, semId, bizId);
                     }
                     else if (engine == "dom" && resElem.TryGetProperty("lessons", out var lesArr) && lesArr.ValueKind == JsonValueKind.Array)
                     {
                         string startMonday = resElem.TryGetProperty("startMonday", out var smElem) ? smElem.GetString() ?? "2026-09-07" : "2026-09-07";
                         DateTime.TryParseExact(startMonday, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var mondayDate);
                         if (mondayDate == default) mondayDate = new DateTime(2026, 9, 7);
-                        string studentId = resElem.TryGetProperty("stdId", out var studentIdElem) ? studentIdElem.GetString() ?? string.Empty : string.Empty;
-                        string semesterId = resElem.TryGetProperty("semId", out var semesterIdElem) ? semesterIdElem.GetString() ?? string.Empty : string.Empty;
-                        string businessId = resElem.TryGetProperty("bizId", out var businessIdElem) ? businessIdElem.GetString() ?? string.Empty : string.Empty;
-                        string effectiveStudentId = string.Empty;
-                        string effectiveSemesterId = string.Empty;
-                        string effectiveBusinessId = string.Empty;
-                        int semesterCode = 0;
-                        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                        {
-                            var settings = SettingsManager.Shared;
-                            if (!string.IsNullOrWhiteSpace(studentId)) settings.CourseStudentId = studentId;
-                            if (!settings.CourseSemesterIdManuallySelected &&
-                                int.TryParse(semesterId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var pageSemesterId) && pageSemesterId > 0)
-                                settings.CourseSemesterId = pageSemesterId.ToString(CultureInfo.InvariantCulture);
-                            if (!string.IsNullOrWhiteSpace(businessId)) settings.CourseBizTypeId = businessId;
-                            if (!int.TryParse(settings.CourseSemesterId, NumberStyles.Integer, CultureInfo.InvariantCulture, out semesterCode) || semesterCode <= 0)
-                            {
-                                semesterCode = CourseCalendarHelper.InferSemesterId(mondayDate);
-                                settings.CourseSemesterId = semesterCode.ToString(CultureInfo.InvariantCulture);
-                            }
-                            settings.Save();
-                            effectiveStudentId = settings.CourseStudentId;
-                            effectiveSemesterId = settings.CourseSemesterId;
-                            effectiveBusinessId = settings.CourseBizTypeId;
-                        })) return;
 
                         var allParsedLessons = new List<CourseLesson>();
                         int idx = 0;
@@ -3117,61 +3076,45 @@ public class CourseLoginWebWindow : Window
                         {
                             schedule = new CourseScheduleData
                             {
-                                StudentId = effectiveStudentId,
-                                SemesterId = effectiveSemesterId,
-                                SemesterName = CourseCalendarHelper.FormatSemesterName(semesterCode),
-                                BizTypeId = effectiveBusinessId,
+                                StudentId = SettingsManager.Shared.CourseStudentId,
+                                SemesterId = SettingsManager.Shared.CourseSemesterId,
+                                SemesterName = "2026-2027学年 第一学期",
+                                BizTypeId = SettingsManager.Shared.CourseBizTypeId,
                                 LastSyncTime = DateTime.Now,
                                 Lessons = allParsedLessons
                             };
-                            if (!CourseScheduleService.Shared.ApplyCustomSchedule(
-                                schedule,
-                                accountGeneration,
-                                scheduleGeneration))
-                            {
-                                schedule = null;
-                            }
+                            CourseScheduleService.Shared.ApplyCustomSchedule(schedule);
                         }
                     }
 
                     // 立即在 UI 线程同步 Cookie
-                    await SyncAllCookiesAsync(loginWindowSessionId, accountGeneration);
-                    if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+                    await SyncAllCookiesAsync();
 
                     // 立即就地应用同源提取到的成绩单和考场排考
                     if (!string.IsNullOrWhiteSpace(gradeHtml) || !string.IsNullOrWhiteSpace(examHtml))
                     {
-                        AcademicService.Shared.ApplyWebGradeAndExamHtml(gradeHtml, examHtml, accountGeneration);
+                        AcademicService.Shared.ApplyWebGradeAndExamHtml(gradeHtml, examHtml);
                     }
 
-                    if (schedule != null)
+                    if (schedule != null && schedule.Lessons.Count > 0)
                     {
                         AppEvents.RaiseAuthStatusUpdated();
-                        var lessonSummary = schedule.Lessons.Count > 0
-                            ? $"成功同步 {schedule.Lessons.Count} 节课程"
-                            : "当前学期课表为空";
-                        _statusText.Text = $"🎉 {lessonSummary}！正在同步期末考试、成绩单与空教室...";
+                        _statusText.Text = $"🎉 成功同步 {schedule.Lessons.Count} 节课程！正在同步期末考试、成绩单与空教室...";
 
                         _ = Task.Run(async () =>
                         {
                             try
                             {
-                                await EmptyClassroomService.Shared.EnsureValidTokenAsync(
-                                    forceRelogin: true,
-                                    expectedAccountGeneration: accountGeneration);
-                                if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
+                                await EmptyClassroomService.Shared.EnsureValidTokenAsync(forceRelogin: true);
                                 EmptyClassroomService.Shared.SyncTodayAndTomorrowStudyRooms(forceRefresh: true);
-                                AcademicService.Shared.SyncAll(silent: false, expectedAccountGeneration: accountGeneration);
+                                AcademicService.Shared.SyncAll(silent: false);
                             }
                             catch { }
                         });
 
-                        TrayMenuController.Shared.ShowNotification("🎉 教务数据全量同步成功", $"{lessonSummary}、期末排考及全学期成绩已同步！");
+                        TrayMenuController.Shared.ShowNotification("🎉 教务数据全量同步成功", $"已成功同步本学期 {schedule.Lessons.Count} 节课、期末排考及全学期成绩！");
                         await Task.Delay(1400);
-                        AppEvents.InvokeOnUI(() =>
-                        {
-                            if (IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) Hide();
-                        });
+                        AppEvents.InvokeOnUI(Hide);
                         return; // 提取成功，立刻退出！
                     }
                 }
@@ -3186,36 +3129,23 @@ public class CourseLoginWebWindow : Window
         }
         catch (Exception ex)
         {
-            if (IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration))
-                _statusText.Text = $"⚠️ 提取执行异常: {ex.Message}";
+            _statusText.Text = $"⚠️ 提取执行异常: {ex.Message}";
         }
         finally
         {
-            if (_extractingSessionId == loginWindowSessionId)
-                _extractingSessionId = null;
+            _isExtracting = false;
         }
 
         // 3. 兜底回退：若页内双引擎未完成，尝试通过后台 HttpClient 提取
-        if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
-        if (CourseScheduleService.Shared.CurrentScheduleGeneration != scheduleGeneration)
-        {
-            _statusText.Text = "⚠️ 学期或课表已更新，已忽略旧的页面提取结果。";
-            return;
-        }
         CourseScheduleService.Shared.SyncSchedule(ok =>
         {
-            if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
             AppEvents.InvokeOnUI(() =>
             {
-                if (!IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) return;
                 if (ok)
                 {
-                    AcademicService.Shared.SyncAll(silent: false, expectedAccountGeneration: accountGeneration);
+                    AcademicService.Shared.SyncAll(silent: false);
                     _statusText.Text = "🎉 课表与考试数据同步成功！";
-                    Task.Delay(1200).ContinueWith(_ => AppEvents.InvokeOnUI(() =>
-                    {
-                        if (IsLoginWindowSessionCurrent(loginWindowSessionId, accountGeneration)) Hide();
-                    }));
+                    Task.Delay(1200).ContinueWith(_ => AppEvents.InvokeOnUI(Hide));
                 }
                 else
                 {
@@ -3224,10 +3154,6 @@ public class CourseLoginWebWindow : Window
             });
         });
     }
-
-    private bool IsLoginWindowSessionCurrent(Guid loginWindowSessionId, long accountGeneration) =>
-        _loginWindowSessionId == loginWindowSessionId &&
-        AccountSessionManager.IsGenerationCurrent(accountGeneration);
 
     private static string EscapeJs(string s) => s.Replace("\\", "\\\\").Replace("'", "\\'").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "");
 }

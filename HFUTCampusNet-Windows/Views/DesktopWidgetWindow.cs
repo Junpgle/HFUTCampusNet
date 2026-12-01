@@ -1038,7 +1038,7 @@ public sealed class DesktopWidgetWindow : Window
         if (_courseTitleLabel == null || _courseDetailLabel == null)
             return;
 
-        DateTime now = CourseCalendarHelper.BeijingNow;
+        DateTime now = DateTime.Now;
         int nowMin = EmptyClassroomService.CurrentMinutesOfDay(now);
         var service = EmptyClassroomService.Shared;
 
@@ -1128,9 +1128,8 @@ public sealed class DesktopWidgetWindow : Window
         }
 
         var todayLessons = schedule.TodayLessons(now);
-        string weekStr = schedule.CurrentWeek(now) is int currentWeek
-            ? $"第 {currentWeek} 周"
-            : "非教学周/假期";
+        int currentWeek = schedule.CurrentWeek(now) ?? 1;
+        string weekStr = $"第 {currentWeek} 周";
 
         var ongoing = schedule.CurrentLesson(now);
         var next = schedule.NextLesson(now);
@@ -1201,26 +1200,18 @@ public sealed class DesktopWidgetWindow : Window
         var schedule = CourseScheduleService.Shared.CurrentSchedule;
         if (schedule == null || schedule.Lessons.Count == 0)
         {
-            CourseScheduleWindow.Shared.ShowWindow(syncIfMissing: false);
-            var accountGeneration = AccountSessionManager.Generation;
+            CourseScheduleWindow.Shared.ShowWindow();
             CourseScheduleService.Shared.SyncSchedule((sched, err) =>
             {
-                if (!AccountSessionManager.IsGenerationCurrent(accountGeneration) ||
-                    sched != null || string.IsNullOrEmpty(err))
+                if (sched == null && !string.IsNullOrEmpty(err))
                 {
-                    return;
+                    CourseLoginWebWindow.Shared.ShowLoginWindow();
                 }
-
-                AppEvents.InvokeOnUI(() =>
-                {
-                    if (AccountSessionManager.IsGenerationCurrent(accountGeneration))
-                        CourseLoginWebWindow.Shared.ShowLoginWindow();
-                });
             });
             return;
         }
 
-        DateTime now = CourseCalendarHelper.BeijingNow;
+        DateTime now = DateTime.Now;
         int nowMin = EmptyClassroomService.CurrentMinutesOfDay(now);
         var studyRoom = EmptyClassroomService.Shared.CurrentStudyRoomItem();
         if (studyRoom != null)
@@ -1345,7 +1336,7 @@ public sealed class DesktopWidgetWindow : Window
                 // 槽位 3: 校园一卡通余额与今日消费
                 if (CampusCardService.Shared.LatestData is { } card)
                 {
-                    DateTime now = CourseCalendarHelper.BeijingNow;
+                    DateTime now = DateTime.Now;
                     string warn = card.IsLowBalance ? "余额偏低 · " : "";
                     int todayCount = card.TodayExpenseCount(now);
                     double todaySpent = card.TodaySpentRMB(now);
@@ -1364,7 +1355,7 @@ public sealed class DesktopWidgetWindow : Window
 
             case 4:
                 // 槽位 4: 考试与成绩
-                DateTime nowAc = CourseCalendarHelper.BeijingNow;
+                DateTime nowAc = DateTime.Now;
                 var snap = AcademicService.Shared.LatestData;
                 int unreadCount = AcademicService.Shared.UnreadGradeCount;
                 if (unreadCount > 0)
@@ -1450,7 +1441,7 @@ public sealed class DesktopWidgetWindow : Window
                 HistoryStatsWindow.Shared.ShowWindow(2);
                 break;
             case 4:
-                bool hasUpcoming = (AcademicService.Shared.LatestData?.UpcomingExams(CourseCalendarHelper.BeijingNow).Count ?? 0) > 0;
+                bool hasUpcoming = (AcademicService.Shared.LatestData?.UpcomingExams(DateTime.Now).Count ?? 0) > 0;
                 AcademicWindow.Shared.ShowWindow(hasUpcoming ? 1 : 0);
                 break;
             case 5:

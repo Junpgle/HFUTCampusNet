@@ -182,8 +182,7 @@ public sealed class ClassroomTimelineControl : FrameworkElement
         }
 
         // 4. 当前时间红色指示细线 (仅今天且在 08:00~22:00 时段显示)
-        var beijingNow = CourseCalendarHelper.BeijingNow;
-        int currentMin = NowMinutes > 0 ? NowMinutes : (beijingNow.Hour * 60 + beijingNow.Minute);
+        int currentMin = NowMinutes > 0 ? NowMinutes : (DateTime.Now.Hour * 60 + DateTime.Now.Minute);
         if (IsToday && currentMin >= startMin && currentMin <= endMin)
         {
             double nowX = (currentMin - startMin) / totalMinutes * totalW;
@@ -220,7 +219,6 @@ public sealed class EmptyClassroomWindow : Window
     // 状态与筛选参数
     private int _selectedCampusId = 6; // 默认宣城校区 (6)，翡翠湖 (3)，屯溪路 (2)
     private bool _isViewingTomorrow = false;
-    private bool _pendingSnapshotAfterCurrentSync;
     private string _selectedBuilding = "全部";
     private int? _selectedFloor = null; // null 表示全部楼层
     private int _statusFilterMode = 0;   // 0 全部, 1 全天无课, 2 余下无课/上午空闲, 3 当前空闲/下午空闲, 4 当前占用
@@ -425,15 +423,14 @@ public sealed class EmptyClassroomWindow : Window
         };
         var dateStack = new StackPanel { Orientation = Orientation.Horizontal };
 
-        var beijingToday = CourseCalendarHelper.BeijingNow;
-        _todayTabBtn = CreateCapsuleButton($"今天 ({beijingToday:MM-dd})", isSelected: true, () =>
+        _todayTabBtn = CreateCapsuleButton($"今天 ({DateTime.Now:MM-dd})", isSelected: true, () =>
         {
             _isViewingTomorrow = false;
             UpdateDateTabs();
             FilterAndRefreshList();
             EnsureSelectedSnapshot();
         });
-        _tomorrowTabBtn = CreateCapsuleButton($"明天 ({beijingToday.AddDays(1):MM-dd})", isSelected: false, () =>
+        _tomorrowTabBtn = CreateCapsuleButton($"明天 ({DateTime.Now.AddDays(1):MM-dd})", isSelected: false, () =>
         {
             _isViewingTomorrow = true;
             UpdateDateTabs();
@@ -697,8 +694,7 @@ public sealed class EmptyClassroomWindow : Window
             {
                 _lastSyncTextBlock.Text = EmptyClassroomService.Shared.FormattedLastSync();
                 UpdateSummaryCard();
-                var beijingNow = CourseCalendarHelper.BeijingNow;
-                int minute = beijingNow.Hour * 60 + beijingNow.Minute;
+                int minute = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
                 if (minute != _lastLiveRefreshMinute)
                 {
                     FilterAndRefreshList();
@@ -726,12 +722,6 @@ public sealed class EmptyClassroomWindow : Window
             _lastSyncTextBlock.Text = EmptyClassroomService.Shared.FormattedLastSync();
             UpdateSummaryCard();
             FilterAndRefreshList();
-
-            if (_pendingSnapshotAfterCurrentSync && !EmptyClassroomService.Shared.IsSyncing)
-            {
-                _pendingSnapshotAfterCurrentSync = false;
-                EnsureSelectedSnapshot();
-            }
         });
 
         ReloadBuildingOptions();
@@ -761,11 +751,7 @@ public sealed class EmptyClassroomWindow : Window
 
     private void TriggerManualRefresh()
     {
-        if (EmptyClassroomService.Shared.IsSyncing)
-        {
-            _pendingSnapshotAfterCurrentSync = true;
-            return;
-        }
+        if (EmptyClassroomService.Shared.IsSyncing) return;
 
         // 打开全屏 Loading 遮罩并启动计时
         _loadingElapsedSeconds = 0;
@@ -963,7 +949,7 @@ public sealed class EmptyClassroomWindow : Window
             (2, label2),
             (3, label3)
         };
-        if (!_isViewingTomorrow) options.Add((4, "当前有课"));
+        if (!_isViewingTomorrow) options.Add((4, "当前占用"));
 
         foreach (var (mode, txt) in options)
         {
@@ -981,14 +967,14 @@ public sealed class EmptyClassroomWindow : Window
 
     private void UpdateSummaryCard()
     {
-        var beijingNow = CourseCalendarHelper.BeijingNow;
-        int nowMin = beijingNow.Hour * 60 + beijingNow.Minute;
+        int nowMin = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
         string todayStr = EmptyClassroomService.TodayDateString();
 
         var currentRecord = EmptyClassroomService.Shared.CurrentStudyRoomItem();
         if (currentRecord != null)
         {
-            var matchRoom = EmptyClassroomService.Shared.FindSelectedRoomInCache(currentRecord, todayStr);
+            var matchRoom = EmptyClassroomService.Shared.CachedRooms
+                .FirstOrDefault(r => r.RoomId == currentRecord.RoomId && r.DateString == todayStr);
 
             _summaryBadge.Text = "当前自习室";
             _summaryBadge.Background = new SolidColorBrush(Color.FromRgb(10, 132, 255));
@@ -1074,8 +1060,7 @@ public sealed class EmptyClassroomWindow : Window
 
         var scopedRooms = query.ToList();
 
-        var beijingNow = CourseCalendarHelper.BeijingNow;
-        int nowMin = beijingNow.Hour * 60 + beijingNow.Minute;
+        int nowMin = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
         _lastLiveRefreshMinute = nowMin;
         var lessonMetrics = CurrentLessonMetrics.Calculate(scopedRooms, nowMin);
 
@@ -1101,7 +1086,7 @@ public sealed class EmptyClassroomWindow : Window
         }
         else if (_statusFilterMode == 4 && isToday)
         {
-            filteredQuery = filteredQuery.Where(r => r.Occupations.Any(o => o.IsLesson && CurrentLessonMetrics.IsOngoing(o, nowMin)));
+            filteredQuery = filteredQuery.Where(r => r.CurrentOccupation(nowMin) != null);
         }
 
         var results = filteredQuery
@@ -1111,24 +1096,21 @@ public sealed class EmptyClassroomWindow : Window
             .ToList();
 
         _roomsListView.Items.Clear();
-        var service = EmptyClassroomService.Shared;
-        var currentStudyRoom = service.CurrentStudyRoomItem();
-        var nextDayStudyRoom = SettingsManager.Shared.NextDayStudyRoom;
+        var currentStudyRoom = EmptyClassroomService.Shared.CurrentStudyRoomItem();
 
         foreach (var room in results)
         {
-            var selectedRecord = isToday ? currentStudyRoom : nextDayStudyRoom;
-            bool isSelected = selectedRecord != null
-                && selectedRecord.RoomId == room.RoomId
-                && selectedRecord.CampusId == room.CampusId
-                && (isToday || selectedRecord.DateString == targetDate);
-            var itemControl = CreateClassroomRowControl(room, isSelected, isToday, nowMin);
+            bool isCurrent = currentStudyRoom != null && currentStudyRoom.RoomId == room.RoomId;
+            var itemControl = CreateClassroomRowControl(room, isCurrent, !_isViewingTomorrow, nowMin);
             _roomsListView.Items.Add(itemControl);
         }
 
+        var authError = EmptyClassroomService.Shared.LastAuthError;
         _emptyNoticeTextBlock.Text = _statusFilterMode == 4 && isToday
-            ? "当前查询范围没有正在上课的教室"
-            : "暂无匹配的空闲教室数据\n可尝试切换教学楼、放宽楼层限制或点击右上角「刷新排课」";
+            ? "当前查询范围没有正在占用的教室"
+            : (results.Count == 0 && !string.IsNullOrEmpty(authError)
+                ? $"排课数据获取失败\n{authError}"
+                : "暂无匹配的空闲教室数据\n可尝试切换教学楼、放宽楼层限制或点击右上角「刷新排课」");
         _emptyNoticeTextBlock.Visibility = results.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         string currentLessonText = isToday
@@ -1137,6 +1119,7 @@ public sealed class EmptyClassroomWindow : Window
         _bottomStatusTextBlock.Text = $"查询 {results.Count} 间 · {currentLessonText} · {EmptyClassroomService.Shared.FormattedLastSync()}";
         _bottomStatusTextBlock.ToolTip = "班次数按当前校区、教学楼、楼层和搜索范围内的教务排课记录去重统计。双击教室或点击右侧按钮可设为自习室。";
 
+        var service = EmptyClassroomService.Shared;
         var campusRooms = service.CachedRooms.Where(r => r.CampusId == _selectedCampusId && r.DateString == targetDate).ToList();
         if (campusRooms.Count == 0)
         {
@@ -1185,17 +1168,17 @@ public sealed class EmptyClassroomWindow : Window
         }
     }
 
-    private Border CreateClassroomRowControl(ClassroomOccupationItem room, bool isSelectedStudyRoom, bool isToday, int nowMin)
+    private Border CreateClassroomRowControl(ClassroomOccupationItem room, bool isCurrentStudy, bool isToday, int nowMin)
     {
         var rowBorder = new Border
         {
             Margin = new Thickness(0, 0, 0, 8),
             CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
-            Background = isSelectedStudyRoom
+            Background = isCurrentStudy
                 ? new SolidColorBrush(Color.FromArgb(30, 10, 132, 255))
                 : ThemeManager.Shared.CardBackground,
-            BorderBrush = isSelectedStudyRoom
+            BorderBrush = isCurrentStudy
                 ? new SolidColorBrush(Color.FromRgb(10, 132, 255))
                 : ThemeManager.Shared.CardBorderBrush,
             Padding = new Thickness(14, 10, 14, 10)
@@ -1215,12 +1198,12 @@ public sealed class EmptyClassroomWindow : Window
             Text = room.RoomName,
             FontSize = 13.5,
             FontWeight = FontWeights.SemiBold,
-            Foreground = isSelectedStudyRoom ? new SolidColorBrush(Color.FromRgb(10, 132, 255)) : ThemeManager.Shared.TextPrimary,
+            Foreground = isCurrentStudy ? new SolidColorBrush(Color.FromRgb(10, 132, 255)) : ThemeManager.Shared.TextPrimary,
             VerticalAlignment = VerticalAlignment.Center
         };
         nameRow.Children.Add(nameBlock);
 
-        if (isSelectedStudyRoom)
+        if (isCurrentStudy)
         {
             var studyPill = new Border
             {
@@ -1318,31 +1301,25 @@ public sealed class EmptyClassroomWindow : Window
 
         var studyBtn = new Button
         {
-            Content = isSelectedStudyRoom ? (isToday ? "取消自习" : "取消预约") : (isToday ? "设为自习" : "预约明日"),
+            Content = isCurrentStudy ? (isToday ? "取消自习" : "取消预约") : (isToday ? "设为自习" : "预约明日"),
             Padding = new Thickness(10, 4, 10, 4),
             FontSize = 11,
             FontWeight = FontWeights.SemiBold,
-            Foreground = isSelectedStudyRoom ? Brushes.Red : Brushes.White,
-            Background = isSelectedStudyRoom
+            Foreground = isCurrentStudy ? Brushes.Red : Brushes.White,
+            Background = isCurrentStudy
                 ? new SolidColorBrush(Color.FromArgb(40, 239, 68, 68))
                 : new SolidColorBrush(Color.FromRgb(10, 132, 255)),
             Cursor = Cursors.Hand
         };
         studyBtn.Click += (_, _) =>
         {
-            if (isSelectedStudyRoom)
+            if (isCurrentStudy)
             {
-                if (isToday)
-                    EmptyClassroomService.Shared.ClearCurrentStudyRoom();
-                else
-                    EmptyClassroomService.Shared.ClearNextDayStudyRoom();
+                EmptyClassroomService.Shared.ClearCurrentStudyRoom();
             }
             else
             {
-                if (isToday)
-                    EmptyClassroomService.Shared.SetCurrentStudyRoom(room);
-                else
-                    EmptyClassroomService.Shared.SetNextDayStudyRoom(room);
+                EmptyClassroomService.Shared.SetCurrentStudyRoom(room);
             }
             UpdateSummaryCard();
             FilterAndRefreshList();
@@ -1484,7 +1461,6 @@ public sealed class ClassroomSemesterScheduleWindow : Window
     private Button _studyBtn = null!;
     private Grid _timetableContainer = null!;
     private DispatcherTimer? _clockTimer;
-    private Guid _activeScheduleRequestID = Guid.Empty;
 
     private CourseScheduleData? _scheduleData;
     private int _selectedWeek = 1;
@@ -1562,7 +1538,6 @@ public sealed class ClassroomSemesterScheduleWindow : Window
 
         Closed += (_, _) =>
         {
-            _activeScheduleRequestID = Guid.Empty;
             _clockTimer?.Stop();
             _clockTimer = null;
         };
@@ -1734,9 +1709,8 @@ public sealed class ClassroomSemesterScheduleWindow : Window
 
         _currentWeekBtn = CreateToolbarButton("本周", (_, _) =>
         {
-            int? currentWeek = CurrentWeekForSelectedSemester();
-            if (!currentWeek.HasValue) return;
-            _selectedWeek = currentWeek.Value;
+            int currentWeek = _scheduleData?.CalculatedCurrentWeek() ?? CourseScheduleService.Shared.CurrentSchedule?.CalculatedCurrentWeek() ?? 1;
+            _selectedWeek = currentWeek;
             SwitchViewMode(false);
         });
         _currentWeekBtn.Margin = new Thickness(4, 0, 6, 0);
@@ -1748,10 +1722,10 @@ public sealed class ClassroomSemesterScheduleWindow : Window
         _refreshBtn.ToolTip = "重新拉取该教室全学期排课数据";
         actionPanel.Children.Add(_refreshBtn);
 
-        bool isCurrentStudy = IsCurrentStudyRoom();
+        bool isCurrentStudy = EmptyClassroomService.Shared.CurrentStudyRoomItem()?.RoomId == _room.RoomId;
         _studyBtn = CreatePrimaryButton(isCurrentStudy ? "✅ 取消自习" : "⭐ 设为自习", (_, _) =>
         {
-            if (IsCurrentStudyRoom())
+            if (EmptyClassroomService.Shared.CurrentStudyRoomItem()?.RoomId == _room.RoomId)
             {
                 EmptyClassroomService.Shared.ClearCurrentStudyRoom();
             }
@@ -1785,7 +1759,7 @@ public sealed class ClassroomSemesterScheduleWindow : Window
 
         _prevWeekBtn.IsEnabled = !_isOverviewMode && _selectedWeek > 1;
         _nextWeekBtn.IsEnabled = !_isOverviewMode && _selectedWeek < 20;
-        _currentWeekBtn.IsEnabled = !_isOverviewMode && CurrentWeekForSelectedSemester().HasValue;
+        _currentWeekBtn.IsEnabled = !_isOverviewMode;
 
         _suppressSelectionEvents = true;
         try
@@ -1813,22 +1787,12 @@ public sealed class ClassroomSemesterScheduleWindow : Window
 
     private void UpdateStudyButtonState()
     {
-        bool isCurrent = IsCurrentStudyRoom();
+        bool isCurrent = EmptyClassroomService.Shared.CurrentStudyRoomItem()?.RoomId == _room.RoomId;
         _studyBtn.Content = isCurrent ? "✅ 取消自习" : "⭐ 设为自习";
         _studyBtn.Background = isCurrent
             ? new SolidColorBrush(Color.FromArgb(40, 239, 68, 68))
             : new SolidColorBrush(Color.FromRgb(24, 112, 235));
         _studyBtn.Foreground = isCurrent ? Brushes.Red : Brushes.White;
-    }
-
-    private bool IsCurrentStudyRoom()
-    {
-        var service = EmptyClassroomService.Shared;
-        var current = service.CurrentStudyRoomItem();
-        var currentRoom = current == null
-            ? null
-            : service.FindSelectedRoomInCache(current, EmptyClassroomService.TodayDateString());
-        return currentRoom != null && currentRoom.RoomId == _room.RoomId && currentRoom.CampusId == _room.CampusId;
     }
 
     private void ApplyTheme()
@@ -1858,36 +1822,6 @@ public sealed class ClassroomSemesterScheduleWindow : Window
         }
     }
 
-    private string? SelectedSemesterId()
-    {
-        if (_semesterCombo?.SelectedItem is ComboBoxItem item && item.Tag is int semesterCode)
-            return semesterCode.ToString(CultureInfo.InvariantCulture);
-        return _scheduleData?.SemesterId;
-    }
-
-    private bool IsSelectedSemester(string? semesterId)
-    {
-        var selectedSemesterId = SelectedSemesterId();
-        return !string.IsNullOrWhiteSpace(semesterId) &&
-            (string.IsNullOrWhiteSpace(selectedSemesterId) ||
-                string.Equals(semesterId, selectedSemesterId, StringComparison.Ordinal));
-    }
-
-    private CourseScheduleData? RoomScheduleForSelectedSemester() =>
-        IsSelectedSemester(_scheduleData?.SemesterId) ? _scheduleData : null;
-
-    private CourseScheduleData? CurrentScheduleForSelectedSemester()
-    {
-        var schedule = CourseScheduleService.Shared.CurrentSchedule;
-        return IsSelectedSemester(schedule?.SemesterId) ? schedule : null;
-    }
-
-    private int? CurrentWeekForSelectedSemester() =>
-        RoomScheduleForSelectedSemester()?.CurrentWeek() ?? CurrentScheduleForSelectedSemester()?.CurrentWeek();
-
-    private bool IsCurrentSemesterSelected() => IsSelectedSemester(
-        CourseCalendarHelper.InferSemesterId().ToString(CultureInfo.InvariantCulture));
-
     private void QuerySchedule(bool forceRefresh = false)
     {
         int semesterCode = 354;
@@ -1896,36 +1830,14 @@ public sealed class ClassroomSemesterScheduleWindow : Window
             semesterCode = code;
         }
 
-        if (!string.Equals(_scheduleData?.SemesterId, semesterCode.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
-        {
-            _scheduleData = null;
-            RenderTimetableGrid();
-        }
-
         _statusLabel.Text = $"正在拉取 {_room.RoomName} 排课明细...";
         _refreshBtn.IsEnabled = false;
-        var requestID = Guid.NewGuid();
-        _activeScheduleRequestID = requestID;
 
         EmptyClassroomService.Shared.FetchClassroomSemesterSchedule(_room, semesterCode, forceRefresh, (data, err) =>
         {
             AppEvents.InvokeOnUI(() =>
             {
-                if (_activeScheduleRequestID != requestID) return;
                 _refreshBtn.IsEnabled = true;
-                if (data == null)
-                {
-                    if (!string.Equals(_scheduleData?.SemesterId, semesterCode.ToString(), StringComparison.Ordinal))
-                    {
-                        _scheduleData = null;
-                        RenderTimetableGrid();
-                    }
-                    _statusLabel.Text = string.IsNullOrWhiteSpace(err)
-                        ? "获取教室排课失败，请检查网络后重试。"
-                        : err;
-                    return;
-                }
-
                 _scheduleData = data;
                 RenderTimetableGrid();
             });
@@ -1980,12 +1892,11 @@ public sealed class ClassroomSemesterScheduleWindow : Window
             tableGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(hourHeight) });
         }
 
-        var beijingNow = CourseCalendarHelper.BeijingNow;
-        var today = beijingNow.Date;
-        int currentWeekday = CourseCalendarHelper.Weekday(beijingNow);
-        int currentMinutes = beijingNow.Hour * 60 + beijingNow.Minute;
-        int? currentCalculatedWeek = CurrentWeekForSelectedSemester();
-        bool isViewingCurrentWeek = !_isOverviewMode && currentCalculatedWeek.HasValue && _selectedWeek == currentCalculatedWeek.Value;
+        var today = DateTime.Today;
+        int currentWeekday = TodayIsoWeekday();
+        int currentMinutes = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
+        int currentCalculatedWeek = _scheduleData?.CalculatedCurrentWeek() ?? CourseScheduleService.Shared.CurrentSchedule?.CalculatedCurrentWeek() ?? 1;
+        bool isViewingCurrentWeek = (!_isOverviewMode && _selectedWeek == currentCalculatedWeek);
 
         var weekDates = !_isOverviewMode ? ResolveWeekDates(_selectedWeek) : new List<DateTime?>();
 
@@ -2312,7 +2223,7 @@ public sealed class ClassroomSemesterScheduleWindow : Window
     {
         if (_scheduleData == null || _scheduleData.Lessons.Count == 0)
         {
-            if (IsCurrentSemesterSelected() && _room.Occupations.Count > 0)
+            if (_room.Occupations.Count > 0)
             {
                 _statusLabel.Text = $"已显示当日 ({_room.DateString}) 占用记录";
             }
@@ -2557,13 +2468,8 @@ public sealed class ClassroomSemesterScheduleWindow : Window
     {
         var palettes = ThemeManager.Shared.IsDarkTheme ? CoursePaletteDark : CoursePaletteLight;
         if (string.IsNullOrEmpty(courseName)) return palettes[0];
-        uint hash = 2166136261;
-        foreach (char c in courseName)
-        {
-            hash ^= c;
-            hash *= 16777619;
-        }
-        return palettes[hash % (uint)palettes.Length];
+        int hash = Math.Abs(courseName.GetHashCode());
+        return palettes[hash % palettes.Length];
     }
 
     private List<CourseLesson> ResolveWeekLessons(int week)
@@ -2579,7 +2485,7 @@ public sealed class ClassroomSemesterScheduleWindow : Window
         }
 
         // 兜底逻辑：若全学期排课 API 尚未获取到，自动将当日 Occupations 映射到周课表
-        if (IsCurrentSemesterSelected() && _room.Occupations.Count > 0)
+        if (_room.Occupations.Count > 0)
         {
             int weekday = 1;
             if (DateTime.TryParse(_room.DateString, out var parsedDate))
@@ -2619,10 +2525,9 @@ public sealed class ClassroomSemesterScheduleWindow : Window
 
     private List<DateTime?> ResolveWeekDates(int week)
     {
-        var roomSchedule = RoomScheduleForSelectedSemester();
-        if (roomSchedule != null)
+        if (_scheduleData != null)
         {
-            var dict = roomSchedule.DatesForWeek(week);
+            var dict = _scheduleData.DatesForWeek(week);
             if (dict.Count == 7)
             {
                 var list = new List<DateTime?>();
@@ -2631,27 +2536,10 @@ public sealed class ClassroomSemesterScheduleWindow : Window
             }
         }
 
-        var currentSchedule = CurrentScheduleForSelectedSemester();
-        if (currentSchedule != null)
-        {
-            var dates = currentSchedule.DatesForWeek(week);
-            if (dates.Count == 7)
-            {
-                var list = new List<DateTime?>();
-                for (int d = 1; d <= 7; d++) list.Add(dates.TryGetValue(d, out var date) ? date : null);
-                return list;
-            }
-        }
-
-        int? currentWeek = CurrentWeekForSelectedSemester();
-        if (!currentWeek.HasValue)
-        {
-            return Enumerable.Repeat<DateTime?>(null, 7).ToList();
-        }
-
-        var today = CourseCalendarHelper.BeijingNow.Date;
-        int todayIso = CourseCalendarHelper.Weekday(today);
-        var monday = today.AddDays(1 - todayIso + (week - currentWeek.Value) * 7);
+        int curWeek = CourseScheduleService.Shared.CurrentSchedule?.CalculatedCurrentWeek() ?? 1;
+        var today = DateTime.Today;
+        int todayIso = TodayIsoWeekday();
+        var monday = today.AddDays(1 - todayIso + (week - curWeek) * 7);
 
         var fallbackDates = new List<DateTime?>();
         for (int d = 0; d < 7; d++)
@@ -2659,6 +2547,12 @@ public sealed class ClassroomSemesterScheduleWindow : Window
             fallbackDates.Add(monday.AddDays(d));
         }
         return fallbackDates;
+    }
+
+    private static int TodayIsoWeekday()
+    {
+        int day = (int)DateTime.Today.DayOfWeek;
+        return day == 0 ? 7 : day;
     }
 
     private static int ParseTimeToHhMm(string timeStr)

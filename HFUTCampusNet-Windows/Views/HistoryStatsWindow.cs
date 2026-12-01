@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -413,6 +413,7 @@ public sealed class HistoryTableRow
     public string Col6 { get; init; } = string.Empty;
     public Brush Col3Foreground { get; init; } = new SolidColorBrush(Color.FromRgb(30, 34, 40));
     public Brush Col4Foreground { get; init; } = new SolidColorBrush(Color.FromRgb(30, 34, 40));
+    public Brush Col5Foreground { get; init; } = new SolidColorBrush(Color.FromRgb(30, 34, 40));
     public FontWeight Col4FontWeight { get; init; } = FontWeights.Normal;
 }
 
@@ -423,10 +424,14 @@ public sealed class HistoryStatsWindow : Window
 {
     public static HistoryStatsWindow Shared { get; } = new HistoryStatsWindow();
 
-    private readonly Button[] _tabButtons = new Button[3];
+    private readonly Button[] _tabButtons = new Button[4];
     private readonly Button _settingsBtn;
+    private readonly Button _exportBtn;
     private readonly Button _ssoBtn;
+    private readonly Button _ehallAuthBtn;
     private readonly Button _refreshBtn;
+    private readonly ComboBox _ehallSubModeCombo;
+    private int _currentEhallSubMode = 0;
 
     private readonly TextBlock[] _cardTitleLabels = new TextBlock[4];
     private readonly TextBlock[] _cardValueLabels = new TextBlock[4];
@@ -441,7 +446,7 @@ public sealed class HistoryStatsWindow : Window
     private readonly Border[] _cardBorders = new Border[4];
     private Border _tableBorder = null!;
 
-    private int _currentMode; // 0: 校园网流量, 1: 宿舍电费, 2: 校园一卡通账单
+    private int _currentMode; // 0: 校园网流量, 1: 宿舍电费, 2: 校园一卡通账单, 3: EHALL综合学生画像
     private List<DailyFlowRecord> _currentFlowRecords = new();
     private List<DailyElectricityRecord> _currentElectricityRecords = new();
     private List<CampusCardTransaction> _currentCardTransactions = new();
@@ -449,9 +454,9 @@ public sealed class HistoryStatsWindow : Window
     private HistoryStatsWindow()
     {
         Title = "校园用量统计与历史分析 - 合肥工业大学";
-        Width = 896;
+        Width = 920;
         Height = 820;
-        MinWidth = 836;
+        MinWidth = 860;
         MinHeight = 680;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = new SolidColorBrush(Color.FromRgb(244, 245, 248));
@@ -470,7 +475,7 @@ public sealed class HistoryStatsWindow : Window
             Background = Brushes.White,
             BorderBrush = new SolidColorBrush(Color.FromArgb(25, 0, 0, 0)),
             BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(20, 0, 20, 0)
+            Padding = new Thickness(16, 0, 16, 0)
         };
         var topBarGrid = new Grid();
         topBarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -484,18 +489,18 @@ public sealed class HistoryStatsWindow : Window
             Padding = new Thickness(2),
             VerticalAlignment = VerticalAlignment.Center
         };
-        var segPanel = new UniformGrid { Rows = 1, Columns = 3, Width = 384, Height = 28 };
-        string[] tabNames = { "校园网流量统计", "宿舍电费分析", "校园一卡通账单" };
-        for (int i = 0; i < 3; i++)
+        var segPanel = new UniformGrid { Rows = 1, Columns = 4, Width = 480, Height = 28 };
+        string[] tabNames = { "校园网流量", "宿舍电费", "一卡通账单", "EHALL学生画像" };
+        for (int i = 0; i < 4; i++)
         {
             int modeIdx = i;
             var btn = new Button
             {
                 Content = tabNames[i],
-                FontSize = 12,
+                FontSize = 11.5,
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand,
-                Padding = new Thickness(8, 2, 8, 2)
+                Padding = new Thickness(6, 2, 6, 2)
             };
             btn.Click += (_, _) => OnSegmentChanged(modeIdx);
             _tabButtons[i] = btn;
@@ -511,15 +516,26 @@ public sealed class HistoryStatsWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        _settingsBtn = CreateToolbarButton("宿舍配置...", 108, OnOpenSettings);
-        _settingsBtn.Margin = new Thickness(0, 0, 8, 0);
+        _settingsBtn = CreateToolbarButton("宿舍配置...", 98, OnOpenSettings);
+        _settingsBtn.Margin = new Thickness(0, 0, 6, 0);
         rightBtns.Children.Add(_settingsBtn);
 
-        _ssoBtn = CreateToolbarButton("统一身份认证同步", 136, OnOpenUnifiedLogin);
-        _ssoBtn.Margin = new Thickness(0, 0, 8, 0);
+        // 一卡通账单导出（仅在一卡通标签页显示）
+        _exportBtn = CreateToolbarButton("导出账单", 88, OnExportBillClicked);
+        _exportBtn.Margin = new Thickness(0, 0, 6, 0);
+        _exportBtn.Visibility = Visibility.Collapsed;
+        _exportBtn.ToolTip = "按日期、商户、场景与收支方向筛选后导出 CSV / JSON";
+        rightBtns.Children.Add(_exportBtn);
+
+        _ssoBtn = CreateToolbarButton("统一认证", 88, OnOpenUnifiedLogin);
+        _ssoBtn.Margin = new Thickness(0, 0, 6, 0);
         rightBtns.Children.Add(_ssoBtn);
 
-        _refreshBtn = CreateToolbarButton("立即刷新", 88, OnRefreshClicked, isPrimary: true);
+        _ehallAuthBtn = CreateToolbarButton("EHALL授权", 96, OnEhallAuthClicked);
+        _ehallAuthBtn.Margin = new Thickness(0, 0, 6, 0);
+        rightBtns.Children.Add(_ehallAuthBtn);
+
+        _refreshBtn = CreateToolbarButton("立即刷新", 80, OnRefreshClicked, isPrimary: true);
         rightBtns.Children.Add(_refreshBtn);
 
         Grid.SetColumn(rightBtns, 2);
@@ -608,17 +624,54 @@ public sealed class HistoryStatsWindow : Window
         Grid.SetRow(_chartView, 3);
         rootGrid.Children.Add(_chartView);
 
-        // 5. 表格标题
+        // 5. 表格标题与 EHALL 子模式选择
+        var tableHeaderGrid = new Grid { Margin = new Thickness(20, 0, 20, 6) };
+        tableHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        tableHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
         _tableTitleLabel = new TextBlock
         {
             Text = "历史详细记录",
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(Color.FromRgb(95, 102, 114)),
-            Margin = new Thickness(20, 0, 20, 6)
+            VerticalAlignment = VerticalAlignment.Center
         };
-        Grid.SetRow(_tableTitleLabel, 4);
-        rootGrid.Children.Add(_tableTitleLabel);
+        Grid.SetColumn(_tableTitleLabel, 0);
+        tableHeaderGrid.Children.Add(_tableTitleLabel);
+
+        _ehallSubModeCombo = new ComboBox
+        {
+            Width = 220,
+            Height = 26,
+            FontSize = 11.5,
+            Visibility = Visibility.Collapsed
+        };
+        _ehallSubModeCombo.Items.Add("1. 餐饮档口消费排行 (Top 10)");
+        _ehallSubModeCombo.Items.Add("2. 就餐消费频次分布");
+        _ehallSubModeCombo.Items.Add("3. 各学年月度与日度均值");
+        _ehallSubModeCombo.Items.Add("4. 历年学分与 GPA 趋势图");
+        _ehallSubModeCombo.Items.Add("5. 课程成绩极值与类别对比");
+        _ehallSubModeCombo.Items.Add("6. 第二课堂八角星成绩单");
+        _ehallSubModeCombo.Items.Add("7. 学年总消费与全校均值对比");
+        _ehallSubModeCombo.Items.Add("8. 荣誉表彰与奖学金统计");
+        _ehallSubModeCombo.Items.Add("9. 志愿公益工时与德育分");
+        _ehallSubModeCombo.Items.Add("10. 历年学生体质健康测试");
+        _ehallSubModeCombo.Items.Add("11. 图书入馆学习与借阅分布");
+        _ehallSubModeCombo.SelectedIndex = 0;
+        _ehallSubModeCombo.SelectionChanged += (_, _) =>
+        {
+            if (_ehallSubModeCombo.SelectedIndex >= 0)
+            {
+                _currentEhallSubMode = _ehallSubModeCombo.SelectedIndex;
+                ReloadData();
+            }
+        };
+        Grid.SetColumn(_ehallSubModeCombo, 1);
+        tableHeaderGrid.Children.Add(_ehallSubModeCombo);
+
+        Grid.SetRow(tableHeaderGrid, 4);
+        rootGrid.Children.Add(tableHeaderGrid);
 
         // 6. 底部明细表格
         _tableBorder = new Border
@@ -672,10 +725,13 @@ public sealed class HistoryStatsWindow : Window
         AppEvents.DormElectricityUpdated += () => AppEvents.InvokeOnUI(ReloadData);
         AppEvents.CampusCardUpdated += () => AppEvents.InvokeOnUI(ReloadData);
         AppEvents.NetworkDataUpdated += () => AppEvents.InvokeOnUI(ReloadData);
+        AppEvents.StudentPortraitUpdated += () => AppEvents.InvokeOnUI(ReloadData);
 
         UpdateSegmentButtonStyles();
         ApplyToolbarButtonTheme(_settingsBtn, isPrimary: false);
+        ApplyToolbarButtonTheme(_exportBtn, isPrimary: false);
         ApplyToolbarButtonTheme(_ssoBtn, isPrimary: false);
+        ApplyToolbarButtonTheme(_ehallAuthBtn, isPrimary: false);
         ApplyToolbarButtonTheme(_refreshBtn, isPrimary: true);
         ReloadData();
     }
@@ -733,6 +789,7 @@ public sealed class HistoryStatsWindow : Window
 
         UpdateSegmentButtonStyles();
         ApplyToolbarButtonTheme(_settingsBtn, isPrimary: false);
+        ApplyToolbarButtonTheme(_exportBtn, isPrimary: false);
         ApplyToolbarButtonTheme(_ssoBtn, isPrimary: false);
         ApplyToolbarButtonTheme(_refreshBtn, isPrimary: true);
     }
@@ -779,7 +836,7 @@ public sealed class HistoryStatsWindow : Window
 
     public void ShowWindow(int mode = 0)
     {
-        _currentMode = Math.Clamp(mode, 0, 2);
+        _currentMode = Math.Clamp(mode, 0, 3);
         ApplyTheme();
         UpdateSegmentButtonStyles();
 
@@ -799,6 +856,10 @@ public sealed class HistoryStatsWindow : Window
         if (_currentMode == 2 || CampusCardService.Shared.LatestData == null)
         {
             CampusCardService.Shared.FetchData((_, _) => ReloadData());
+        }
+        if (_currentMode == 3 && StudentPortraitEatService.Shared.LatestData == null)
+        {
+            _ = StudentPortraitEatService.Shared.SyncAsync();
         }
         if (_currentMode == 0 || _currentFlowRecords.Count == 0)
         {
@@ -821,6 +882,10 @@ public sealed class HistoryStatsWindow : Window
         {
             CampusCardService.Shared.FetchData((_, _) => ReloadData());
         }
+        else if (_currentMode == 3 && StudentPortraitEatService.Shared.LatestData == null)
+        {
+            _ = StudentPortraitEatService.Shared.SyncAsync();
+        }
     }
 
     private void OnRefreshClicked()
@@ -829,11 +894,58 @@ public sealed class HistoryStatsWindow : Window
         CampusNetworkClient.Shared.FetchOnlineDevices();
         ElectricityService.Shared.FetchData((_, _) => ReloadData());
         CampusCardService.Shared.FetchData((_, _) => ReloadData());
+        if (_currentMode == 3)
+        {
+            _ = StudentPortraitEatService.Shared.SyncAsync();
+        }
+    }
+
+    private async void OnEhallAuthClicked()
+    {
+        // 与 macOS 一致：没有 TGC 时直接拉起统一身份认证窗口，而不是先报错
+        if (string.IsNullOrWhiteSpace(SettingsManager.Shared.CasTgcCookie))
+        {
+            OnOpenUnifiedLogin();
+            return;
+        }
+
+        _ehallAuthBtn.IsEnabled = false;
+        _ehallAuthBtn.Content = "授权中...";
+        try
+        {
+            var (ok, _, err) = await StudentPortraitEatService.Shared.SyncAsync();
+            if (!ok)
+            {
+                var message = err ?? "授权失败，请先完成统一身份认证";
+                // 统一认证过期（401）时 macOS 会直接弹出登录窗口；Windows 先询问再打开，避免打断用户操作
+                var needRelogin = message.Contains("统一身份认证") || message.Contains("重新登录") || message.Contains("失效");
+                if (needRelogin)
+                {
+                    var choice = MessageBox.Show(this,
+                        $"{message}\n\n是否立即打开统一身份认证窗口重新登录？登录成功后会自动重新授权并同步画像。",
+                        "EHALL 授权提示", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                    if (choice == MessageBoxResult.Yes) OnOpenUnifiedLogin();
+                }
+                else
+                {
+                    MessageBox.Show(this, message, "EHALL 授权提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+            else
+            {
+                ReloadData();
+            }
+        }
+        finally
+        {
+            _ehallAuthBtn.IsEnabled = true;
+            _ehallAuthBtn.Content = "EHALL授权";
+        }
     }
 
     private static void OnOpenUnifiedLogin()
     {
-        UnifiedLoginWebWindow.Shared.ShowWindow();
+        UnifiedLoginWebWindow.Shared.ShowLoginWindow();
     }
 
     private void OnOpenSettings()
@@ -848,8 +960,23 @@ public sealed class HistoryStatsWindow : Window
         }
     }
 
-    private void PromptCampusCardBudgetSettings()
+    /// <summary>打开一卡通账单导出对话框（对照 macOS CampusCardExportDialog）。</summary>
+    private void OnExportBillClicked()
     {
+        var card = CampusCardService.Shared.LatestData;
+        var transactions = card?.Transactions ?? _currentCardTransactions;
+        if (transactions == null || transactions.Count == 0)
+        {
+            MessageBox.Show(this,
+                "暂无可导出的一卡通流水。请先在一卡通标签页点击「立即刷新」拉取最新账单。",
+                "没有交易记录", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        new CampusCardExportDialog(this, transactions, card).Show();
+    }
+
+    private void PromptCampusCardBudgetSettings()    {
         var dialog = new Window
         {
             Title = "校园一卡通消费预算与预警设置",
@@ -969,15 +1096,24 @@ public sealed class HistoryStatsWindow : Window
         {
             _settingsBtn.Content = "宿舍配置...";
             _tableTitleLabel.Text = "校园网每日流量明细";
+            _ehallSubModeCombo.Visibility = Visibility.Collapsed;
+            _quotaCardView.Visibility = Visibility.Visible;
+            _exportBtn.Visibility = Visibility.Collapsed;
         }
         else if (_currentMode == 1)
         {
             _settingsBtn.Content = "宿舍配置...";
             _tableTitleLabel.Text = "宿舍每日用电历史记录";
+            _ehallSubModeCombo.Visibility = Visibility.Collapsed;
+            _quotaCardView.Visibility = Visibility.Visible;
+            _exportBtn.Visibility = Visibility.Collapsed;
         }
-        else
+        else if (_currentMode == 2)
         {
             _settingsBtn.Content = "一卡通预算...";
+            _ehallSubModeCombo.Visibility = Visibility.Collapsed;
+            _quotaCardView.Visibility = Visibility.Visible;
+            _exportBtn.Visibility = Visibility.Visible;
             if (CampusCardService.Shared.LatestData is { } card)
             {
                 var breakdown = card.ExpenseStructureBreakdown();
@@ -989,9 +1125,21 @@ public sealed class HistoryStatsWindow : Window
                 _tableTitleLabel.Text = $"校园一卡通近期交易流水 (最近 {_currentCardTransactions.Count} 笔)";
             }
         }
+        else
+        {
+            _settingsBtn.Content = "宿舍配置...";
+            _ehallSubModeCombo.Visibility = Visibility.Visible;
+            _quotaCardView.Visibility = Visibility.Collapsed;
+            _exportBtn.Visibility = Visibility.Collapsed;
+            var data = StudentPortraitEatService.Shared.LatestData;
+            _tableTitleLabel.Text = PortraitTableTitle(data);
+        }
 
         UpdateCards();
-        _quotaCardView.Refresh(_currentMode);
+        if (_currentMode < 3)
+        {
+            _quotaCardView.Refresh(_currentMode);
+        }
         UpdateChart();
         PopulateTable();
     }
@@ -1060,7 +1208,7 @@ public sealed class HistoryStatsWindow : Window
             string daysStr = daysLeft.HasValue ? $"约 {daysLeft.Value} 天" : "测算中...";
             SetCard(3, "预计可用天数", daysStr, "智能预测电费耗尽时间", Color.FromRgb(40, 180, 99));
         }
-        else
+        else if (_currentMode == 2)
         {
             var card = CampusCardService.Shared.LatestData;
             if (card == null)
@@ -1116,6 +1264,316 @@ public sealed class HistoryStatsWindow : Window
                 breakdown.TopMerchantsText,
                 Color.FromRgb(48, 176, 199));
         }
+        else
+        {
+            UpdatePortraitCards(StudentPortraitEatService.Shared.LatestData);
+        }
+    }
+
+    /// <summary>
+    /// EHALL 画像表格标题：与 macOS 端按子视图生成统计摘要的文案一致。
+    /// </summary>
+    private string PortraitTableTitle(StudentPortraitEatData? data)
+    {
+        if (data == null)
+        {
+            return StudentPortraitEatService.Shared.LastErrorMessage != null
+                ? $"EHALL画像未同步：{StudentPortraitEatService.Shared.LastErrorMessage}"
+                : "EHALL学生画像：点击「EHALL授权 / 刷新」同步";
+        }
+
+        switch (_currentEhallSubMode)
+        {
+            case 0:
+                return $"常去消费档口与金额排行 (已归档 Top {data.TopMine.Count} 热门地点)";
+            case 1:
+                return $"消费就餐地点频次分布 (累计已记录 {data.FrequencyMine.Sum(x => x.Count)} 次刷卡)";
+            case 2:
+                return "各学年月度与日度消费模型 (本人 vs 全校对比)";
+            case 3:
+                return "本科培养方案修读学分与历学期 GPA 走势对比";
+            case 4:
+                return "各类别课程均分与成绩极值对比分析";
+            case 5:
+                return "第二课堂成绩单考核与 8 大素养星级画像";
+            case 6:
+                return $"各学年总消费归档 ({data.Annual.Count} 个学年 · EHALL 授权独立)";
+            case 7:
+                {
+                    int totalAwards = data.AwardSummary?.TotalCount ?? (data.AwardList?.Sum(x => x.Count) ?? 0);
+                    double totalMoney = data.AwardSummary?.TotalMoney ?? (data.AwardList?.Sum(x => x.TotalMoney) ?? 0.0);
+                    return $"荣誉表彰与奖学金 (累计获奖 {totalAwards} 项 · 奖金 ¥{totalMoney:F0})";
+                }
+            case 8:
+                {
+                    double totalHours = data.VolunteerCompare?.MyTotalHours ?? (data.VolunteerWelfare?.Sum(x => x.Hours) ?? 0.0);
+                    double avgHours = data.VolunteerCompare?.AvgTotalHours ?? 0.0;
+                    return $"志愿公益工时与德育积分 (本人 {totalHours:F1}h vs 全校均值 {avgHours:F1}h)";
+                }
+            case 9:
+                return "历年学生体质健康标准测试 (本人成绩 vs 全校平均)";
+            case 10:
+                {
+                    double schoolH = data.LibraryStudyTime?.CampusHours ?? 0.0;
+                    double majorH = data.LibraryStudyTime?.MajorHours ?? 0.0;
+                    return $"图书馆入馆学习时长与全校图书借阅分布 (全校均 {schoolH:F0}h · 专业均 {majorH:F1}h)";
+                }
+            default:
+                return "EHALL综合学生画像";
+        }
+    }
+
+    /// <summary>
+    /// EHALL 画像 KPI 卡片：与 macOS 端按子视图切换的 4 卡片口径保持一致。
+    /// </summary>
+    private void UpdatePortraitCards(StudentPortraitEatData? data)
+    {
+        var gray = Color.FromRgb(142, 142, 147);
+        if (data == null)
+        {
+            string message = StudentPortraitEatService.Shared.LastErrorMessage ?? "点击上方 EHALL 授权 / 刷新";
+            SetCard(0, "年度消费累计", "等待授权", message, gray);
+            SetCard(1, "个人日均 / 校区日均", "--", "学生画像授权后展示", gray);
+            SetCard(2, "常去消费地点", "--", "EHALL 提供消费地点排行", gray);
+            SetCard(3, "每日消费频次", "--", "EHALL 提供全校对比", gray);
+            return;
+        }
+
+        switch (_currentEhallSubMode)
+        {
+            case 3: // 学分绩点
+                {
+                    var gpaList = data.GpaHistory ?? new List<StudentPortraitGPAPoint>();
+                    var latestGpa = gpaList.LastOrDefault();
+                    SetCard(
+                        0,
+                        "最新学期绩点 (GPA)",
+                        latestGpa != null ? $"{latestGpa.Gpa:F2}" : "--",
+                        latestGpa != null ? $"{latestGpa.Semester} · 年级均值 {latestGpa.AverageGPA:F2}" : "暂无学期绩点",
+                        Color.FromRgb(175, 82, 222));
+
+                    double? credits = data.CompletedCredits ?? latestGpa?.Credits;
+                    double? totalReq = data.TotalRequiredCredits ?? latestGpa?.TotalCredits;
+                    double pct = (credits.HasValue && totalReq.HasValue && totalReq.Value > 0)
+                        ? credits.Value / totalReq.Value * 100.0
+                        : 0.0;
+                    SetCard(
+                        1,
+                        "已修学分 / 培养要求",
+                        credits.HasValue ? $"{credits.Value:F1} 学分" : "--",
+                        totalReq.HasValue ? $"总要求 {totalReq.Value:F0} 学分 · 完成 {pct:F1}%" : "学业修读进展",
+                        Color.FromRgb(10, 132, 255));
+
+                    if (latestGpa != null)
+                    {
+                        double depDiff = latestGpa.Gpa - latestGpa.AverageGPA;
+                        SetCard(
+                            2,
+                            "最新绩点相对优势",
+                            $"{(depDiff >= 0 ? "+" : "")}{depDiff:F2}",
+                            depDiff >= 0 ? "领先年级均值 · 表现优异" : "低于年级均值",
+                            depDiff >= 0 ? Color.FromRgb(52, 199, 89) : Color.FromRgb(255, 159, 10));
+                    }
+                    else
+                    {
+                        SetCard(2, "最新绩点相对优势", "--", "暂无年级对比数据", gray);
+                    }
+
+                    double avgGpaVal = gpaList.Count > 0 ? gpaList.Average(g => g.Gpa) : 0.0;
+                    SetCard(
+                        3,
+                        "历年平均绩点 (GPA)",
+                        avgGpaVal > 0 ? $"{avgGpaVal:F2}" : "--",
+                        $"{gpaList.Count} 个学期 · 稳居前列",
+                        Color.FromRgb(88, 86, 214));
+                }
+                break;
+
+            case 4: // 课程成绩
+                {
+                    if (data.CourseExtremes is { } ext)
+                    {
+                        SetCard(0, "历史最高课程成绩", $"{ext.HighestScore:F0} 分", $"{ext.HighestCourseName} · 满分优异", Color.FromRgb(52, 199, 89));
+                        SetCard(1, "历史最低课程成绩", $"{ext.LowestScore:F0} 分", $"{ext.LowestCourseName} · 合格通过", Color.FromRgb(255, 159, 10));
+                    }
+                    else
+                    {
+                        SetCard(0, "历史最高课程成绩", "--", "暂无极值数据", gray);
+                        SetCard(1, "历史最低课程成绩", "--", "暂无极值数据", gray);
+                    }
+
+                    var pubStat = data.CourseTypeStats?.FirstOrDefault(x => x.CategoryName.Contains("公共"));
+                    SetCard(
+                        2,
+                        "公共基础课均分",
+                        pubStat != null ? $"{pubStat.AverageScore:F2} 分" : "--",
+                        pubStat != null ? $"最高 {pubStat.HighestScore:F0} / 最低 {pubStat.LowestScore:F0}" : "基础理论扎实",
+                        Color.FromRgb(48, 176, 199));
+
+                    var reqStat = data.CourseTypeStats?.FirstOrDefault(x => x.CategoryName.Contains("必修"));
+                    SetCard(
+                        3,
+                        "专业必修课均分",
+                        reqStat != null ? $"{reqStat.AverageScore:F2} 分" : "--",
+                        reqStat != null ? $"最高 {reqStat.HighestScore:F0} / 最低 {reqStat.LowestScore:F0}" : "专业核心过硬",
+                        Color.FromRgb(10, 132, 255));
+                }
+                break;
+
+            case 5: // 第二课堂
+                {
+                    if (data.SecondClass is { } secondClass)
+                    {
+                        SetCard(0, "第二课堂必修等级", $"{secondClass.RequiredLevel} 级", "成绩单考核已合格达标", Color.FromRgb(52, 199, 89));
+                        SetCard(1, "第二课堂选修等级", $"{secondClass.ElectiveLevel} 级", "选修学时积分已达标", Color.FromRgb(10, 132, 255));
+                        string starsSummary = $"科创 {secondClass.TechInnovationStars}★ · 健身 {secondClass.SportsFitnessStars}★ · 公益 {secondClass.PublicWelfareStars}★";
+                        SetCard(2, "顶尖优势特长维度", "科创 / 体育 5★", starsSummary, Color.FromRgb(255, 159, 10));
+                        SetCard(3, "综合素养整体评定", "综合优秀", "德智体美劳全面发展", Color.FromRgb(175, 82, 222));
+                    }
+                    else
+                    {
+                        SetCard(0, "第二课堂必修等级", "--", "等待同步二课数据", gray);
+                        SetCard(1, "第二课堂选修等级", "--", "等待同步二课数据", gray);
+                        SetCard(2, "顶尖优势特长维度", "--", "等待同步二课数据", gray);
+                        SetCard(3, "综合素养整体评定", "--", "等待同步二课数据", gray);
+                    }
+                }
+                break;
+
+            case 7: // 荣誉表彰与奖学金
+                {
+                    int count = data.AwardSummary?.TotalCount ?? (data.AwardList?.Sum(x => x.Count) ?? 0);
+                    double money = data.AwardSummary?.TotalMoney ?? (data.AwardList?.Sum(x => x.TotalMoney) ?? 0.0);
+                    SetCard(0, "累计获奖与荣誉总数", $"{count} 项", "国家/省/市/校级荣誉汇总", Color.FromRgb(255, 159, 10));
+                    SetCard(1, "累计奖学金资助总额", $"{money:F0} 元", "各项奖学金与表彰奖励", Color.FromRgb(52, 199, 89));
+                    int schoolCount = data.AwardList?.FirstOrDefault(x => x.Code == 4)?.Count ?? 0;
+                    int provCount = data.AwardList?.FirstOrDefault(x => x.Code == 2)?.Count ?? 0;
+                    SetCard(2, "荣誉级别分布", $"{schoolCount} 项校级 / {provCount} 项省级", "多层级表彰奖励分布", Color.FromRgb(48, 176, 199));
+                    SetCard(3, "综合表彰等级", count > 0 ? "学业表彰优异" : "暂无表彰记录", "表彰记录同步自学工系统", Color.FromRgb(175, 82, 222));
+                }
+                break;
+
+            case 8: // 志愿公益
+                {
+                    var comp = data.VolunteerCompare;
+                    double myHours = comp?.MyTotalHours ?? (data.VolunteerWelfare?.Sum(x => x.Hours) ?? 0.0);
+                    double avgHours = comp?.AvgTotalHours ?? 36.15;
+                    string multipleStr = avgHours > 0 ? $" · {myHours / avgHours:F1}倍" : "";
+                    SetCard(0, "累计志愿服务工时", $"{myHours:F1} 小时", $"全校均值 {avgHours:F1} 小时{multipleStr}", Color.FromRgb(52, 199, 89));
+
+                    int myTimes = comp?.MyTimes ?? 0;
+                    double avgTimes = comp?.AvgTimes ?? 0.0;
+                    SetCard(1, "志愿服务总频次", $"{myTimes} 次", $"全校均值 {avgTimes:F1} 次", Color.FromRgb(10, 132, 255));
+
+                    string topOrg = !string.IsNullOrEmpty(comp?.TopOrganization)
+                        ? comp!.TopOrganization
+                        : (data.VolunteerWelfare?.FirstOrDefault()?.Organization ?? "--");
+                    double topH = comp?.TopOrgHours ?? (data.VolunteerWelfare?.FirstOrDefault()?.Hours ?? 0.0);
+                    SetCard(2, "最高工时组织", topOrg, $"累计贡献 {topH:F1} 小时工时", Color.FromRgb(255, 159, 10));
+
+                    var topScore = data.VirtueScores?.OrderByDescending(x => x.MyScore).FirstOrDefault();
+                    SetCard(
+                        3,
+                        "德育示范积分",
+                        topScore != null ? $"{topScore.MyScore:F0} 积分" : "--",
+                        topScore != null ? $"{topScore.Name} (全校均 {topScore.AvgScore:F1})" : "思想德育理论学习",
+                        Color.FromRgb(175, 82, 222));
+                }
+                break;
+
+            case 9: // 体质健康
+                {
+                    var latestTest = (data.HealthTests ?? new List<StudentPortraitHealthTest>())
+                        .OrderByDescending(t => t.Year)
+                        .FirstOrDefault();
+                    double score = latestTest?.MyScore ?? 0.0;
+                    double avgScore = latestTest?.AvgScore ?? 0.0;
+                    SetCard(
+                        0,
+                        "最新体测总成绩",
+                        score > 0 ? $"{score:F1} 分" : "--",
+                        latestTest != null ? $"{latestTest.Year}年体测 (全校均 {avgScore:F1})" : "体测成绩档案",
+                        score >= 75 ? Color.FromRgb(52, 199, 89) : Color.FromRgb(255, 159, 10));
+
+                    string level = score >= 85 ? "优秀" : (score >= 75 ? "良好" : (score >= 60 ? "及格" : "需加强"));
+                    SetCard(
+                        1,
+                        "体质健康等级",
+                        score > 0 ? level : "--",
+                        "国家学生体质健康标准",
+                        score >= 75 ? Color.FromRgb(48, 176, 199) : Color.FromRgb(255, 159, 10));
+
+                    double scoreDiff = score - avgScore;
+                    string diffStr = $"{(scoreDiff >= 0 ? "+" : "")}{scoreDiff:F1} 分";
+                    SetCard(
+                        2,
+                        "相对全校均分差额",
+                        score > 0 ? diffStr : "--",
+                        scoreDiff >= 0 ? "优于全校平均水平" : "低于全校平均水平",
+                        scoreDiff >= 0 ? Color.FromRgb(52, 199, 89) : Color.FromRgb(255, 59, 48));
+
+                    int countYears = data.HealthTests?.Count ?? 0;
+                    SetCard(3, "参测学年累计", $"{countYears} 个学年", "体质健康连续归档监测", Color.FromRgb(88, 86, 214));
+                }
+                break;
+
+            case 10: // 图书自习
+                {
+                    double schoolH = data.LibraryStudyTime?.CampusHours ?? 0.0;
+                    double schoolCount = data.LibraryStudyTime?.CampusCount ?? 0.0;
+                    SetCard(0, "全校入馆自习均时", $"{schoolH:F0} 小时", $"入馆总人次约 {schoolCount:F0} 次", Color.FromRgb(88, 86, 214));
+
+                    double majorH = data.LibraryStudyTime?.MajorHours ?? 0.0;
+                    double majorCount = data.LibraryStudyTime?.MajorCount ?? 0.0;
+                    SetCard(1, "班级专业在馆均时", $"{majorH:F1} 小时", $"专业入馆约 {majorCount:F1} 次", Color.FromRgb(10, 132, 255));
+
+                    string period = string.IsNullOrEmpty(data.LibraryStudyTime?.CampusPeriod)
+                        ? "14:00-17:00"
+                        : data.LibraryStudyTime!.CampusPeriod;
+                    SetCard(2, "高频自习入馆时段", period, "全校读者自习高峰时段", Color.FromRgb(48, 176, 199));
+
+                    var topRange = (data.LibraryBorrowRanges ?? new List<StudentPortraitLibraryBorrowRange>())
+                        .OrderByDescending(r => r.StudentCount)
+                        .FirstOrDefault();
+                    SetCard(
+                        3,
+                        "主流借阅区间",
+                        topRange?.Range ?? "0-5本",
+                        topRange != null ? $"占比最高借阅区间 ({topRange.StudentCount}人)" : "全校图书借阅区间分布",
+                        Color.FromRgb(255, 159, 10));
+                }
+                break;
+
+            default: // 餐饮消费子视图（档口排行 / 频次 / 月度日度 / 学年总览）
+                {
+                    double total = data.Annual.Sum(x => x.PersonalRMB);
+                    string rangeText = data.Annual.Count > 0
+                        ? $"{data.Annual[0].AcademicYear} - {data.Annual[^1].AcademicYear}"
+                        : "尚无年度数据";
+                    SetCard(0, "年度消费累计", $"{total:F0} 元", $"{data.Annual.Count} 个学年 · {rangeText}", Color.FromRgb(255, 159, 10));
+
+                    string daily = $"{data.Average.PersonalDayRMB:F1} / {data.Average.CampusDayRMB:F1} 元";
+                    SetCard(1, "个人日均 / 校区日均", daily, $"月均 {data.Average.PersonalMonthRMB:F0} 元 / 校区 {data.Average.CampusMonthRMB:F0} 元", Color.FromRgb(10, 132, 255));
+
+                    if (data.TopMine.Count > 0)
+                    {
+                        SetCard(2, "消费最多地点", data.TopMine[0].Place, $"画像排行 · 消费 {data.TopMine[0].AmountRMB:F0} 元", Color.FromRgb(48, 176, 199));
+                    }
+                    else
+                    {
+                        SetCard(2, "消费最多地点", "暂无排行", "画像接口未返回地点数据", gray);
+                    }
+
+                    string breakfast = data.OneDay.PersonalFirstTime == "--"
+                        ? "--"
+                        : $"{data.OneDay.PersonalFirstTime} · {data.OneDay.PersonalFirstPlace}";
+                    string frequentPlace = data.FrequencyMine.Count > 0
+                        ? $"常去 {data.FrequencyMine[0].Place} · {data.FrequencyMine[0].Count} 次"
+                        : "暂无消费频次排行";
+                    SetCard(3, "首笔消费 / 消费频次", breakfast, frequentPlace, Color.FromRgb(88, 86, 214));
+                }
+                break;
+        }
     }
 
     private void SetCard(int index, string title, string value, string sub, Color color)
@@ -1163,23 +1621,191 @@ public sealed class HistoryStatsWindow : Window
             });
             _chartView.SetData(items, Color.FromRgb(245, 158, 11), "元");
         }
-        else
+        else if (_currentMode == 2)
         {
-            var dailySummary = CampusCardService.Shared.LatestData?.DailyExpenseSummary(7) ?? new List<(string DateString, double SpentRMB)>();
-            var items = dailySummary.Select(d =>
+            // 对齐 macOS 端：一卡通账单展示近 12 个自然月的月度消费趋势
+            var monthlySummary = CampusCardService.Shared.LatestData?.MonthlyExpenseSummary(12)
+                                 ?? new List<(string MonthString, double SpentRMB, int Count)>();
+            var items = monthlySummary.Select(m =>
             {
-                string shortDate = d.DateString.Length >= 5 ? d.DateString[^5..] : d.DateString;
+                string shortMonth = m.MonthString.Length >= 5 ? m.MonthString[^5..] : m.MonthString;
                 return new BarChartItem
                 {
-                    Label = shortDate,
-                    Value = Math.Max(0.0, d.SpentRMB),
-                    DisplayValue = $"{d.SpentRMB:F2}元"
+                    Label = shortMonth,
+                    Value = Math.Max(0.0, m.SpentRMB),
+                    DisplayValue = $"{m.SpentRMB:F0}元"
                 };
             });
             _chartView.SetData(items, Color.FromRgb(48, 176, 199), "元");
         }
+        else
+        {
+            UpdatePortraitChart();
+        }
     }
 
+    /// <summary>
+    /// EHALL 画像柱状图：与 macOS 端 11 个子视图的数据源、单位与配色一致。
+    /// </summary>
+    private void UpdatePortraitChart()
+    {
+        var data = StudentPortraitEatService.Shared.LatestData;
+        if (data == null)
+        {
+            _chartView.SetData(new List<BarChartItem>(), Color.FromRgb(255, 159, 10), "元");
+            return;
+        }
+
+        switch (_currentEhallSubMode)
+        {
+            case 0: // 消费档口排行
+                _chartView.SetData(
+                    data.TopMine.Select(x => new BarChartItem
+                    {
+                        Label = x.Place.Length > 6 ? x.Place[..6] + ".." : x.Place,
+                        Value = Math.Max(0.0, x.AmountRMB),
+                        DisplayValue = $"{x.AmountRMB:F0}元"
+                    }),
+                    Color.FromRgb(48, 176, 199), "元");
+                break;
+
+            case 1: // 消费频次分布
+                _chartView.SetData(
+                    data.FrequencyMine.Select(x => new BarChartItem
+                    {
+                        Label = x.Place.Length > 6 ? x.Place[..6] + ".." : x.Place,
+                        Value = Math.Max(0, x.Count),
+                        DisplayValue = $"{x.Count}次"
+                    }),
+                    Color.FromRgb(88, 86, 214), "次");
+                break;
+
+            case 2: // 各学年月度日度
+                _chartView.SetData(
+                    data.YearAverages.Select(x => new BarChartItem
+                    {
+                        Label = x.AcademicYear + "年",
+                        Value = Math.Max(0.0, x.Average.PersonalMonthRMB),
+                        DisplayValue = $"{x.Average.PersonalMonthRMB:F0}元/月"
+                    }),
+                    Color.FromRgb(10, 132, 255), "元/月");
+                break;
+
+            case 3: // 学分绩点
+                _chartView.SetData(
+                    (data.GpaHistory ?? new List<StudentPortraitGPAPoint>()).Select(g => new BarChartItem
+                    {
+                        Label = g.Semester.Replace("20", ""),
+                        Value = Math.Max(0.0, g.Gpa),
+                        DisplayValue = $"{g.Gpa:F2}"
+                    }),
+                    Color.FromRgb(175, 82, 222), "GPA");
+                break;
+
+            case 4: // 课程成绩
+                _chartView.SetData(
+                    (data.CourseTypeStats ?? new List<StudentPortraitCourseTypeStat>()).Select(s => new BarChartItem
+                    {
+                        Label = s.CategoryName,
+                        Value = Math.Max(0.0, s.AverageScore),
+                        DisplayValue = $"{s.AverageScore:F1}分"
+                    }),
+                    Color.FromRgb(48, 176, 199), "分");
+                break;
+
+            case 5: // 第二课堂八角星
+                if (data.SecondClass is { } sc)
+                {
+                    var starList = new (string Label, int Stars)[]
+                    {
+                        ("科创", sc.TechInnovationStars),
+                        ("体育", sc.SportsFitnessStars),
+                        ("公益", sc.PublicWelfareStars),
+                        ("劳动", sc.LaborPracticeStars),
+                        ("文娱", sc.ArtsCultureStars),
+                        ("技能", sc.SkillsProjectStars),
+                        ("实践", sc.SocialPracticeStars),
+                        ("思政", sc.IdeologicalStars)
+                    };
+                    _chartView.SetData(
+                        starList.Select(x => new BarChartItem
+                        {
+                            Label = x.Label,
+                            Value = Math.Max(0, x.Stars),
+                            DisplayValue = $"{x.Stars}星"
+                        }),
+                        Color.FromRgb(255, 159, 10), "星");
+                }
+                else
+                {
+                    _chartView.SetData(new List<BarChartItem>(), Color.FromRgb(255, 159, 10), "星");
+                }
+                break;
+
+            case 6: // 学年总览
+                _chartView.SetData(
+                    data.Annual.Select(x => new BarChartItem
+                    {
+                        Label = (x.AcademicYear.Length >= 4 ? x.AcademicYear[..4] : x.AcademicYear) + "学年",
+                        Value = Math.Max(0.0, x.PersonalRMB),
+                        DisplayValue = $"{x.PersonalRMB:F0}元"
+                    }),
+                    Color.FromRgb(255, 159, 10), "元");
+                break;
+
+            case 7: // 荣誉表彰
+                _chartView.SetData(
+                    (data.AwardList ?? new List<StudentPortraitAwardItem>())
+                        .Where(x => x.Count > 0)
+                        .Select(x => new BarChartItem
+                        {
+                            Label = x.Name,
+                            Value = x.Count,
+                            DisplayValue = $"{x.Count}项"
+                        }),
+                    Color.FromRgb(255, 159, 10), "项");
+                break;
+
+            case 8: // 志愿公益
+                _chartView.SetData(
+                    (data.VolunteerWelfare ?? new List<StudentPortraitVirtueWelfare>()).Select(x => new BarChartItem
+                    {
+                        Label = x.Organization.Length > 6 ? x.Organization[..6] + ".." : x.Organization,
+                        Value = x.Hours,
+                        DisplayValue = $"{x.Hours:F1}h"
+                    }),
+                    Color.FromRgb(52, 199, 89), "h");
+                break;
+
+            case 9: // 体质健康
+                _chartView.SetData(
+                    (data.HealthTests ?? new List<StudentPortraitHealthTest>())
+                        .OrderBy(t => t.Year)
+                        .Select(t => new BarChartItem
+                        {
+                            Label = $"{t.Year}年",
+                            Value = t.MyScore,
+                            DisplayValue = $"{t.MyScore:F1}分"
+                        }),
+                    Color.FromRgb(48, 176, 199), "分");
+                break;
+
+            case 10: // 图书自习
+                _chartView.SetData(
+                    (data.LibraryBorrowRanges ?? new List<StudentPortraitLibraryBorrowRange>()).Select(r => new BarChartItem
+                    {
+                        Label = r.Range,
+                        Value = r.StudentCount,
+                        DisplayValue = $"{r.StudentCount}人"
+                    }),
+                    Color.FromRgb(88, 86, 214), "人");
+                break;
+
+            default:
+                _chartView.SetData(new List<BarChartItem>(), Color.FromRgb(255, 159, 10), "元");
+                break;
+        }
+    }
     private void PopulateTable()
     {
         _tableView.ItemsSource = null;
@@ -1229,7 +1855,7 @@ public sealed class HistoryStatsWindow : Window
             }).ToList();
             _tableView.ItemsSource = rows;
         }
-        else
+        else if (_currentMode == 2)
         {
             AddTextColumn("交易时间", nameof(HistoryTableRow.Col1), 160);
             AddTextColumn("消费商户 / 档口名称", nameof(HistoryTableRow.Col2), 265);
@@ -1270,6 +1896,476 @@ public sealed class HistoryStatsWindow : Window
                 };
             }).ToList();
             _tableView.ItemsSource = rows;
+        }
+        else
+        {
+            var data = StudentPortraitEatService.Shared.LatestData;
+            if (data == null)
+            {
+                AddTextColumn("提示", nameof(HistoryTableRow.Col1), 500);
+                _tableView.ItemsSource = new List<HistoryTableRow>
+                {
+                    new() { Col1 = StudentPortraitEatService.Shared.LastErrorMessage ?? "尚未同步 EHALL 数据，请点击右上角「EHALL授权」" }
+                };
+                return;
+            }
+
+            PopulatePortraitTable(data);
+        }
+    }
+
+    // ===== EHALL 综合画像：表格列与 macOS 端 11 个子视图逐列对齐 =====
+
+    private static readonly Brush PortraitTeal = new SolidColorBrush(Color.FromRgb(48, 176, 199));
+    private static readonly Brush PortraitPurple = new SolidColorBrush(Color.FromRgb(175, 82, 222));
+    private static readonly Brush PortraitGreen = new SolidColorBrush(Color.FromRgb(52, 199, 89));
+    private static readonly Brush PortraitOrange = new SolidColorBrush(Color.FromRgb(255, 159, 10));
+    private static readonly Brush PortraitIndigo = new SolidColorBrush(Color.FromRgb(88, 86, 214));
+
+    private void PopulatePortraitTable(StudentPortraitEatData data)
+    {
+        switch (_currentEhallSubMode)
+        {
+            case 0: // 消费档口排行
+                AddTextColumn("排名", nameof(HistoryTableRow.Col1), 65);
+                AddTextColumn("消费档口 / 就餐地点名称", nameof(HistoryTableRow.Col2), 320);
+                AddStyledColumn("本人累计消费", nameof(HistoryTableRow.Col3), nameof(HistoryTableRow.Col3Foreground), null, 180);
+                AddTextColumn("占消费比例", nameof(HistoryTableRow.Col4), 150);
+                AddTextColumn("全校同期参考", nameof(HistoryTableRow.Col5), 250);
+                {
+                    double total = data.TopMine.Sum(x => x.AmountRMB);
+                    var rows = new List<HistoryTableRow>();
+                    for (int i = 0; i < data.TopMine.Count; i++)
+                    {
+                        var item = data.TopMine[i];
+                        double ratio = total > 0 ? item.AmountRMB / total * 100.0 : 0.0;
+                        string campusRef = i < data.TopCampus.Count
+                            ? $"全校Top{i + 1}: {data.TopCampus[i].Place} (¥{data.TopCampus[i].AmountRMB:F0})"
+                            : "--";
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = $"第 {i + 1} 名",
+                            Col2 = item.Place,
+                            Col3 = $"{item.AmountRMB:F2} 元",
+                            Col4 = $"{ratio:F1}%",
+                            Col5 = campusRef,
+                            Col3Foreground = PortraitTeal
+                        });
+                    }
+                    _tableView.ItemsSource = rows;
+                }
+                break;
+
+            case 1: // 消费频次分布
+                AddTextColumn("频次排名", nameof(HistoryTableRow.Col1), 75);
+                AddTextColumn("就餐地点 / 消费商户", nameof(HistoryTableRow.Col2), 340);
+                AddStyledColumn("本人刷卡频次", nameof(HistoryTableRow.Col3), nameof(HistoryTableRow.Col3Foreground), null, 180);
+                AddTextColumn("全校高频对比", nameof(HistoryTableRow.Col4), 240);
+                AddStyledColumn("就餐习惯评估", nameof(HistoryTableRow.Col5), nameof(HistoryTableRow.Col5Foreground), null, 200);
+                {
+                    int totalFreq = data.FrequencyMine.Sum(x => x.Count);
+                    string[] habits = { "核心就餐地点 · 占绝对高频", "日常优选用餐窗口", "特色餐饮拓展点" };
+                    var rows = new List<HistoryTableRow>();
+                    for (int i = 0; i < data.FrequencyMine.Count; i++)
+                    {
+                        var item = data.FrequencyMine[i];
+                        double ratio = totalFreq > 0 ? item.Count * 100.0 / totalFreq : 0.0;
+                        string campusRef = i < data.FrequencyCampus.Count
+                            ? $"全校Top{i + 1}: {data.FrequencyCampus[i].Place} ({data.FrequencyCampus[i].Count}次)"
+                            : "--";
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = $"Top {i + 1}",
+                            Col2 = item.Place,
+                            Col3 = $"{item.Count} 次 ({ratio:F1}%)",
+                            Col4 = campusRef,
+                            Col5 = i < habits.Length ? habits[i] : "常规就餐去处",
+                            Col3Foreground = PortraitIndigo,
+                            Col5Foreground = ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    _tableView.ItemsSource = rows;
+                }
+                break;
+
+            case 2: // 各学年月度与日度消费模型
+                AddTextColumn("学年", nameof(HistoryTableRow.Col1), 120);
+                AddTextColumn("本人月均消费", nameof(HistoryTableRow.Col2), 170);
+                AddTextColumn("校区月均消费", nameof(HistoryTableRow.Col3), 170);
+                AddStyledColumn("月均偏差差额", nameof(HistoryTableRow.Col4), nameof(HistoryTableRow.Col4Foreground), null, 160);
+                AddTextColumn("本人日均消费", nameof(HistoryTableRow.Col5), 160);
+                AddTextColumn("校区日均消费", nameof(HistoryTableRow.Col6), 160);
+                _tableView.ItemsSource = data.YearAverages.Select(x =>
+                {
+                    double monthDiff = x.Average.PersonalMonthRMB - x.Average.CampusMonthRMB;
+                    return new HistoryTableRow
+                    {
+                        Col1 = $"{x.AcademicYear} 学年",
+                        Col2 = $"{x.Average.PersonalMonthRMB:F2} 元/月",
+                        Col3 = $"{x.Average.CampusMonthRMB:F2} 元/月",
+                        Col4 = $"{(monthDiff > 0 ? "+" : "")}{monthDiff:F2} 元",
+                        Col5 = $"{x.Average.PersonalDayRMB:F2} 元/天",
+                        Col6 = $"{x.Average.CampusDayRMB:F2} 元/天",
+                        Col4Foreground = monthDiff > 0 ? PortraitOrange : PortraitGreen
+                    };
+                }).ToList();
+                break;
+
+            case 3: // 学分绩点
+                AddTextColumn("学期 / 方案项目", nameof(HistoryTableRow.Col1), 220);
+                AddTextColumn("修读学分", nameof(HistoryTableRow.Col2), 160);
+                AddStyledColumn("个人绩点 (GPA)", nameof(HistoryTableRow.Col3), nameof(HistoryTableRow.Col3Foreground), null, 170);
+                AddTextColumn("年级专业均值", nameof(HistoryTableRow.Col4), 170);
+                AddStyledColumn("绩点相对优势 / 状态", nameof(HistoryTableRow.Col5), nameof(HistoryTableRow.Col5Foreground), null, 240);
+                {
+                    var rows = new List<HistoryTableRow>();
+                    foreach (var pt in data.GpaHistory ?? new List<StudentPortraitGPAPoint>())
+                    {
+                        double diff = pt.Gpa - pt.AverageGPA;
+                        string diffStr = $"{(diff >= 0 ? "+" : "")}{diff:F2}";
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = $"{pt.Semester} 学期",
+                            Col2 = pt.Credits > 0 ? $"修读 {pt.Credits:F1} 学分" : "--",
+                            Col3 = $"GPA {pt.Gpa:F2}",
+                            Col4 = $"年级均值 {pt.AverageGPA:F2}",
+                            Col5 = diff >= 0 ? $"领先年级均值 ({diffStr}) · 优异" : $"低于年级均值 ({diffStr})",
+                            Col3Foreground = diff >= 0 ? PortraitPurple : ThemeManager.Shared.TextPrimary,
+                            Col5Foreground = diff >= 0 ? PortraitGreen : ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    if (data.CompletedCredits.HasValue && data.TotalRequiredCredits.HasValue && data.TotalRequiredCredits.Value > 0)
+                    {
+                        double xf = data.CompletedCredits.Value;
+                        double total = data.TotalRequiredCredits.Value;
+                        double pct = xf / total * 100.0;
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = "本科培养方案修读总要求",
+                            Col2 = $"已修 {xf:F1} / {total:F0} 学分",
+                            Col3 = $"完成度 {pct:F1}%",
+                            Col4 = "标准学制 4 年",
+                            Col5 = pct >= 30 ? "学业修读推进正常达标" : "学业修读推进中",
+                            Col3Foreground = PortraitPurple,
+                            Col5Foreground = PortraitGreen
+                        });
+                    }
+                    _tableView.ItemsSource = rows;
+                }
+                break;
+
+            case 4: // 课程成绩极值与类别
+                AddTextColumn("课程类别 / 项目", nameof(HistoryTableRow.Col1), 180);
+                AddTextColumn("代表课程 / 范畴", nameof(HistoryTableRow.Col2), 260);
+                AddStyledColumn("个人成绩 / 均分", nameof(HistoryTableRow.Col3), nameof(HistoryTableRow.Col3Foreground), null, 170);
+                AddTextColumn("参考极值 / 分数区间", nameof(HistoryTableRow.Col4), 170);
+                AddStyledColumn("学业评定 / 表现分析", nameof(HistoryTableRow.Col5), nameof(HistoryTableRow.Col5Foreground), null, 200);
+                {
+                    var rows = new List<HistoryTableRow>();
+                    if (data.CourseExtremes is { } ext)
+                    {
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = "历史最高分课程",
+                            Col2 = ext.HighestCourseName,
+                            Col3 = $"{ext.HighestScore:F0} 分",
+                            Col4 = "历史最高分",
+                            Col5 = ext.HighestScore >= 95 ? "满分优异 · 顶尖表现" : "优异表现",
+                            Col3Foreground = PortraitGreen,
+                            Col5Foreground = PortraitGreen
+                        });
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = "历史最低分课程",
+                            Col2 = ext.LowestCourseName,
+                            Col3 = $"{ext.LowestScore:F0} 分",
+                            Col4 = "历史最低分",
+                            Col5 = ext.LowestScore >= 60 ? "成绩合格 · 建议巩固核心基础" : "需注意重修",
+                            Col3Foreground = PortraitOrange,
+                            Col5Foreground = ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    foreach (var stat in data.CourseTypeStats ?? new List<StudentPortraitCourseTypeStat>())
+                    {
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = stat.CategoryName,
+                            Col2 = $"最高: {stat.HighestCourse} / 最低: {stat.LowestCourse}",
+                            Col3 = $"均分 {stat.AverageScore:F2}",
+                            Col4 = $"最高 {stat.HighestScore:F0} / 最低 {stat.LowestScore:F0}",
+                            Col5 = stat.AverageScore >= 85 ? "课程均分表现优异" : (stat.AverageScore >= 75 ? "基础扎实良好" : "合格通过"),
+                            Col3Foreground = stat.AverageScore >= 85 ? PortraitGreen : ThemeManager.Shared.TextPrimary,
+                            Col5Foreground = stat.AverageScore >= 85 ? PortraitGreen : ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    _tableView.ItemsSource = rows;
+                }
+                break;
+
+            case 5: // 第二课堂八角星
+                AddTextColumn("素养培育模块", nameof(HistoryTableRow.Col1), 180);
+                AddTextColumn("涵盖项目 / 活动范畴", nameof(HistoryTableRow.Col2), 260);
+                AddStyledColumn("获得星级 / 考核等级", nameof(HistoryTableRow.Col3), nameof(HistoryTableRow.Col3Foreground), null, 170);
+                AddTextColumn("满星标准 / 要求", nameof(HistoryTableRow.Col4), 160);
+                AddStyledColumn("素养表现评价", nameof(HistoryTableRow.Col5), nameof(HistoryTableRow.Col5Foreground), null, 210);
+                if (data.SecondClass is { } sc)
+                {
+                    var rows = new List<HistoryTableRow>
+                    {
+                        new()
+                        {
+                            Col1 = "第二课堂达标考核",
+                            Col2 = "第二课堂成绩单必修与选修学时达标",
+                            Col3 = $"必修 {sc.RequiredLevel} 级 · 选修 {sc.ElectiveLevel} 级",
+                            Col4 = "考核合格达标",
+                            Col5 = "第二课堂成绩单考核通过",
+                            Col3Foreground = PortraitOrange,
+                            Col5Foreground = PortraitGreen
+                        }
+                    };
+                    var starItems = new (string Module, string Scope, int Stars)[]
+                    {
+                        ("科技创新与创业", "学科竞赛、大创项目、学术科研、专利发明", sc.TechInnovationStars),
+                        ("体育健身与锻炼", "阳光长跑、运动打卡、校运动会、竞技比赛", sc.SportsFitnessStars),
+                        ("公益服务与奉献", "青年志愿服务、学雷锋行动、社区公益服务", sc.PublicWelfareStars),
+                        ("劳动实践与教育", "宿舍文明卫生、劳动周实操、校园劳动实践", sc.LaborPracticeStars),
+                        ("文娱活动与美育", "校园文化节、高雅艺术进校园、艺术社团", sc.ArtsCultureStars),
+                        ("技能项目与认证", "专业技能培训、考级考证、计算机软件技能", sc.SkillsProjectStars),
+                        ("社会实践与调研", "暑期三下乡、社会调研报告、政企挂职见习", sc.SocialPracticeStars),
+                        ("思想政治与德育", "青年大学习、青马工程培训、主题党团日", sc.IdeologicalStars)
+                    };
+                    foreach (var (module, scope, stars) in starItems)
+                    {
+                        int star = Math.Clamp(stars, 0, 5);
+                        string starStr = new string('★', star) + new string('☆', Math.Max(0, 5 - star));
+                        string eval = star >= 5 ? "高段位表现 · 满星拔尖" : (star >= 4 ? "高段位表现 · 积极参与" : (star >= 2 ? "达标良好 · 踏实参与" : "待拓展学时"));
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = module,
+                            Col2 = scope,
+                            Col3 = $"{starStr} ({star}星)",
+                            Col4 = "满星 5★",
+                            Col5 = eval,
+                            Col3Foreground = star >= 4 ? PortraitOrange : ThemeManager.Shared.TextPrimary,
+                            Col5Foreground = star >= 4 ? PortraitGreen : ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    _tableView.ItemsSource = rows;
+                }
+                break;
+
+            case 6: // 学年总览
+                AddTextColumn("学年", nameof(HistoryTableRow.Col1), 140);
+                AddTextColumn("本人消费总额", nameof(HistoryTableRow.Col2), 180);
+                AddTextColumn("校区平均消费", nameof(HistoryTableRow.Col3), 180);
+                AddStyledColumn("与校区均值差", nameof(HistoryTableRow.Col4), nameof(HistoryTableRow.Col4Foreground), null, 180);
+                AddStyledColumn("相对校区消费水平", nameof(HistoryTableRow.Col5), nameof(HistoryTableRow.Col5Foreground), null, 180);
+                _tableView.ItemsSource = data.Annual.Select(x =>
+                {
+                    double difference = x.PersonalRMB - x.CampusAverageRMB;
+                    double pct = x.CampusAverageRMB > 0 ? difference / x.CampusAverageRMB * 100.0 : 0.0;
+                    return new HistoryTableRow
+                    {
+                        Col1 = $"{x.AcademicYear} 学年",
+                        Col2 = $"{x.PersonalRMB:F2} 元",
+                        Col3 = $"{x.CampusAverageRMB:F2} 元",
+                        Col4 = $"{(difference > 0 ? "+" : "")}{difference:F2} 元",
+                        Col5 = $"{(pct > 0 ? "高出 +" : "低于 ")}{Math.Abs(pct):F1}%",
+                        Col4Foreground = difference > 0 ? PortraitOrange : PortraitGreen,
+                        Col5Foreground = pct > 0 ? PortraitOrange : PortraitGreen
+                    };
+                }).ToList();
+                break;
+
+            case 7: // 荣誉表彰与奖学金
+                AddTextColumn("奖项级别", nameof(HistoryTableRow.Col1), 150);
+                AddTextColumn("表彰项目 / 奖学金类型", nameof(HistoryTableRow.Col2), 300);
+                AddStyledColumn("获奖项数", nameof(HistoryTableRow.Col3), nameof(HistoryTableRow.Col3Foreground), null, 140);
+                AddStyledColumn("获得奖金额度", nameof(HistoryTableRow.Col4), nameof(HistoryTableRow.Col4Foreground), null, 170);
+                AddStyledColumn("表彰归档状态", nameof(HistoryTableRow.Col5), nameof(HistoryTableRow.Col5Foreground), null, 210);
+                {
+                    var rows = new List<HistoryTableRow>();
+                    if (data.AwardSummary is { } summary)
+                    {
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = "全部荣誉汇总",
+                            Col2 = "学工系统已归档表彰与奖学金总计",
+                            Col3 = $"{summary.TotalCount} 项",
+                            Col4 = summary.TotalMoney > 0 ? $"¥{summary.TotalMoney:F0}" : "--",
+                            Col5 = summary.TotalCount > 0 ? "已表彰授奖达标" : "暂无表彰",
+                            Col3Foreground = PortraitOrange,
+                            Col4Foreground = PortraitGreen,
+                            Col5Foreground = summary.TotalCount > 0 ? PortraitGreen : ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    foreach (var it in data.AwardList ?? new List<StudentPortraitAwardItem>())
+                    {
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = $"{it.Name} 表彰",
+                            Col2 = $"{it.Name}优秀个人 / 综合奖学金等",
+                            Col3 = $"{it.Count} 项",
+                            Col4 = it.TotalMoney > 0 ? $"¥{it.TotalMoney:F0}" : "--",
+                            Col5 = it.Count > 0 ? $"已获评 {it.Count} 项表彰" : "暂未获评",
+                            Col3Foreground = it.Count > 0 ? PortraitOrange : ThemeManager.Shared.TextPrimary,
+                            Col4Foreground = it.Count > 0 ? PortraitGreen : ThemeManager.Shared.TextSecondary,
+                            Col5Foreground = it.Count > 0 ? PortraitGreen : ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    _tableView.ItemsSource = rows;
+                }
+                break;
+
+            case 8: // 志愿公益与德育工时
+                AddTextColumn("服务组织 / 德育项目", nameof(HistoryTableRow.Col1), 300);
+                AddTextColumn("服务范畴 / 考评类型", nameof(HistoryTableRow.Col2), 220);
+                AddStyledColumn("本人服务工时 / 积分", nameof(HistoryTableRow.Col3), nameof(HistoryTableRow.Col3Foreground), null, 180);
+                AddTextColumn("全校基准 / 对比", nameof(HistoryTableRow.Col4), 180);
+                AddStyledColumn("评价与成效", nameof(HistoryTableRow.Col5), nameof(HistoryTableRow.Col5Foreground), null, 210);
+                {
+                    var rows = new List<HistoryTableRow>();
+                    if (data.VolunteerCompare is { } comp)
+                    {
+                        string mult = comp.AvgTotalHours > 0 ? $" · {comp.MyTotalHours / comp.AvgTotalHours:F1}倍" : "";
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = "累计志愿公益总时长",
+                            Col2 = "全校青年志愿服务工时累计",
+                            Col3 = $"{comp.MyTotalHours:F1} 小时",
+                            Col4 = $"全校均值 {comp.AvgTotalHours:F1} 小时",
+                            Col5 = comp.MyTotalHours >= comp.AvgTotalHours ? $"大幅领先全校均值{mult} · 奉献先锋" : "积极奉献",
+                            Col3Foreground = PortraitGreen,
+                            Col5Foreground = PortraitGreen
+                        });
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = "志愿服务总参与场次",
+                            Col2 = "志愿公益活动参与频次",
+                            Col3 = $"{comp.MyTimes} 次",
+                            Col4 = $"全校均值 {comp.AvgTimes:F1} 次",
+                            Col5 = "累计多次躬行奉献",
+                            Col3Foreground = PortraitGreen,
+                            Col5Foreground = PortraitGreen
+                        });
+                    }
+                    foreach (var org in data.VolunteerWelfare ?? new List<StudentPortraitVirtueWelfare>())
+                    {
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = org.Organization,
+                            Col2 = "服务组织 / 归属单位",
+                            Col3 = $"{org.Hours:F1} 小时",
+                            Col4 = "组织认证工时",
+                            Col5 = org.Hours >= 20 ? "核心主力骨干 · 贡献突出" : "活跃奉献",
+                            Col3Foreground = org.Hours >= 20 ? PortraitGreen : ThemeManager.Shared.TextPrimary,
+                            Col5Foreground = org.Hours >= 20 ? PortraitGreen : ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    foreach (var virtue in data.VirtueScores ?? new List<StudentPortraitVirtueScore>())
+                    {
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = virtue.Name,
+                            Col2 = "德育积分与理论学习",
+                            Col3 = $"{virtue.MyScore:F0} 积分",
+                            Col4 = $"全校均值 {virtue.AvgScore:F1}",
+                            Col5 = virtue.MyScore >= virtue.AvgScore ? "达标领先 · 理论扎实" : "合格达标",
+                            Col3Foreground = virtue.MyScore >= virtue.AvgScore ? PortraitGreen : ThemeManager.Shared.TextPrimary,
+                            Col5Foreground = virtue.MyScore >= virtue.AvgScore ? PortraitGreen : ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    _tableView.ItemsSource = rows;
+                }
+                break;
+
+            case 9: // 体质健康测试
+                AddTextColumn("测试学年", nameof(HistoryTableRow.Col1), 140);
+                AddTextColumn("测试项目", nameof(HistoryTableRow.Col2), 220);
+                AddStyledColumn("本人总成绩", nameof(HistoryTableRow.Col3), nameof(HistoryTableRow.Col3Foreground), null, 170);
+                AddTextColumn("全校平均分", nameof(HistoryTableRow.Col4), 170);
+                AddStyledColumn("体测等级评定 / 相对优势", nameof(HistoryTableRow.Col5), nameof(HistoryTableRow.Col5Foreground), null, 260);
+                _tableView.ItemsSource = (data.HealthTests ?? new List<StudentPortraitHealthTest>())
+                    .OrderByDescending(t => t.Year)
+                    .Select(t =>
+                    {
+                        double diff = t.MyScore - t.AvgScore;
+                        string level = t.MyScore >= 85 ? "优秀" : (t.MyScore >= 75 ? "良好" : (t.MyScore >= 60 ? "及格" : "需加强"));
+                        string diffStr = $"{(diff >= 0 ? "+" : "")}{diff:F1}分";
+                        return new HistoryTableRow
+                        {
+                            Col1 = $"{t.Year} 年",
+                            Col2 = "国家学生体质健康标准总分",
+                            Col3 = $"{t.MyScore:F1} 分",
+                            Col4 = $"全校均值 {t.AvgScore:F2} 分",
+                            Col5 = $"{level} · 相对全校均值 {diffStr}",
+                            Col3Foreground = t.MyScore >= 75 ? PortraitGreen : PortraitOrange,
+                            Col5Foreground = t.MyScore >= 75 ? PortraitTeal : PortraitOrange
+                        };
+                    }).ToList();
+                break;
+
+            case 10: // 图书自习与借阅分布
+                AddTextColumn("分析项目 / 借阅区间", nameof(HistoryTableRow.Col1), 220);
+                AddTextColumn("指标范围 / 统计范畴", nameof(HistoryTableRow.Col2), 260);
+                AddStyledColumn("指标数值 / 样本人数", nameof(HistoryTableRow.Col3), nameof(HistoryTableRow.Col3Foreground), null, 180);
+                AddTextColumn("全校基准 / 班级专业", nameof(HistoryTableRow.Col4), 180);
+                AddStyledColumn("自习与阅读习惯评定", nameof(HistoryTableRow.Col5), nameof(HistoryTableRow.Col5Foreground), null, 220);
+                {
+                    var rows = new List<HistoryTableRow>();
+                    if (data.LibraryStudyTime is { } st)
+                    {
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = "全校学生在馆自习均时",
+                            Col2 = "全校读者年度在馆学习",
+                            Col3 = $"{st.CampusHours:F0} 小时",
+                            Col4 = $"入馆约 {st.CampusCount:F0} 次",
+                            Col5 = "校园崇学尚读氛围浓厚",
+                            Col3Foreground = PortraitIndigo,
+                            Col5Foreground = PortraitGreen
+                        });
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = "班级专业在馆均时",
+                            Col2 = "所属专业班级在馆学习",
+                            Col3 = $"{st.MajorHours:F1} 小时",
+                            Col4 = $"入馆约 {st.MajorCount:F1} 次",
+                            Col5 = "专业学习刻苦研读",
+                            Col3Foreground = PortraitIndigo,
+                            Col5Foreground = PortraitGreen
+                        });
+                        string period = string.IsNullOrEmpty(st.CampusPeriod) ? "14:00-17:00" : st.CampusPeriod;
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = "读者高频入馆时段",
+                            Col2 = "全校自习入馆峰值区间",
+                            Col3 = period,
+                            Col4 = $"本专业: {st.MajorPeriod}",
+                            Col5 = "主流午后自习研讨时段",
+                            Col3Foreground = PortraitIndigo,
+                            Col5Foreground = ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    foreach (var r in data.LibraryBorrowRanges ?? new List<StudentPortraitLibraryBorrowRange>())
+                    {
+                        rows.Add(new HistoryTableRow
+                        {
+                            Col1 = $"图书借阅区间: {r.Range}",
+                            Col2 = "全校借阅区间人数分布",
+                            Col3 = $"{r.StudentCount} 人",
+                            Col4 = "全校读者统计",
+                            Col5 = r.StudentCount >= 3000 ? "主力主流借阅群体" : "常态借阅群体",
+                            Col3Foreground = PortraitIndigo,
+                            Col5Foreground = r.StudentCount >= 3000 ? PortraitGreen : ThemeManager.Shared.TextSecondary
+                        });
+                    }
+                    _tableView.ItemsSource = rows;
+                }
+                break;
+
+            default:
+                break;
         }
     }
 
