@@ -571,50 +571,99 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
             return
         }
 
-        // 通过自定义 Session 捕获 Location 中的 synjones-auth
-        let config = URLSessionConfiguration.default
-        let delegate = RedirectCaptureDelegate { [weak self] capturedToken in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
-                guard self.isAccountAuthFlowEnabled, self.syncSessionToken == sessionToken else { return }
-                if let token = capturedToken {
-                    SettingsManager.shared.huixinAuthToken = token
-                }
-                // 在拿到当前账号的令牌后再启动慧新易校关联查询。
-                self.syncCampusNetwork(sessionToken: sessionToken)
-                CampusCardService.shared.fetchData { _ in }
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = true
+        let captureDelegate = RedirectCaptureDelegate()
+        let captureSession = URLSession(configuration: config, delegate: captureDelegate, delegateQueue: nil)
 
-                ElectricityService.shared.fetchData { [weak self] elecResult in
-                    DispatchQueue.main.async {
-                        guard let self = self,
-                              self.isAccountAuthFlowEnabled,
-                              self.syncSessionToken == sessionToken else { return }
-                        switch elecResult {
-                        case .success(let elec):
-                            let balStr = elec.displayBalance
-                            self.updateStep(index: 2, text: "3. 电费 (\(balStr))", status: .success)
-                        case .failure(let error):
-                            if !SettingsManager.shared.isDormConfigured {
-                                self.updateStep(index: 2, text: "3. 电费 (未填宿舍)", status: .success)
-                            } else {
-                                self.electricitySyncFailure = error.localizedDescription
-                                self.updateStep(index: 2, text: "3. 电费查询失败", status: .failure)
-                                self.statusDetailLabel.stringValue = "电费查询失败：\(error.localizedDescription)"
+        func cookieHeaderForAttempt(_ attempt: Int) -> String {
+            guard attempt > 1,
+                  let storedCookies = config.httpCookieStorage?.cookies(for: oauthURL),
+                  !storedCookies.isEmpty else {
+                return cookieHeader
+            }
+
+            var values: [String: String] = [:]
+            var order: [String] = []
+            func setCookie(_ name: String, _ value: String) {
+                if values[name] == nil { order.append(name) }
+                values[name] = value
+            }
+            for part in cookieHeader.split(separator: ";") {
+                let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard pair.count == 2 else { continue }
+                setCookie(pair[0].trimmingCharacters(in: .whitespaces), pair[1].trimmingCharacters(in: .whitespaces))
+            }
+            for cookie in storedCookies {
+                setCookie(cookie.name, cookie.value)
+            }
+            return order.compactMap { name in values[name].map { "\(name)=\($0)" } }.joined(separator: "; ")
+        }
+
+        func requestHuiXinAuthorization(attempt: Int) {
+            guard isAccountAuthFlowEnabled, syncSessionToken == sessionToken else {
+                captureSession.invalidateAndCancel()
+                return
+            }
+
+            // 聚在工大目前的 CAS 流程需要连续请求两次；第二次要沿用第一次返回的 CAS Cookie。
+            captureDelegate.prepareForNextAttempt { [weak self] capturedToken in
+                guard let self = self else {
+                    captureSession.finishTasksAndInvalidate()
+                    return
+                }
+                guard self.isAccountAuthFlowEnabled, self.syncSessionToken == sessionToken else {
+                    captureSession.invalidateAndCancel()
+                    return
+                }
+
+                if capturedToken == nil, attempt < 2 {
+                    requestHuiXinAuthorization(attempt: attempt + 1)
+                    return
+                }
+                captureSession.finishTasksAndInvalidate()
+
+                DispatchQueue.main.async {
+                    guard self.isAccountAuthFlowEnabled, self.syncSessionToken == sessionToken else { return }
+                    if let token = capturedToken {
+                        SettingsManager.shared.huixinAuthToken = token
+                    }
+                    // 在拿到当前账号的令牌后再启动慧新易校关联查询。
+                    self.syncCampusNetwork(sessionToken: sessionToken)
+                    CampusCardService.shared.fetchData { _ in }
+
+                    ElectricityService.shared.fetchData { [weak self] elecResult in
+                        DispatchQueue.main.async {
+                            guard let self = self,
+                                  self.isAccountAuthFlowEnabled,
+                                  self.syncSessionToken == sessionToken else { return }
+                            switch elecResult {
+                            case .success(let elec):
+                                let balStr = elec.displayBalance
+                                self.updateStep(index: 2, text: "3. 电费 (\(balStr))", status: .success)
+                            case .failure(let error):
+                                if !SettingsManager.shared.isDormConfigured {
+                                    self.updateStep(index: 2, text: "3. 电费 (未填宿舍)", status: .success)
+                                } else {
+                                    self.electricitySyncFailure = error.localizedDescription
+                                    self.updateStep(index: 2, text: "3. 电费查询失败", status: .failure)
+                                    self.statusDetailLabel.stringValue = "电费查询失败：\(error.localizedDescription)"
+                                }
                             }
+                            self.checkAllSyncFinished(sessionToken: sessionToken)
                         }
-                        self.checkAllSyncFinished(sessionToken: sessionToken)
                     }
                 }
             }
+
+            var request = URLRequest(url: oauthURL)
+            request.httpMethod = "GET"
+            request.setValue(cookieHeaderForAttempt(attempt), forHTTPHeaderField: "Cookie")
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            captureSession.dataTask(with: request).resume()
         }
 
-        let captureSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        var request = URLRequest(url: oauthURL)
-        request.httpMethod = "GET"
-        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        captureSession.dataTask(with: request).resume()
-        captureSession.finishTasksAndInvalidate()
+        requestHuiXinAuthorization(attempt: 1)
     }
 
     // MARK: - 3. 同步校园网自服务与历史用量
@@ -675,26 +724,31 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
 
 /// 拦截 OAuth 重定向并提取 synjones-auth 的 URLSessionDelegate
 private class RedirectCaptureDelegate: NSObject, URLSessionTaskDelegate {
-    private let onCaptured: (String?) -> Void
+    private var onCaptured: ((String?) -> Void)?
     private var didCapture = false
 
-    init(onCaptured: @escaping (String?) -> Void) {
+    func prepareForNextAttempt(onCaptured: @escaping (String?) -> Void) {
         self.onCaptured = onCaptured
+        didCapture = false
+    }
+
+    private func deliver(_ token: String?) {
+        guard !didCapture else { return }
+        didCapture = true
+        let callback = onCaptured
+        onCaptured = nil
+        callback?(token)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        if !didCapture, let token = HuiXinOAuthCallback.token(from: request.url) {
-            didCapture = true
-            onCaptured(token)
+        if let token = HuiXinOAuthCallback.token(from: request.url) {
+            deliver(token)
         }
         completionHandler(request)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if !didCapture {
-            didCapture = true
-            onCaptured(nil)
-        }
+        deliver(nil)
     }
 }
 

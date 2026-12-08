@@ -809,32 +809,19 @@ public struct CampusCardTransaction: Codable, Identifiable, Equatable {
         if isRecharge {
             return "圈存充值"
         }
-        let m = cleanMerchantName
-        if m.contains("电") || turnoverType.contains("电") {
-            return "电费水控"
-        }
-        if m.contains("浴") || m.contains("水") || m.contains("淋浴") || m.contains("开水") {
-            return "洗浴饮水"
-        }
-        if m.contains("超市") || m.contains("商贸") || m.contains("百货") || m.contains("便利") || m.contains("店") {
-            return "超市购物"
-        }
-        if m.contains("医") || m.contains("门诊") {
-            return "校医院医疗"
-        }
-        // 餐饮或默认食堂消费：结合刷卡时间自动归类早/午/晚餐
+        // 用户将一卡通仅用于三餐：普通支出按刷卡时间归类，商户名不覆盖餐段。
         if let h = hourOfDay {
             if (5...9).contains(h) {
-                return "早餐 · 食堂"
+                return "早餐 · 餐饮"
             } else if (10...14).contains(h) {
-                return "午餐 · 食堂"
+                return "午餐 · 餐饮"
             } else if (16...20).contains(h) {
-                return "晚餐 · 食堂"
+                return "晚餐 · 餐饮"
             } else {
                 return "加餐 · 餐饮"
             }
         }
-        return "食堂餐饮"
+        return "餐饮消费"
     }
 }
 

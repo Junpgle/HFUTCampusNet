@@ -152,7 +152,7 @@ public class CampusCardService {
             DispatchQueue.main.async { completion?(.failure(Self.cancelledError())) }
             return
         }
-        let authHeader = token.lowercased().hasPrefix("bearer ") ? token : "bearer \(token)"
+        let authHeader = ElectricityService.synjonesAuthHeaderValue(for: token)
         let cardURLString = useLegacyEndpoint
             ? "http://121.251.19.62/berserker-app/ykt/tsm/queryCard"
             : "http://121.251.19.62/berserker-app/ykt/tsm/getCampusCards?synAccessSource=h5"

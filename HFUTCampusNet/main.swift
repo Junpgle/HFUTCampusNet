@@ -28,6 +28,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, CampusNetworkClientDelegate 
         AcademicService.shared.startMonitoring()
         EmptyClassroomService.shared.startMonitoring()
 
+        if ProcessInfo.processInfo.arguments.contains("--show-settings") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                SettingsWindowController.shared.showSettings()
+            }
+        }
+
         // 启动后延迟 3 秒在后台静默检查 GitHub Releases 更新
         if SettingsManager.shared.autoCheckUpdate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {

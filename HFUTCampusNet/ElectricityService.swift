@@ -1,6 +1,15 @@
 import Foundation
 import AppKit
 
+private struct HuiXinSecureKeyboard: Decodable {
+    let uuid: String
+    let numberKeyboard: String
+}
+
+private struct HuiXinSecureKeyboardResponse: Decodable {
+    let data: HuiXinSecureKeyboard
+}
+
 public class ElectricityService {
     public static let shared = ElectricityService()
 
@@ -85,6 +94,13 @@ public class ElectricityService {
                 userInfo: [NSLocalizedDescriptionKey: "宿舍配置或电费请求已更新，本次旧请求已取消"])
     }
 
+    /// 新版慧新易校要求 synjones-auth 头直接传令牌，不再带 Bearer 前缀。
+    public static func synjonesAuthHeaderValue(for token: String) -> String {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bearer ") else { return trimmed }
+        return String(trimmed.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// 当用户修改宿舍校区/楼栋/房间号/端口时，清理余额缓存并切换到对应历史分区。
     public func invalidateCacheIfDormChanged() {
         SettingsManager.shared.lastNotifiedLowElectricityDate = ""
@@ -119,6 +135,48 @@ public class ElectricityService {
         cs.remove(charactersIn: "+&=%#")
         return cs
     }()
+
+    private static func oauthErrorCode(from data: Data?) -> String? {
+        guard let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return json["error"] as? String
+    }
+
+    private static func oauthErrorDescription(from data: Data?) -> String? {
+        guard let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        for key in ["error_description", "message", "msg"] {
+            if let value = json[key] as? String {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return nil
+    }
+
+    private static func oauthFailureMessage(statusCode: Int, errorCode: String?, serverMessage: String?) -> String {
+        let detail = serverMessage.map { "：\($0)" } ?? ""
+        switch errorCode {
+        case "invalid_grant":
+            return "慧新易校拒绝了学号或校园卡密码 (invalid_grant)\(detail)"
+        case "invalid_client":
+            return "慧新易校拒绝了应用认证 (invalid_client)，授权配置可能已变更\(detail)"
+        case "unauthorized_client":
+            return "慧新易校不允许当前应用使用此授权方式 (unauthorized_client)\(detail)"
+        case "unsupported_grant_type":
+            return "慧新易校不再接受当前密码授权方式 (unsupported_grant_type)\(detail)"
+        case "invalid_request":
+            return "慧新易校拒绝了授权请求参数 (invalid_request)\(detail)"
+        case let code?:
+            return "慧新易校授权请求失败 (HTTP \(statusCode), \(code))\(detail)"
+        default:
+            return "慧新易校授权请求失败 (HTTP \(statusCode))\(detail)"
+        }
+    }
 
     /// 查询宿舍电费信息（支持静默自动登录）
     public func fetchData(completion: ((Result<ElectricityData, Error>) -> Void)? = nil) {
@@ -155,18 +213,27 @@ public class ElectricityService {
         }
     }
 
-    /// 静默调用慧新易校 OAuth 登录获取 Token（支持依次尝试校园网密码与信息门户密码，并正确编码特殊字符）
+    /// 静默调用慧新易校 OAuth 登录获取 Token（使用六位校园卡密码与服务端安全键盘映射）
     public func obtainHuiXinToken(completion: @escaping (Result<String, Error>) -> Void) {
         let username = SettingsManager.shared.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         let portalPwd = SettingsManager.shared.portalPassword.trimmingCharacters(in: .whitespacesAndNewlines)
         let casPwd = SettingsManager.shared.casPassword.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        var candidates: [String] = []
-        if !portalPwd.isEmpty { candidates.append(portalPwd) }
-        if !casPwd.isEmpty && !candidates.contains(casPwd) { candidates.append(casPwd) }
+        let candidates = [portalPwd, casPwd].filter { password in
+            password.count == 6 && password.allSatisfy { $0 >= "0" && $0 <= "9" }
+        }.reduce(into: [String]()) { result, password in
+            if !result.contains(password) { result.append(password) }
+        }
 
-        guard !username.isEmpty, !candidates.isEmpty else {
-            let err = NSError(domain: "cn.edu.hfut.electricity", code: 401, userInfo: [NSLocalizedDescriptionKey: "尚未配置学号或密码，请在设置中保存学号与密码，或通过「统一身份认证同步」登录"])
+        guard !username.isEmpty else {
+            let err = NSError(domain: "cn.edu.hfut.electricity", code: 401, userInfo: [NSLocalizedDescriptionKey: "尚未配置慧新易校学号"])
+            DispatchQueue.main.async {
+                completion(.failure(err))
+            }
+            return
+        }
+        guard !candidates.isEmpty else {
+            let err = NSError(domain: "cn.edu.hfut.electricity", code: 401, userInfo: [NSLocalizedDescriptionKey: "慧新易校已改为安全键盘登录，需要 6 位数字的校园卡密码；请在设置中提供该密码"])
             DispatchQueue.main.async {
                 completion(.failure(err))
             }
@@ -175,67 +242,135 @@ public class ElectricityService {
 
         func tryCandidate(at index: Int) {
             let password = candidates[index]
-            let url = URL(string: "http://121.251.19.62/berserker-auth/oauth/token")!
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.timeoutInterval = 10.0
-            let oauthClientCredentials = "mobile_service_platform:mobile_service_platform_secret"
-            let basicAuthorization = Data(oauthClientCredentials.utf8).base64EncodedString()
-            request.setValue("Basic \(basicAuthorization)", forHTTPHeaderField: "Authorization")
-            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-
-            let encUser = username.addingPercentEncoding(withAllowedCharacters: Self.formFieldAllowedCharacters) ?? username
-            let encPass = password.addingPercentEncoding(withAllowedCharacters: Self.formFieldAllowedCharacters) ?? password
-            let body = "username=\(encUser)&password=\(encPass)&grant_type=password&logintype=sno"
-            request.httpBody = body.data(using: .utf8)
-
-            URLSession.shared.dataTask(with: request) { data, response, error in
-                if let error = error {
-                    if index + 1 < candidates.count {
-                        tryCandidate(at: index + 1)
-                    } else {
-                        DispatchQueue.main.async { completion(.failure(error)) }
-                    }
-                    return
-                }
-
-                let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? 200
-                guard (200..<300).contains(httpStatus) else {
-                    if index + 1 < candidates.count {
-                        tryCandidate(at: index + 1)
-                    } else {
-                        let err = NSError(domain: "cn.edu.hfut.electricity", code: httpStatus, userInfo: [NSLocalizedDescriptionKey: "慧新易校授权请求失败 (HTTP \(httpStatus))"])
+            fetchHuiXinSecureKeyboard { keyboardResult in
+                switch keyboardResult {
+                case .failure(let error):
+                    DispatchQueue.main.async { completion(.failure(error)) }
+                case .success(let keyboard):
+                    guard let mappedPassword = Self.mapHuiXinCardPassword(password, keyboard: keyboard) else {
+                        let err = NSError(domain: "cn.edu.hfut.electricity", code: 400, userInfo: [NSLocalizedDescriptionKey: "慧新易校安全键盘数据无效"])
                         DispatchQueue.main.async { completion(.failure(err)) }
+                        return
                     }
-                    return
-                }
 
-                if let data = data,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let token = json["access_token"] as? String, !token.isEmpty {
-                    DispatchQueue.main.async {
-                        let currentUsername = SettingsManager.shared.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard currentUsername == username else {
-                            completion(.failure(NSError(
-                                domain: "cn.edu.hfut.electricity",
-                                code: NSURLErrorCancelled,
-                                userInfo: [NSLocalizedDescriptionKey: "账号已切换，已取消旧的慧新易校授权"]
-                            )))
+                    let url = URL(string: "http://121.251.19.62/berserker-auth/oauth/token")!
+                    var request = URLRequest(url: url)
+                    request.httpMethod = "POST"
+                    request.timeoutInterval = 10.0
+                    let oauthClientCredentials = "mobile_service_platform:mobile_service_platform_secret"
+                    let basicAuthorization = Data(oauthClientCredentials.utf8).base64EncodedString()
+                    request.setValue("Basic \(basicAuthorization)", forHTTPHeaderField: "Authorization")
+                    request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+                    let encUser = username.addingPercentEncoding(withAllowedCharacters: Self.formFieldAllowedCharacters) ?? username
+                    let encPass = mappedPassword.addingPercentEncoding(withAllowedCharacters: Self.formFieldAllowedCharacters) ?? mappedPassword
+                    let body = "username=\(encUser)&password=\(encPass)&grant_type=password&logintype=snoNew"
+                    request.httpBody = body.data(using: .utf8)
+
+                    URLSession.shared.dataTask(with: request) { data, response, error in
+                        if let error = error {
+                            DispatchQueue.main.async { completion(.failure(error)) }
                             return
                         }
-                        SettingsManager.shared.huixinAuthToken = token
-                        completion(.success(token))
-                    }
-                } else if index + 1 < candidates.count {
-                    tryCandidate(at: index + 1)
-                } else {
-                    let err = NSError(domain: "cn.edu.hfut.electricity", code: 401, userInfo: [NSLocalizedDescriptionKey: "慧新易校授权失败，请核对学号与密码"])
-                    DispatchQueue.main.async { completion(.failure(err)) }
+
+                        let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? 200
+                        guard (200..<300).contains(httpStatus) else {
+                            let oauthErrorCode = Self.oauthErrorCode(from: data)
+                            var serverMessage = Self.oauthErrorDescription(from: data)
+                            serverMessage = serverMessage?
+                                .replacingOccurrences(of: username, with: "[账号]")
+                                .replacingOccurrences(of: password, with: "[密码]")
+                            if let message = serverMessage, message.count > 120 {
+                                serverMessage = String(message.prefix(120))
+                            }
+                            if index + 1 < candidates.count,
+                               oauthErrorCode == nil || oauthErrorCode == "invalid_grant" {
+                                tryCandidate(at: index + 1)
+                            } else {
+                                let err = NSError(
+                                    domain: "cn.edu.hfut.electricity",
+                                    code: httpStatus,
+                                    userInfo: [NSLocalizedDescriptionKey: Self.oauthFailureMessage(
+                                        statusCode: httpStatus,
+                                        errorCode: oauthErrorCode,
+                                        serverMessage: serverMessage
+                                    )]
+                                )
+                                DispatchQueue.main.async { completion(.failure(err)) }
+                            }
+                            return
+                        }
+
+                        if let data = data,
+                           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let token = json["access_token"] as? String, !token.isEmpty {
+                            DispatchQueue.main.async {
+                                let currentUsername = SettingsManager.shared.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard currentUsername == username else {
+                                    completion(.failure(NSError(
+                                        domain: "cn.edu.hfut.electricity",
+                                        code: NSURLErrorCancelled,
+                                        userInfo: [NSLocalizedDescriptionKey: "账号已切换，已取消旧的慧新易校授权"]
+                                    )))
+                                    return
+                                }
+                                let normalizedToken = Self.synjonesAuthHeaderValue(for: token)
+                                SettingsManager.shared.huixinAuthToken = normalizedToken
+                                completion(.success(normalizedToken))
+                            }
+                        } else {
+                            let err = NSError(domain: "cn.edu.hfut.electricity", code: 401, userInfo: [NSLocalizedDescriptionKey: "慧新易校授权失败，请核对学号与 6 位校园卡密码"])
+                            DispatchQueue.main.async { completion(.failure(err)) }
+                        }
+                    }.resume()
                 }
-            }.resume()
+            }
         }
 
         tryCandidate(at: 0)
+    }
+
+    private func fetchHuiXinSecureKeyboard(completion: @escaping (Result<HuiXinSecureKeyboard, Error>) -> Void) {
+        var components = URLComponents(string: "http://121.251.19.62/berserker-secure/keyboard")!
+        components.queryItems = [URLQueryItem(name: "order", value: "0")]
+        var request = URLRequest(url: components.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10.0)
+        request.httpMethod = "GET"
+
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            if let error {
+                completion(.failure(error))
+                return
+            }
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+            guard (200..<300).contains(statusCode), let data,
+                  let response = try? JSONDecoder().decode(HuiXinSecureKeyboardResponse.self, from: data),
+                  !response.data.uuid.isEmpty,
+                  response.data.numberKeyboard.count >= 10 else {
+                completion(.failure(NSError(
+                    domain: "cn.edu.hfut.electricity",
+                    code: statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "获取慧新易校安全键盘失败 (HTTP \(statusCode))"]
+                )))
+                return
+            }
+            completion(.success(response.data))
+        }.resume()
+    }
+
+    private static func mapHuiXinCardPassword(_ password: String, keyboard: HuiXinSecureKeyboard) -> String? {
+        let digits = Array(password)
+        let keys = Array(keyboard.numberKeyboard)
+        guard digits.count == 6,
+              digits.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+              keys.count >= 10 else {
+            return nil
+        }
+        let mappedDigits = digits.compactMap { digit -> Character? in
+            guard let index = digit.wholeNumberValue, index < keys.count else { return nil }
+            return keys[index]
+        }
+        guard mappedDigits.count == digits.count else { return nil }
+        return String(mappedDigits) + "$1$" + keyboard.uuid
     }
 
     private func loginHuiXinAndRetry(
@@ -280,7 +415,7 @@ public class ElectricityService {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 10.0
-        let authHeader = token.lowercased().hasPrefix("bearer ") ? token : "bearer \(token)"
+        let authHeader = Self.synjonesAuthHeaderValue(for: token)
         request.setValue(authHeader, forHTTPHeaderField: "synjones-auth")
         request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -288,7 +423,7 @@ public class ElectricityService {
         var formParams: [String: String] = [:]
         if campus.contains("宣城") {
             // 宣城校区
-            formParams["feeitemid"] = "261"
+            formParams["feeitemid"] = "414"
             formParams["type"] = "IEC"
             let cleanBuilding = building.filter { $0.isNumber }
             let cleanRoom = room.filter { $0.isNumber }
@@ -311,7 +446,7 @@ public class ElectricityService {
             requestedRoomCode = roomCode
         } else {
             // 合肥校区本科生
-            formParams["feeitemid"] = "1"
+            formParams["feeitemid"] = "408"
             formParams["type"] = "IEC"
             formParams["campus"] = "1sh"
             formParams["level"] = "1"
@@ -508,7 +643,7 @@ public class ElectricityService {
         }
     }
 
-    /// 离线/校外模式下通过慧新易校查询校园网流量与余额 (feeitemid=281)
+    /// 离线/校外模式下通过慧新易校查询校园网流量与余额 (feeitemid=417)
     public func fetchSchoolNetInfoFromHuiXin(completion: ((_ flow: String?, _ balance: String?) -> Void)? = nil) {
         let requestedUsername = SettingsManager.shared.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         func isCurrentAccount() -> Bool {
@@ -525,7 +660,7 @@ public class ElectricityService {
             }
             var urlComponents = URLComponents(string: "http://121.251.19.62/charge/feeitem/getThirdData")!
             urlComponents.queryItems = [
-                URLQueryItem(name: "feeitemid", value: "281"),
+                URLQueryItem(name: "feeitemid", value: "417"),
                 URLQueryItem(name: "type", value: "IEC"),
                 URLQueryItem(name: "level", value: "0")
             ]
@@ -533,11 +668,11 @@ public class ElectricityService {
             request.httpMethod = "POST"
             request.timeoutInterval = 8.0
 
-            let authHeader = token.lowercased().hasPrefix("bearer ") ? token : "bearer \(token)"
+            let authHeader = Self.synjonesAuthHeaderValue(for: token)
             request.setValue(authHeader, forHTTPHeaderField: "synjones-auth")
             request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
 
-            let body = "feeitemid=281&type=IEC&level=0"
+            let body = "feeitemid=417&type=IEC&level=0"
             request.httpBody = body.data(using: .utf8)
 
             URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
