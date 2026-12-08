@@ -1,6 +1,5 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -22,21 +21,10 @@ public sealed class CourseScheduleService
 
     public CourseScheduleData? CurrentSchedule { get; private set; }
 
-    public int CurrentScheduleGeneration
-    {
-        get
-        {
-            lock (_scheduleStateLock)
-            {
-                return _scheduleGeneration;
-            }
-        }
-    }
-
     private readonly string _cacheFile;
     private readonly HttpClient _client;
-    private readonly object _scheduleStateLock = new();
-    private int _scheduleGeneration;
+    private readonly object _generationLock = new();
+    private int _requestGeneration;
 
     private CourseScheduleService()
     {
@@ -47,95 +35,12 @@ public sealed class CourseScheduleService
         var handler = new HttpClientHandler
         {
             UseCookies = false,
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
         };
         _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
 
         LoadCache();
-    }
-
-    private int BeginScheduleOperation()
-    {
-        lock (_scheduleStateLock)
-        {
-            return ++_scheduleGeneration;
-        }
-    }
-
-    private bool IsScheduleGenerationCurrent(int generation, long accountGeneration)
-    {
-        lock (_scheduleStateLock)
-        {
-            return generation == _scheduleGeneration &&
-                AccountSessionManager.IsGenerationCurrent(accountGeneration);
-        }
-    }
-
-    private bool TryUpdateCourseSettings(int? generation, long accountGeneration, Action update)
-    {
-        lock (_scheduleStateLock)
-        {
-            if (generation.HasValue && generation.Value != _scheduleGeneration) return false;
-            return AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            {
-                update();
-                SettingsManager.Shared.Save();
-            });
-        }
-    }
-
-    private bool IsSessionExchangeCurrent(int? scheduleGeneration, long accountGeneration)
-    {
-        return AccountSessionManager.IsGenerationCurrent(accountGeneration) &&
-            (!scheduleGeneration.HasValue || IsScheduleGenerationCurrent(scheduleGeneration.Value, accountGeneration));
-    }
-
-    private bool TryApplySyncedSchedule(CourseScheduleData schedule, int generation, long accountGeneration)
-    {
-        EnsureSemesterOptions(schedule);
-        lock (_scheduleStateLock)
-        {
-            if (generation != _scheduleGeneration) return false;
-            return AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            {
-                CurrentSchedule = schedule;
-                SaveCache();
-            });
-        }
-    }
-
-    private static void EnsureSemesterOptions(CourseScheduleData schedule)
-    {
-        var namesById = new Dictionary<int, string>();
-        foreach (var option in schedule.Semesters ?? new List<SemesterOptionItem>())
-        {
-            if (option != null && int.TryParse(option.Id, out var semesterId) && semesterId > 0 &&
-                !namesById.ContainsKey(semesterId))
-            {
-                namesById[semesterId] = option.NameZh;
-            }
-        }
-
-        var semesterIds = new HashSet<int>(namesById.Keys);
-        var latestSemesterId = CourseCalendarHelper.InferSemesterId();
-        for (var offset = 0; offset < 8; offset++)
-        {
-            var semesterId = latestSemesterId - offset * 20;
-            if (semesterId > 0) semesterIds.Add(semesterId);
-        }
-        if (int.TryParse(schedule.SemesterId, out var currentSemesterId) && currentSemesterId > 0)
-            semesterIds.Add(currentSemesterId);
-
-        schedule.Semesters = semesterIds
-            .OrderByDescending(semesterId => semesterId)
-            .Select(semesterId => new SemesterOptionItem
-            {
-                Id = semesterId.ToString(CultureInfo.InvariantCulture),
-                NameZh = namesById.TryGetValue(semesterId, out var name) && !string.IsNullOrWhiteSpace(name)
-                    ? name
-                    : CourseCalendarHelper.FormatSemesterName(semesterId)
-            })
-            .ToList();
     }
 
     public void TryBackgroundLogin(Action<bool>? callback = null)
@@ -145,144 +50,125 @@ public sealed class CourseScheduleService
 
     public void SwitchSemester(string semesterId)
     {
-        var accountGeneration = AccountSessionManager.Generation;
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return;
-        BeginScheduleOperation();
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-        {
-            SettingsManager.Shared.CourseSemesterId = semesterId;
-            SettingsManager.Shared.CourseSemesterIdManuallySelected = true;
-            SettingsManager.Shared.Save();
-        })) return;
+        SettingsManager.Shared.CourseSemesterId = semesterId;
+        SettingsManager.Shared.CourseSemesterIdManuallySelected = !string.IsNullOrWhiteSpace(semesterId);
+        SettingsManager.Shared.Save();
         SyncSchedule(_ => { });
     }
 
     public void SwitchSemester(string semesterId, Action<CourseScheduleData?, string?>? callback)
     {
-        var accountGeneration = AccountSessionManager.Generation;
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration))
-        {
-            callback?.Invoke(null, "账号已切换");
-            return;
-        }
-        BeginScheduleOperation();
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-        {
-            SettingsManager.Shared.CourseSemesterId = semesterId;
-            SettingsManager.Shared.CourseSemesterIdManuallySelected = true;
-            SettingsManager.Shared.Save();
-        }))
-        {
-            callback?.Invoke(null, "账号已切换");
-            return;
-        }
+        SettingsManager.Shared.CourseSemesterId = semesterId;
+        SettingsManager.Shared.CourseSemesterIdManuallySelected = !string.IsNullOrWhiteSpace(semesterId);
+        SettingsManager.Shared.Save();
         SyncSchedule(callback);
     }
 
-    public void SyncSchedule(Action<bool>? callback = null, long? expectedAccountGeneration = null)
+    public void SyncSchedule(Action<bool>? callback = null)
     {
-        SyncScheduleCore((success, _) => callback?.Invoke(success), expectedAccountGeneration);
-    }
-
-    private void SyncScheduleCore(Action<bool, CourseScheduleData?>? callback, long? expectedAccountGeneration)
-    {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration))
-        {
-            callback?.Invoke(false, null);
-            return;
-        }
-        var generation = BeginScheduleOperation();
+        int generation = BeginRequestGeneration();
         Task.Run(async () =>
         {
             try
             {
-                if (!IsScheduleGenerationCurrent(generation, accountGeneration))
-                {
-                    callback?.Invoke(false, null);
-                    return;
-                }
-
-                string? cookie = null;
-                string? tgc = null;
-                if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                {
-                    cookie = SettingsManager.Shared.CourseSessionCookie;
-                    tgc = SettingsManager.Shared.CasTgcCookie;
-                }))
-                {
-                    callback?.Invoke(false, null);
-                    return;
-                }
+                var cookie = SettingsManager.Shared.CourseSessionCookie;
                 if (!string.IsNullOrEmpty(cookie))
                 {
-                    var data = await FetchFromEamsAsync(cookie, generation, accountGeneration);
-                    if (data != null && TryApplySyncedSchedule(data, generation, accountGeneration))
+                    var data = await FetchFromEamsAsync(cookie);
+                    if (data != null && data.Lessons.Count > 0)
                     {
+                        if (!IsCurrentGeneration(generation))
+                        {
+                            callback?.Invoke(false);
+                            return;
+                        }
+                        CurrentSchedule = data;
+                        SaveCache();
                         AppEvents.RaiseCourseScheduleUpdated();
-                        callback?.Invoke(true, data);
+                        callback?.Invoke(true);
                         return;
                     }
                 }
 
-                if (!IsScheduleGenerationCurrent(generation, accountGeneration))
-                {
-                    callback?.Invoke(false, null);
-                    return;
-                }
-
                 // 尝试 CAS 静默换取 SESSION
-                if (!string.IsNullOrEmpty(tgc))
+                if (!string.IsNullOrEmpty(SettingsManager.Shared.CasTgcCookie))
                 {
-                    var sessionCookie = await ExchangeCasTicketForEamsSessionAsync(tgc, generation, accountGeneration);
+                    var sessionCookie = await ExchangeCasTicketForEamsSessionAsync(SettingsManager.Shared.CasTgcCookie);
                     if (!string.IsNullOrEmpty(sessionCookie))
                     {
-                        var data = await FetchFromEamsAsync(sessionCookie, generation, accountGeneration);
-                        if (data != null && TryApplySyncedSchedule(data, generation, accountGeneration))
+                        if (!IsCurrentGeneration(generation))
                         {
+                            callback?.Invoke(false);
+                            return;
+                        }
+                        SettingsManager.Shared.CourseSessionCookie = sessionCookie;
+                        SettingsManager.Shared.Save();
+                        var data = await FetchFromEamsAsync(sessionCookie);
+                        if (data != null)
+                        {
+                            if (!IsCurrentGeneration(generation))
+                            {
+                                callback?.Invoke(false);
+                                return;
+                            }
+                            CurrentSchedule = data;
+                            SaveCache();
                             AppEvents.RaiseCourseScheduleUpdated();
-                            callback?.Invoke(true, data);
+                            callback?.Invoke(true);
                             return;
                         }
                     }
                 }
 
-                callback?.Invoke(false, null);
+                callback?.Invoke(false);
             }
             catch
             {
-                callback?.Invoke(false, null);
+                callback?.Invoke(false);
             }
         });
     }
 
-    public void SyncSchedule(Action<CourseScheduleData?, string?> callback)
+    /// <summary>
+    /// 账号切换时调用：让在途的课表同步失效，防止旧账号课表覆盖新账号缓存
+    /// </summary>
+    public void CancelPendingRequests()
     {
-        SyncScheduleCore((ok, schedule) =>
+        lock (_generationLock)
         {
-            if (ok && schedule != null) callback(schedule, null);
-            else callback(null, "课表同步失败，请重新登录");
-        }, expectedAccountGeneration: null);
+            _requestGeneration++;
+        }
     }
 
-    public void ClearSchedule(bool clearCourseCredentials = false)
+    private int BeginRequestGeneration()
     {
-        lock (_scheduleStateLock)
+        lock (_generationLock)
         {
-            _scheduleGeneration++;
-            CurrentSchedule = null;
-            if (clearCourseCredentials)
-            {
-                SettingsManager.Shared.CourseSessionCookie = "";
-                SettingsManager.Shared.CasTgcCookie = "";
-                SettingsManager.Shared.Save();
-            }
-            try
-            {
-                if (File.Exists(_cacheFile)) File.Delete(_cacheFile);
-            }
-            catch { }
+            return _requestGeneration;
         }
+    }
+
+    private bool IsCurrentGeneration(int generation)
+    {
+        lock (_generationLock)
+        {
+            return generation == _requestGeneration;
+        }
+    }
+
+    public void SyncSchedule(Action<CourseScheduleData?, string?> callback)
+    {
+        SyncSchedule(ok =>
+        {
+            if (ok) callback(CurrentSchedule, null);
+            else callback(null, "课表同步失败，请重新登录");
+        });
+    }
+
+    public void ClearSchedule()
+    {
+        CurrentSchedule = null;
+        SaveCache();
         AppEvents.RaiseCourseScheduleUpdated();
     }
 
@@ -291,81 +177,43 @@ public sealed class CourseScheduleService
         SyncSchedule(callback);
     }
 
-    public bool ApplyCustomSchedule(
-        CourseScheduleData schedule,
-        long? expectedAccountGeneration = null,
-        int? expectedScheduleGeneration = null)
+    public void ApplyCustomSchedule(CourseScheduleData schedule)
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        EnsureSemesterOptions(schedule);
         CourseLesson.EnrichLessons(schedule.Lessons);
-        bool applied = false;
-        lock (_scheduleStateLock)
-        {
-            if (expectedScheduleGeneration.HasValue && expectedScheduleGeneration.Value != _scheduleGeneration)
-                return false;
-
-            applied = AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            {
-                _scheduleGeneration++;
-                CurrentSchedule = schedule;
-                SaveCache();
-            });
-        }
-        if (applied && AccountSessionManager.IsGenerationCurrent(accountGeneration))
-            AppEvents.RaiseCourseScheduleUpdated();
-        return applied;
+        CurrentSchedule = schedule;
+        SaveCache();
+        AppEvents.RaiseCourseScheduleUpdated();
     }
 
-    public CourseScheduleData? ApplyDatumJSONString(
-        string jsonString,
-        string studentId,
-        string semesterId,
-        string bizTypeId,
-        long? expectedAccountGeneration = null,
-        int? expectedScheduleGeneration = null)
+    public CourseScheduleData? ApplyDatumJSONString(string jsonString, string studentId, string semesterId, string bizTypeId)
     {
         try
         {
-            var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
             var parsedLessons = ParseDatumScheduleJson(jsonString);
-            if (parsedLessons.Count == 0 && !HasValidEmptyDatumSchedule(jsonString)) return null;
+            if (parsedLessons.Count == 0) return null;
 
             CourseLesson.EnrichLessons(parsedLessons);
 
-            CourseScheduleData? schedule = null;
-            lock (_scheduleStateLock)
+            if (!string.IsNullOrEmpty(studentId)) SettingsManager.Shared.CourseStudentId = studentId;
+            // 用户手动选过学期时，不用网页解析出的学期覆盖用户选择
+            if (!string.IsNullOrEmpty(semesterId) && !SettingsManager.Shared.CourseSemesterIdManuallySelected)
+                SettingsManager.Shared.CourseSemesterId = semesterId;
+            if (!string.IsNullOrEmpty(bizTypeId)) SettingsManager.Shared.CourseBizTypeId = bizTypeId;
+            SettingsManager.Shared.Save();
+
+            int.TryParse(semesterId, out int sIdNum);
+            var schedule = new CourseScheduleData
             {
-                if (expectedScheduleGeneration.HasValue && expectedScheduleGeneration.Value != _scheduleGeneration)
-                    return null;
+                StudentId = !string.IsNullOrEmpty(studentId) ? studentId : SettingsManager.Shared.CourseStudentId,
+                SemesterId = !string.IsNullOrEmpty(semesterId) ? semesterId : SettingsManager.Shared.CourseSemesterId,
+                SemesterName = CourseCalendarHelper.FormatSemesterName(sIdNum > 0 ? sIdNum : 354),
+                BizTypeId = !string.IsNullOrEmpty(bizTypeId) ? bizTypeId : SettingsManager.Shared.CourseBizTypeId,
+                LastSyncTime = CourseCalendarHelper.BeijingNow,
+                Lessons = parsedLessons
+            };
 
-                if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                {
-                    _scheduleGeneration++;
-                    if (!string.IsNullOrEmpty(studentId)) SettingsManager.Shared.CourseStudentId = studentId;
-                    if (!string.IsNullOrEmpty(semesterId) && !SettingsManager.Shared.CourseSemesterIdManuallySelected)
-                        SettingsManager.Shared.CourseSemesterId = semesterId;
-                    if (!string.IsNullOrEmpty(bizTypeId)) SettingsManager.Shared.CourseBizTypeId = bizTypeId;
-                    SettingsManager.Shared.Save();
-
-                    int.TryParse(semesterId, out int sIdNum);
-                    schedule = new CourseScheduleData
-                    {
-                        StudentId = !string.IsNullOrEmpty(studentId) ? studentId : SettingsManager.Shared.CourseStudentId,
-                        SemesterId = !string.IsNullOrEmpty(semesterId) ? semesterId : SettingsManager.Shared.CourseSemesterId,
-                        SemesterName = CourseCalendarHelper.FormatSemesterName(
-                            sIdNum > 0 ? sIdNum : CourseCalendarHelper.InferSemesterId()),
-                        BizTypeId = !string.IsNullOrEmpty(bizTypeId) ? bizTypeId : SettingsManager.Shared.CourseBizTypeId,
-                        LastSyncTime = DateTime.Now,
-                        Lessons = parsedLessons
-                    };
-                    EnsureSemesterOptions(schedule);
-
-                    CurrentSchedule = schedule;
-                    SaveCache();
-                })) return null;
-            }
-            if (schedule == null) return null;
+            CurrentSchedule = schedule;
+            SaveCache();
             AppEvents.RaiseCourseScheduleUpdated();
             return schedule;
         }
@@ -375,30 +223,20 @@ public sealed class CourseScheduleService
         }
     }
 
-    public async Task<string?> EnsureSessionAsync(bool forceRefresh = false, long? expectedAccountGeneration = null)
+    public async Task<string?> EnsureSessionAsync(bool forceRefresh = false)
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return null;
-        string? cookie = null;
-        string? tgc = null;
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-        {
-            cookie = SettingsManager.Shared.CourseSessionCookie;
-            tgc = SettingsManager.Shared.CasTgcCookie;
-        })) return null;
+        var cookie = SettingsManager.Shared.CourseSessionCookie;
         if (!forceRefresh && !string.IsNullOrEmpty(cookie))
         {
             return cookie;
         }
 
         // 尝试通过 CAS TGC 换取
+        var tgc = SettingsManager.Shared.CasTgcCookie;
         if (!string.IsNullOrEmpty(tgc))
         {
-            var session = await ExchangeCasTicketForEamsSessionAsync(
-                tgc,
-                scheduleGeneration: null,
-                accountGeneration: accountGeneration);
-            if (AccountSessionManager.IsGenerationCurrent(accountGeneration) && !string.IsNullOrEmpty(session))
+            var session = await ExchangeCasTicketForEamsSessionAsync(tgc);
+            if (!string.IsNullOrEmpty(session))
             {
                 return session;
             }
@@ -407,17 +245,8 @@ public sealed class CourseScheduleService
         return null;
     }
 
-    public Task<string?> ExchangeCasTicketForEamsSessionAsync(string tgc, long? expectedAccountGeneration = null)
+    public async Task<string?> ExchangeCasTicketForEamsSessionAsync(string tgc)
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration))
-            return Task.FromResult<string?>(null);
-        return ExchangeCasTicketForEamsSessionAsync(tgc, BeginScheduleOperation(), accountGeneration);
-    }
-
-    private async Task<string?> ExchangeCasTicketForEamsSessionAsync(string tgc, int? scheduleGeneration, long accountGeneration)
-    {
-        if (!IsSessionExchangeCurrent(scheduleGeneration, accountGeneration)) return null;
         try
         {
             var cookieContainer = new CookieContainer();
@@ -429,7 +258,8 @@ public sealed class CourseScheduleService
                 CookieContainer = cookieContainer,
                 UseCookies = true,
                 AllowAutoRedirect = false, // 手动处理跨协议 (https -> http) 302 重定向
-                AutomaticDecompression = DecompressionMethods.All
+                AutomaticDecompression = DecompressionMethods.All,
+                ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
             };
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
             client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
@@ -438,7 +268,6 @@ public sealed class CourseScheduleService
             var ssoUrl = "https://cas.hfut.edu.cn/cas/login?service=http%3A%2F%2Fjxglstu.hfut.edu.cn%2Feams5-student%2Fneusoft-sso%2Flogin";
             using var req1 = new HttpRequestMessage(HttpMethod.Get, ssoUrl);
             using var res1 = await client.SendAsync(req1);
-            if (!IsSessionExchangeCurrent(scheduleGeneration, accountGeneration)) return null;
 
             Uri? redirectUrl = null;
             if (res1.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.Moved or HttpStatusCode.Found or HttpStatusCode.SeeOther)
@@ -450,19 +279,10 @@ public sealed class CourseScheduleService
             {
                 return null;
             }
-            if (!redirectUrl.IsAbsoluteUri ||
-                !(redirectUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ||
-                  redirectUrl.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) ||
-                !redirectUrl.Host.Equals("jxglstu.hfut.edu.cn", StringComparison.OrdinalIgnoreCase) ||
-                !redirectUrl.AbsolutePath.Equals("/eams5-student/neusoft-sso/login", StringComparison.OrdinalIgnoreCase))
-            {
-                return null;
-            }
 
             // 2. 跟随重定向到教务系统 (http://jxglstu.hfut.edu.cn/eams5-student/neusoft-sso/login?ticket=ST-...)
             using var req2 = new HttpRequestMessage(HttpMethod.Get, redirectUrl);
             using var res2 = await client.SendAsync(req2);
-            if (!IsSessionExchangeCurrent(scheduleGeneration, accountGeneration)) return null;
 
             // 检查教务系统的 Set-Cookie（涵盖带 path 的完整 URL）
             string? sess = null;
@@ -501,8 +321,8 @@ public sealed class CourseScheduleService
             if (!string.IsNullOrEmpty(sess))
             {
                 var cookieHeader = !string.IsNullOrEmpty(srv) ? $"SESSION={sess}; SRVID={srv}" : $"SESSION={sess}";
-                if (!TryUpdateCourseSettings(scheduleGeneration, accountGeneration, () =>
-                    SettingsManager.Shared.CourseSessionCookie = cookieHeader)) return null;
+                SettingsManager.Shared.CourseSessionCookie = cookieHeader;
+                SettingsManager.Shared.Save();
 
                 // 3. 顺便访问 /for-std/course-table 自动发现真实 studentId
                 try
@@ -510,40 +330,30 @@ public sealed class CourseScheduleService
                     using var tableReq = new HttpRequestMessage(HttpMethod.Get, "http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
                     tableReq.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
                     using var tableRes = await client.SendAsync(tableReq);
-                    if (!IsSessionExchangeCurrent(scheduleGeneration, accountGeneration)) return null;
                     if (tableRes.IsSuccessStatusCode)
                     {
                         var html = await tableRes.Content.ReadAsStringAsync();
-                        if (!IsSessionExchangeCurrent(scheduleGeneration, accountGeneration)) return null;
                         var match = Regex.Match(html, @"/for-std/course-table/info/(\d+)");
                         if (match.Success)
                         {
-                            if (!TryUpdateCourseSettings(scheduleGeneration, accountGeneration, () =>
-                                SettingsManager.Shared.CourseStudentId = match.Groups[1].Value)) return null;
+                            SettingsManager.Shared.CourseStudentId = match.Groups[1].Value;
+                            SettingsManager.Shared.Save();
                         }
                     }
                 }
                 catch { }
 
-                if (!IsSessionExchangeCurrent(scheduleGeneration, accountGeneration)) return null;
-
-                if (scheduleGeneration.HasValue)
+                // 4. 联动推导 UniApp 密码并全量同步
+                _ = Task.Run(async () =>
                 {
-                    // 4. 课表登录流程完成后联动推导 UniApp 密码并同步其他校园数据
-                    _ = Task.Run(async () =>
+                    try
                     {
-                        try
-                        {
-                            if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return;
-                            await EmptyClassroomService.Shared.EnsureValidTokenAsync(
-                                forceRelogin: true,
-                                expectedAccountGeneration: accountGeneration);
-                            AcademicService.Shared.SyncAll(silent: true, expectedAccountGeneration: accountGeneration);
-                            EmptyClassroomService.Shared.SyncTodayAndTomorrowStudyRooms(forceRefresh: true);
-                        }
-                        catch { }
-                    });
-                }
+                        await EmptyClassroomService.Shared.EnsureValidTokenAsync(forceRelogin: true);
+                        AcademicService.Shared.SyncAll(silent: true);
+                        EmptyClassroomService.Shared.SyncTodayAndTomorrowStudyRooms(forceRefresh: true);
+                    }
+                    catch { }
+                });
 
                 return cookieHeader;
             }
@@ -552,41 +362,23 @@ public sealed class CourseScheduleService
         return null;
     }
 
-    private async Task<CourseScheduleData?> FetchFromEamsAsync(string sessionCookie, int scheduleGeneration, long accountGeneration)
+    private async Task<CourseScheduleData?> FetchFromEamsAsync(string sessionCookie)
     {
-        if (!IsScheduleGenerationCurrent(scheduleGeneration, accountGeneration)) return null;
         try
         {
-            string semId = string.Empty;
-            string stdId = string.Empty;
-            string bizId = string.Empty;
-            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            {
-                semId = SettingsManager.Shared.CourseSemesterId;
-                stdId = SettingsManager.Shared.CourseStudentId;
-                bizId = SettingsManager.Shared.CourseBizTypeId;
-            })) return null;
+            var semId = SettingsManager.Shared.CourseSemesterId;
+            var stdId = SettingsManager.Shared.CourseStudentId;
+            var bizId = SettingsManager.Shared.CourseBizTypeId;
             if (string.IsNullOrEmpty(bizId) || bizId == "2") bizId = "23";
-            if (string.IsNullOrWhiteSpace(semId))
-            {
-                semId = CourseCalendarHelper.InferSemesterId().ToString(CultureInfo.InvariantCulture);
-                if (!TryUpdateCourseSettings(scheduleGeneration, accountGeneration, () =>
-                {
-                    if (!SettingsManager.Shared.CourseSemesterIdManuallySelected)
-                        SettingsManager.Shared.CourseSemesterId = semId;
-                })) return null;
-            }
 
             // 1. 如果没有真实 stdId 则先请求 /for-std/course-table 自动提取
             if (string.IsNullOrEmpty(stdId) || stdId == "178506")
             {
-                stdId = string.Empty;
                 using var pageReq = new HttpRequestMessage(HttpMethod.Get, "http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
                 pageReq.Headers.TryAddWithoutValidation("Cookie", sessionCookie);
                 pageReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
                 using var pageRes = await _client.SendAsync(pageReq);
                 var pageHtml = await pageRes.Content.ReadAsStringAsync();
-                if (!IsScheduleGenerationCurrent(scheduleGeneration, accountGeneration)) return null;
 
                 var stdMatch = Regex.Match(pageHtml, @"/for-std/course-table/info/(\d+)");
                 if (!stdMatch.Success) stdMatch = Regex.Match(pageHtml, @"var\s+studentId\s*=\s*(\d+)");
@@ -594,26 +386,22 @@ public sealed class CourseScheduleService
                 if (stdMatch.Success)
                 {
                     stdId = stdMatch.Groups[1].Value;
+                    SettingsManager.Shared.CourseStudentId = stdId;
                 }
                 var semMatch = Regex.Match(pageHtml, @"semesterId\s*:\s*(\d+)");
                 if (!semMatch.Success) semMatch = Regex.Match(pageHtml, @"'fileInfoAssoc'\s*:\s*null\s*,\s*'id'\s*:\s*(\d+)");
-                if (semMatch.Success)
+                if (semMatch.Success && !SettingsManager.Shared.CourseSemesterIdManuallySelected)
                 {
-                    if (!SettingsManager.Shared.CourseSemesterIdManuallySelected)
-                        semId = semMatch.Groups[1].Value;
+                    semId = semMatch.Groups[1].Value;
+                    SettingsManager.Shared.CourseSemesterId = semId;
                 }
                 var bizMatch = Regex.Match(pageHtml, @"bizTypeId\s*:\s*(\d+)");
                 if (bizMatch.Success)
                 {
                     bizId = bizMatch.Groups[1].Value;
+                    SettingsManager.Shared.CourseBizTypeId = bizId;
                 }
-                if (!TryUpdateCourseSettings(scheduleGeneration, accountGeneration, () =>
-                {
-                    if (stdMatch.Success) SettingsManager.Shared.CourseStudentId = stdId;
-                    if (semMatch.Success && !SettingsManager.Shared.CourseSemesterIdManuallySelected)
-                        SettingsManager.Shared.CourseSemesterId = semId;
-                    if (bizMatch.Success) SettingsManager.Shared.CourseBizTypeId = bizId;
-                })) return null;
+                SettingsManager.Shared.Save();
             }
 
             if (string.IsNullOrEmpty(stdId)) return null;
@@ -626,44 +414,21 @@ public sealed class CourseScheduleService
             getReq.Headers.TryAddWithoutValidation("Accept", "application/json, text/javascript, */*; q=0.01");
             using var getResp = await _client.SendAsync(getReq);
             var getJson = await getResp.Content.ReadAsStringAsync();
-            if (!IsScheduleGenerationCurrent(scheduleGeneration, accountGeneration)) return null;
-            if (!getResp.IsSuccessStatusCode) return null;
 
             var lessonIds = new List<int>();
-            bool hasLessonIdsArray = false;
-            bool hasInvalidLessonId = false;
             using (var doc = SafeParseJson(getJson))
             {
                 if (doc != null && doc.RootElement.TryGetProperty("lessonIds", out var idsElem) && idsElem.ValueKind == JsonValueKind.Array)
                 {
-                    hasLessonIdsArray = true;
                     foreach (var item in idsElem.EnumerateArray())
                     {
-                        if (!item.TryGetInt32(out int idVal) || idVal <= 0)
-                        {
-                            hasInvalidLessonId = true;
-                            continue;
-                        }
-                        lessonIds.Add(idVal);
+                        if (item.TryGetInt32(out int idVal))
+                            lessonIds.Add(idVal);
                     }
                 }
             }
 
-            if (!hasLessonIdsArray || hasInvalidLessonId) return null;
-            if (lessonIds.Count == 0)
-            {
-                int.TryParse(semId, NumberStyles.Integer, CultureInfo.InvariantCulture, out int emptySemesterNumber);
-                return new CourseScheduleData
-                {
-                    StudentId = stdId,
-                    SemesterId = semId,
-                    SemesterName = CourseCalendarHelper.FormatSemesterName(
-                        emptySemesterNumber > 0 ? emptySemesterNumber : CourseCalendarHelper.InferSemesterId()),
-                    BizTypeId = bizId,
-                    LastSyncTime = DateTime.Now,
-                    Lessons = new List<CourseLesson>()
-                };
-            }
+            if (lessonIds.Count == 0) return null;
 
             // 3. 第二步：请求 ws/schedule-table/datum 获取真实课程与排期
             var datumUrl = "http://jxglstu.hfut.edu.cn/eams5-student/ws/schedule-table/datum";
@@ -681,21 +446,18 @@ public sealed class CourseScheduleService
 
             using var datumResp = await _client.SendAsync(datumReq);
             var datumJson = await datumResp.Content.ReadAsStringAsync();
-            if (!IsScheduleGenerationCurrent(scheduleGeneration, accountGeneration)) return null;
-            if (!datumResp.IsSuccessStatusCode) return null;
 
             var lessons = ParseDatumScheduleJson(datumJson);
-            if (lessons.Count == 0 && !HasValidEmptyDatumSchedule(datumJson)) return null;
+            if (lessons.Count == 0) return null;
 
             int.TryParse(semId, out int sIdNum);
             return new CourseScheduleData
             {
                 StudentId = stdId,
                 SemesterId = semId,
-                SemesterName = CourseCalendarHelper.FormatSemesterName(
-                    sIdNum > 0 ? sIdNum : CourseCalendarHelper.InferSemesterId()),
+                SemesterName = CourseCalendarHelper.FormatSemesterName(sIdNum > 0 ? sIdNum : 354),
                 BizTypeId = bizId,
-                LastSyncTime = DateTime.Now,
+                LastSyncTime = CourseCalendarHelper.BeijingNow,
                 Lessons = lessons
             };
         }
@@ -762,25 +524,10 @@ public sealed class CourseScheduleService
                     }
 
                     int? weekIndex = slot.TryGetProperty("weekIndex", out var wiElem) && wiElem.ValueKind == JsonValueKind.Number ? wiElem.GetInt32() : null;
-                    string dateStr = slot.TryGetProperty("date", out var dtElem) ? dtElem.GetString() ?? "" : "";
-                    int weekday;
-                    if (slot.TryGetProperty("weekday", out var wdElem)
-                        && wdElem.ValueKind == JsonValueKind.Number
-                        && wdElem.TryGetInt32(out var parsedWeekday)
-                        && parsedWeekday is >= 1 and <= 7)
-                    {
-                        weekday = parsedWeekday;
-                    }
-                    else if (CourseCalendarHelper.ParseDate(dateStr, "00:00") is DateTime lessonDate)
-                    {
-                        weekday = CourseCalendarHelper.Weekday(lessonDate);
-                    }
-                    else
-                    {
-                        weekday = 1;
-                    }
+                    int weekday = slot.TryGetProperty("weekday", out var wdElem) && wdElem.ValueKind == JsonValueKind.Number ? wdElem.GetInt32() : 1;
                     int startTime = slot.TryGetProperty("startTime", out var stElem) && stElem.ValueKind == JsonValueKind.Number ? stElem.GetInt32() : 800;
                     int endTime = slot.TryGetProperty("endTime", out var etElem) && etElem.ValueKind == JsonValueKind.Number ? etElem.GetInt32() : 940;
+                    string dateStr = slot.TryGetProperty("date", out var dtElem) ? dtElem.GetString() ?? "" : "";
 
                     list.Add(new CourseLesson
                     {
@@ -807,84 +554,54 @@ public sealed class CourseScheduleService
         return list;
     }
 
-    private static bool HasValidEmptyDatumSchedule(string json)
-    {
-        using var doc = SafeParseJson(json);
-        if (doc == null || !doc.RootElement.TryGetProperty("result", out var result) ||
-            result.ValueKind != JsonValueKind.Object ||
-            !result.TryGetProperty("lessonList", out var lessons) || lessons.ValueKind != JsonValueKind.Array ||
-            !result.TryGetProperty("scheduleList", out var schedules) || schedules.ValueKind != JsonValueKind.Array)
-        {
-            return false;
-        }
-
-        return schedules.GetArrayLength() == 0;
-    }
-
     private void SaveCache()
     {
-        var temporaryFile = _cacheFile + ".tmp";
         try
         {
             if (CurrentSchedule == null) return;
             var json = JsonSerializer.Serialize(CurrentSchedule, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(temporaryFile, json, Encoding.UTF8);
-            File.Move(temporaryFile, _cacheFile, overwrite: true);
+            AtomicFile.WriteAllText(_cacheFile, json, Encoding.UTF8);
+            AccountScope.Stamp(_cacheFile);
         }
-        catch
-        {
-            try
-            {
-                if (File.Exists(temporaryFile)) File.Delete(temporaryFile);
-            }
-            catch { }
-        }
+        catch { }
     }
 
     private void LoadCache()
     {
         try
         {
+            // 归属校验：切号后不得加载上一账号的课表
+            if (!AccountScope.IsOwnedByCurrentAccount(_cacheFile))
+                return;
+
             if (File.Exists(_cacheFile))
             {
                 var json = File.ReadAllText(_cacheFile, Encoding.UTF8);
-                var cachedSchedule = JsonSerializer.Deserialize<CourseScheduleData>(json);
-                if (cachedSchedule == null) return;
+                var cached = JsonSerializer.Deserialize<CourseScheduleData>(json);
 
+                // 学号校验：缓存学号与当前设置不一致时视为脏数据（占位值 178506 不参与比对）
                 var currentStudentId = (SettingsManager.Shared.CourseStudentId ?? string.Empty).Trim();
-                var cachedStudentId = (cachedSchedule.StudentId ?? string.Empty).Trim();
-                if (string.IsNullOrWhiteSpace(currentStudentId) ||
-                    string.IsNullOrWhiteSpace(cachedStudentId) ||
+                var cachedStudentId = (cached?.StudentId ?? string.Empty).Trim();
+                if (cached != null &&
+                    cachedStudentId.Length > 0 && cachedStudentId != "178506" &&
+                    currentStudentId.Length > 0 && currentStudentId != "178506" &&
                     !string.Equals(cachedStudentId, currentStudentId, StringComparison.OrdinalIgnoreCase))
                 {
-                    Debug.WriteLine("Ignoring course schedule cache because it belongs to a different or unknown student.");
                     return;
                 }
 
-                CurrentSchedule = cachedSchedule;
+                CurrentSchedule = cached;
                 if (CurrentSchedule?.Lessons != null && CurrentSchedule.Lessons.Count > 0)
                 {
                     CourseLesson.EnrichLessons(CurrentSchedule.Lessons);
-                }
-                if (CurrentSchedule != null)
-                {
-                    EnsureSemesterOptions(CurrentSchedule);
                 }
             }
         }
         catch { }
     }
 
-    public async Task<string?> DiscoverStudentIdAsync(string cookie, long? expectedAccountGeneration = null)
+    public async Task<string?> DiscoverStudentIdAsync(string cookie)
     {
-        int scheduleGeneration;
-        lock (_scheduleStateLock)
-        {
-            scheduleGeneration = _scheduleGeneration;
-        }
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return null;
-
         try
         {
             var cleanCookie = cookie.Contains("SESSION=") ? cookie : $"SESSION={cookie}";
@@ -901,18 +618,8 @@ public sealed class CourseScheduleService
                 if (m.Success)
                 {
                     var stdId = m.Groups[1].Value;
-                    lock (_scheduleStateLock)
-                    {
-                        if (scheduleGeneration != _scheduleGeneration ||
-                            !AccountSessionManager.IsGenerationCurrent(accountGeneration))
-                            return null;
-
-                        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                        {
-                            SettingsManager.Shared.CourseStudentId = stdId;
-                            SettingsManager.Shared.Save();
-                        })) return null;
-                    }
+                    SettingsManager.Shared.CourseStudentId = stdId;
+                    SettingsManager.Shared.Save();
                     return stdId;
                 }
             }
@@ -935,26 +642,14 @@ public sealed class AcademicService
 
     public AcademicDataSnapshot? LatestData { get; private set; }
 
-    public int UnreadGradeCount
-    {
-        get
-        {
-            lock (_stateLock)
-            {
-                return SettingsManager.Shared.UnreadGradeIds.Count;
-            }
-        }
-    }
+    public int UnreadGradeCount => SettingsManager.Shared.UnreadGradeIds.Count;
 
     private readonly string _cacheFile;
     private readonly HttpClient _client;
     private Timer? _timer;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
-    private readonly object _stateLock = new();
-    private readonly object _syncCallbacksLock = new();
-    private readonly HashSet<(long AccountGeneration, long CacheGeneration)> _activeSyncs = new();
-    private readonly Dictionary<(long AccountGeneration, long CacheGeneration), List<Action<bool>>> _pendingSyncCallbacks = new();
-    private long _cacheGeneration;
+    private readonly object _generationLock = new();
+    private int _requestGeneration;
 
     private AcademicService()
     {
@@ -965,7 +660,8 @@ public sealed class AcademicService
         var handler = new HttpClientHandler
         {
             UseCookies = false,
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
         };
         _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
 
@@ -987,213 +683,172 @@ public sealed class AcademicService
 
     public void ClearCache()
     {
-        lock (_stateLock)
-        {
-            _cacheGeneration++;
-            LatestData = null;
-            try { if (File.Exists(_cacheFile)) File.Delete(_cacheFile); } catch { }
-            SettingsManager.Shared.NotifiedGradeIds.Clear();
-            SettingsManager.Shared.UnreadGradeIds.Clear();
-            SettingsManager.Shared.Save();
-        }
+        CancelPendingRequests();
+        LatestData = null;
+        try { if (File.Exists(_cacheFile)) File.Delete(_cacheFile); } catch { }
+        SettingsManager.Shared.NotifiedGradeIds.Clear();
+        SettingsManager.Shared.UnreadGradeIds.Clear();
+        SettingsManager.Shared.NotifiedExamIds.Clear();
+        SettingsManager.Shared.Save();
         AppEvents.RaiseAcademicDataUpdated();
+    }
+
+    /// <summary>
+    /// 账号切换或清空缓存时调用：让在途的教务同步失效，防止旧账号成绩写入新账号
+    /// </summary>
+    public void CancelPendingRequests()
+    {
+        lock (_generationLock)
+        {
+            _requestGeneration++;
+        }
+    }
+
+    private int BeginRequestGeneration()
+    {
+        lock (_generationLock)
+        {
+            return _requestGeneration;
+        }
+    }
+
+    private bool IsCurrentGeneration(int generation)
+    {
+        lock (_generationLock)
+        {
+            return generation == _requestGeneration;
+        }
     }
 
     public void MarkAllGradesAsRead()
     {
-        lock (_stateLock)
-        {
-            SettingsManager.Shared.UnreadGradeIds.Clear();
-            SettingsManager.Shared.Save();
-        }
+        SettingsManager.Shared.UnreadGradeIds.Clear();
+        SettingsManager.Shared.Save();
         AppEvents.RaiseAcademicDataUpdated();
     }
 
-    public void SyncAll(bool silent, Action<bool>? callback = null, long? expectedAccountGeneration = null)
+    public void SyncAll(bool silent, Action<bool>? callback = null)
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration))
+        int generation = BeginRequestGeneration();
+        Task.Run(async () =>
         {
-            callback?.Invoke(false);
-            return;
-        }
-        long expectedCacheGeneration;
-        lock (_stateLock)
-        {
-            expectedCacheGeneration = _cacheGeneration;
-        }
-        var syncKey = (AccountGeneration: accountGeneration, CacheGeneration: expectedCacheGeneration);
-
-        lock (_syncCallbacksLock)
-        {
-            if (_activeSyncs.Contains(syncKey))
+            if (!await _syncLock.WaitAsync(0))
             {
-                if (callback != null)
-                    _pendingSyncCallbacks[syncKey].Add(callback);
+                callback?.Invoke(false);
                 return;
             }
 
-            _activeSyncs.Add(syncKey);
-            _pendingSyncCallbacks[syncKey] = callback == null
-                ? new List<Action<bool>>()
-                : new List<Action<bool>> { callback };
-        }
-
-        Task.Run(async () =>
-        {
-            var succeeded = false;
-            var acquiredSyncLock = false;
-            var generation = expectedCacheGeneration;
             try
             {
-                await _syncLock.WaitAsync();
-                acquiredSyncLock = true;
-
-                if (!IsCurrentCacheGeneration(generation, accountGeneration)) return;
-
                 // 通道 1：合工大教务移动端 (UniApp JWT 主源)
-                var uniAppTask = FetchFromUniAppAsync(accountGeneration);
+                var uniAppTask = FetchFromUniAppAsync();
 
                 // 通道 2：树维教务系统网页端 (jxglstu EAMS 5.0 辅源)
-                var eamsWebTask = FetchFromEamsWebAsync(accountGeneration);
+                var eamsWebTask = FetchFromEamsWebAsync();
+
+                // 通道 3：学生一张表 (oneform.hfut.edu.cn 专业排名与学年绩点排名)
+                var rankTask = OneFormRankService.FetchAsync();
 
                 await Task.WhenAll(uniAppTask, eamsWebTask);
-                if (!IsCurrentCacheGeneration(generation, accountGeneration))
-                {
-                    return;
-                }
 
                 var (uniGrades, uniExams) = await uniAppTask;
                 var (webGrades, webExams, webProgram, webBooks, webSurveys) = await eamsWebTask;
-                var hasFreshGrades = uniGrades != null || webGrades != null;
-                var hasFreshExams = uniExams != null || webExams != null;
-                var hasFreshData = hasFreshGrades || hasFreshExams || webProgram != null ||
-                    webBooks != null || webSurveys != null;
 
                 // 双源合并成绩与考试
-                var mergedGrades = MergeGrades(uniGrades ?? new(), webGrades ?? new());
-                var mergedExams = MergeExams(uniExams ?? new(), webExams ?? new());
+                var mergedGrades = MergeGrades(uniGrades, webGrades);
+                var mergedExams = MergeExams(uniExams, webExams);
 
-                if (!hasFreshData)
+                var prevSnapshot = LatestData;
+
+                // 排名取不到时回退到上次同步结果，避免整列变空
+                OneFormRankPayload? rankPayload = null;
+                try { rankPayload = await rankTask; } catch { rankPayload = null; }
+
+                var previousRanks = prevSnapshot?.AllGrades
+                    .Where(g => !string.IsNullOrEmpty(g.MajorRank))
+                    .GroupBy(g => g.Id, StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.First().MajorRank, StringComparer.Ordinal)
+                    ?? new Dictionary<string, string>(StringComparer.Ordinal);
+                OneFormRankService.ApplyRanks(rankPayload, mergedGrades, previousRanks);
+
+                // 若网络完全无响应且已有旧缓存，保留旧缓存
+                if (mergedGrades.Count == 0 && mergedExams.Count == 0 && webProgram == null && webBooks.Count == 0)
                 {
-                    bool staleEmptyResult = false;
-                    lock (_stateLock)
+                    if (prevSnapshot != null && prevSnapshot.AllGrades.Count > 0)
                     {
-                        if (generation != _cacheGeneration)
+                        // 教务授权失效时给出明确原因，而不是静默保留旧数据让人以为已是最新
+                        if (!string.IsNullOrEmpty(EmptyClassroomService.Shared.LastAuthError))
                         {
-                            staleEmptyResult = true;
+                            prevSnapshot.LastErrorMessage = EmptyClassroomService.Shared.LastAuthError;
+                            AppEvents.RaiseAcademicDataUpdated();
                         }
-                        else if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                        {
-                            if (LatestData == null) return;
-                            LatestData.LastErrorMessage = "教务系统未返回有效数据，请检查认证状态或网络连接。";
-                            SaveCache();
-                        })) staleEmptyResult = true;
+                        callback?.Invoke(true);
+                        return;
                     }
+                }
 
-                    if (!staleEmptyResult)
-                        AppEvents.RaiseAcademicDataUpdated();
+                var studentId = SettingsManager.Shared.CourseStudentId;
+                if (string.IsNullOrEmpty(studentId)) studentId = SettingsManager.Shared.PortalUsername;
+                if (string.IsNullOrEmpty(studentId)) studentId = "178506";
+
+                var newSnapshot = new AcademicDataSnapshot
+                {
+                    StudentId = studentId,
+                    AllGrades = mergedGrades.Count > 0 ? mergedGrades : (prevSnapshot?.AllGrades ?? new()),
+                    Exams = mergedExams.Count > 0 ? mergedExams : (prevSnapshot?.Exams ?? new()),
+                    ProgramCompletion = webProgram ?? prevSnapshot?.ProgramCompletion,
+                    Textbooks = webBooks.Count > 0 ? webBooks : (prevSnapshot?.Textbooks ?? new()),
+                    Surveys = webSurveys.Count > 0 ? webSurveys : (prevSnapshot?.Surveys ?? new()),
+                    YearGpaRanks = rankPayload?.YearRanks.Count > 0
+                        ? rankPayload.YearRanks
+                        : (prevSnapshot?.YearGpaRanks ?? new()),
+                    LastGradesSyncTime = CourseCalendarHelper.BeijingNow,
+                    LastExamsSyncTime = CourseCalendarHelper.BeijingNow
+                };
+
+                // 出分与新考试安排静默检测
+                CheckNewGradesNotification(newSnapshot.AllGrades);
+                CheckNewExamsNotification(newSnapshot.Exams, prevSnapshot);
+
+                // 迟到响应保护：切号/清空缓存后不得写回
+                if (!IsCurrentGeneration(generation))
+                {
+                    callback?.Invoke(false);
                     return;
                 }
 
-                bool staleGeneration = false;
-                lock (_stateLock)
-                {
-                    if (generation != _cacheGeneration)
-                    {
-                        staleGeneration = true;
-                    }
-                    else if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                    {
-                        var prevSnapshot = LatestData;
-                        var studentId = SettingsManager.Shared.CourseStudentId;
-                        if (string.IsNullOrEmpty(studentId)) studentId = SettingsManager.Shared.PortalUsername;
-
-                        var newSnapshot = new AcademicDataSnapshot
-                        {
-                            StudentId = studentId,
-                            AllGrades = hasFreshGrades ? mergedGrades : (prevSnapshot?.AllGrades ?? new()),
-                            Exams = hasFreshExams ? mergedExams : (prevSnapshot?.Exams ?? new()),
-                            ProgramCompletion = webProgram ?? prevSnapshot?.ProgramCompletion,
-                            Textbooks = webBooks ?? prevSnapshot?.Textbooks ?? new(),
-                            Surveys = webSurveys ?? prevSnapshot?.Surveys ?? new(),
-                            LastGradesSyncTime = hasFreshGrades ? DateTime.Now : prevSnapshot?.LastGradesSyncTime,
-                            LastExamsSyncTime = hasFreshExams ? DateTime.Now : prevSnapshot?.LastExamsSyncTime
-                        };
-
-                        // 出分静默通知检测
-                        CheckNewGradesNotification(
-                            newSnapshot.AllGrades,
-                            isInitialSnapshot: prevSnapshot == null,
-                            previousGrades: prevSnapshot?.AllGrades);
-
-                        LatestData = newSnapshot;
-                        SaveCache();
-                    })) staleGeneration = true;
-                }
-                if (staleGeneration)
-                {
-                    return;
-                }
+                LatestData = newSnapshot;
+                SaveCache();
                 AppEvents.RaiseAcademicDataUpdated();
-                succeeded = true;
+                callback?.Invoke(true);
             }
             catch (Exception ex)
             {
-                lock (_stateLock)
-                {
-                    if (generation == _cacheGeneration && LatestData != null)
-                    {
-                        AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                            LatestData.LastErrorMessage = ex.Message);
-                    }
-                }
+                if (LatestData != null) LatestData.LastErrorMessage = ex.Message;
+                callback?.Invoke(false);
             }
             finally
             {
-                if (acquiredSyncLock) _syncLock.Release();
-                CompleteSyncCallbacks(syncKey, succeeded);
+                _syncLock.Release();
             }
         });
     }
 
-    private void CompleteSyncCallbacks((long AccountGeneration, long CacheGeneration) syncKey, bool succeeded)
-    {
-        List<Action<bool>> callbacks;
-        lock (_syncCallbacksLock)
-        {
-            _activeSyncs.Remove(syncKey);
-            callbacks = _pendingSyncCallbacks.TryGetValue(syncKey, out var pending)
-                ? pending
-                : new List<Action<bool>>();
-            _pendingSyncCallbacks.Remove(syncKey);
-        }
-
-        foreach (var pendingCallback in callbacks)
-        {
-            try { pendingCallback(succeeded); } catch { }
-        }
-    }
-
     // MARK: - 通道 1：UniApp 移动端数据拉取
 
-    private async Task<(List<GradeItem>? Grades, List<ExamItem>? Exams)> FetchFromUniAppAsync(long accountGeneration)
+    private async Task<(List<GradeItem> Grades, List<ExamItem> Exams)> FetchFromUniAppAsync()
     {
-        var token = await EmptyClassroomService.Shared.EnsureValidTokenAsync(
-            forceRelogin: false,
-            expectedAccountGeneration: accountGeneration);
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration) || string.IsNullOrEmpty(token))
+        var token = await EmptyClassroomService.Shared.EnsureValidTokenAsync(forceRelogin: false);
+        if (string.IsNullOrEmpty(token))
         {
-            return (null, null);
+            return (new(), new());
         }
 
         var (grades, exams, needRetry) = await RequestUniAppDataAsync(token);
         if (needRetry)
         {
-            var newToken = await EmptyClassroomService.Shared.EnsureValidTokenAsync(
-                forceRelogin: true,
-                expectedAccountGeneration: accountGeneration);
-            if (AccountSessionManager.IsGenerationCurrent(accountGeneration) && !string.IsNullOrEmpty(newToken))
+            var newToken = await EmptyClassroomService.Shared.EnsureValidTokenAsync(forceRelogin: true);
+            if (!string.IsNullOrEmpty(newToken))
             {
                 var retried = await RequestUniAppDataAsync(newToken);
                 return (retried.Grades, retried.Exams);
@@ -1203,10 +858,10 @@ public sealed class AcademicService
         return (grades, exams);
     }
 
-    private async Task<(List<GradeItem>? Grades, List<ExamItem>? Exams, bool NeedRetry)> RequestUniAppDataAsync(string token)
+    private async Task<(List<GradeItem> Grades, List<ExamItem> Exams, bool NeedRetry)> RequestUniAppDataAsync(string token)
     {
-        List<GradeItem>? grades = null;
-        List<ExamItem>? exams = null;
+        var grades = new List<GradeItem>();
+        var exams = new List<ExamItem>();
         bool needRetry = false;
 
         // 1. 请求成绩单
@@ -1227,7 +882,6 @@ public sealed class AcademicService
                 using var doc = JsonDocument.Parse(json);
                 if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
                 {
-                    var parsedGrades = new List<GradeItem>();
                     foreach (var item in dataArr.EnumerateArray())
                     {
                         var cName = item.TryGetProperty("courseNameZh", out var cn) ? cn.GetString() ?? "" : "";
@@ -1238,10 +892,7 @@ public sealed class AcademicService
                         double credits = item.TryGetProperty("credits", out var cd) && cd.ValueKind == JsonValueKind.Number ? cd.GetDouble() : 0.0;
                         double? gp = item.TryGetProperty("gp", out var gpProp) && gpProp.ValueKind == JsonValueKind.Number ? gpProp.GetDouble() : null;
                         var finalGrade = item.TryGetProperty("finalGrade", out var fg) ? fg.GetString() ?? "--" : "--";
-                        bool? passed = item.TryGetProperty("passed", out var ps) &&
-                            ps.ValueKind is JsonValueKind.True or JsonValueKind.False
-                                ? ps.GetBoolean()
-                                : null;
+                        bool passed = !item.TryGetProperty("passed", out var ps) || ps.ValueKind != JsonValueKind.False;
 
                         var termName = "未知学期";
                         int? semId = null;
@@ -1252,7 +903,7 @@ public sealed class AcademicService
                             if (semObj.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.Number) semId = idProp.GetInt32();
                         }
 
-                        parsedGrades.Add(new GradeItem
+                        grades.Add(new GradeItem
                         {
                             Id = $"{semId}_{cCode}_{cName}",
                             TermName = termName,
@@ -1262,12 +913,9 @@ public sealed class AcademicService
                             LessonCode = lCode,
                             Credits = credits,
                             Gpa = gp,
-                            PassedOverride = passed,
                             ScoreText = finalGrade
                         });
                     }
-                    if (dataArr.GetArrayLength() == 0 || parsedGrades.Count > 0)
-                        grades = parsedGrades;
                 }
             }
         }
@@ -1291,7 +939,6 @@ public sealed class AcademicService
                 using var doc = JsonDocument.Parse(json);
                 if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
                 {
-                    var parsedExams = new List<ExamItem>();
                     foreach (var item in dataArr.EnumerateArray())
                     {
                         var cName = item.TryGetProperty("courseNameZh", out var cn) ? cn.GetString()?.Trim() ?? "" : "";
@@ -1299,16 +946,18 @@ public sealed class AcademicService
 
                         var cCode = item.TryGetProperty("courseCode", out var cc) ? cc.GetString() : null;
                         var examDate = item.TryGetProperty("examDate", out var ed) ? ed.GetString()?.Trim() ?? "" : "";
-                        if (!item.TryGetProperty("startTime", out var startProp) ||
-                            !TryParseApiExamTime(startProp, out var startStr) ||
-                            !item.TryGetProperty("endTime", out var endProp) ||
-                            !TryParseApiExamTime(endProp, out var endStr) ||
-                            !TryParseExamDateTime(examDate, startStr, endStr, out var startDateTime, out var endDateTime))
+                        int startInt = item.TryGetProperty("startTime", out var st) && st.ValueKind == JsonValueKind.Number ? st.GetInt32() : 0;
+                        int endInt = item.TryGetProperty("endTime", out var et) && et.ValueKind == JsonValueKind.Number ? et.GetInt32() : 0;
+
+                        // 与 macOS 一致：时间戳缺失或越界（非 HHmm 且不在合理时段）时整条跳过，
+                        // 否则会产出 "00:00~00:00" 这种假记录，还会污染新考试通知的去重集合。
+                        if (!IsValidExamTimeValue(startInt) || !IsValidExamTimeValue(endInt) || endInt < startInt)
                         {
                             continue;
                         }
-                        startStr = startDateTime.ToString("HH:mm", CultureInfo.InvariantCulture);
-                        endStr = endDateTime.ToString("HH:mm", CultureInfo.InvariantCulture);
+
+                        var startStr = $"{startInt / 100:D2}:{startInt % 100:D2}";
+                        var endStr = $"{endInt / 100:D2}:{endInt % 100:D2}";
                         var dtStr = $"{examDate} {startStr}~{endStr}";
 
                         var place = item.TryGetProperty("place", out var pl) ? pl.GetString()?.Trim() : null;
@@ -1318,7 +967,7 @@ public sealed class AcademicService
                             if (typeObj.TryGetProperty("nameZh", out var tn)) examType = tn.GetString() ?? examType;
                         }
 
-                        parsedExams.Add(new ExamItem
+                        exams.Add(new ExamItem
                         {
                             Id = $"{cName}_{dtStr}",
                             CourseName = cName,
@@ -1331,8 +980,6 @@ public sealed class AcademicService
                             ExamType = examType
                         });
                     }
-                    if (dataArr.GetArrayLength() == 0 || parsedExams.Count > 0)
-                        exams = parsedExams;
                 }
             }
         }
@@ -1343,38 +990,28 @@ public sealed class AcademicService
 
     // MARK: - 通道 2：树维 EAMS 网页端数据拉取
 
-    private async Task<(List<GradeItem>? Grades, List<ExamItem>? Exams, ProgramCompletionSummary? Program, List<CourseTextbookItem>? Books, List<LessonSurveyItem>? Surveys)> FetchFromEamsWebAsync(long accountGeneration)
+    private async Task<(List<GradeItem> Grades, List<ExamItem> Exams, ProgramCompletionSummary? Program, List<CourseTextbookItem> Books, List<LessonSurveyItem> Surveys)> FetchFromEamsWebAsync()
     {
         try
         {
-            var cookie = await CourseScheduleService.Shared.EnsureSessionAsync(
-                expectedAccountGeneration: accountGeneration);
-            if (!AccountSessionManager.IsGenerationCurrent(accountGeneration) || string.IsNullOrEmpty(cookie))
+            var cookie = await CourseScheduleService.Shared.EnsureSessionAsync();
+            if (string.IsNullOrEmpty(cookie))
             {
-                return (null, null, null, null, null);
+                return (new(), new(), null, new(), new());
             }
 
-            string stdId = string.Empty;
-            string semId = string.Empty;
-            string bizId = string.Empty;
-            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            {
-                stdId = SettingsManager.Shared.CourseStudentId;
-                semId = SettingsManager.Shared.CourseSemesterId;
-                bizId = SettingsManager.Shared.CourseBizTypeId;
-            })) return (null, null, null, null, null);
+            var stdId = SettingsManager.Shared.CourseStudentId;
             if (string.IsNullOrEmpty(stdId) || stdId == "178506")
             {
-                var discoveredStudentId = await CourseScheduleService.Shared.DiscoverStudentIdAsync(cookie, accountGeneration);
-                if (!AccountSessionManager.IsGenerationCurrent(accountGeneration) || string.IsNullOrWhiteSpace(discoveredStudentId))
-                    return (null, null, null, null, null);
-                stdId = discoveredStudentId;
+                stdId = await CourseScheduleService.Shared.DiscoverStudentIdAsync(cookie) ?? "178506";
             }
 
             var gTask = FetchGradesHtmlAsync(cookie, stdId);
             var eTask = FetchExamsHtmlAsync(cookie, stdId);
             var pTask = FetchProgramCompletionAsync(cookie, stdId);
 
+            var semId = SettingsManager.Shared.CourseSemesterId;
+            var bizId = SettingsManager.Shared.CourseBizTypeId;
             var bTask = FetchTextbooksAsync(cookie, semId, bizId, stdId);
             var sTask = FetchSurveysAsync(cookie, semId, stdId);
 
@@ -1384,7 +1021,7 @@ public sealed class AcademicService
         }
         catch
         {
-            return (null, null, null, null, null);
+            return (new(), new(), null, new(), new());
         }
     }
 
@@ -1392,30 +1029,19 @@ public sealed class AcademicService
 
     private static List<GradeItem> MergeGrades(List<GradeItem> primary, List<GradeItem> secondary)
     {
-        if (primary.Count == 0) return secondary.Select(CloneGrade).ToList();
-        if (secondary.Count == 0) return primary.Select(CloneGrade).ToList();
+        if (primary.Count == 0) return secondary;
+        if (secondary.Count == 0) return primary;
 
-        var result = primary.Select(CloneGrade).ToList();
-        var gradesByKey = new Dictionary<string, GradeItem>(StringComparer.OrdinalIgnoreCase);
-        foreach (var grade in result)
-        {
-            var key = GradeMergeKey(grade);
-            if (!gradesByKey.ContainsKey(key))
-                gradesByKey[key] = grade;
-        }
+        var result = new List<GradeItem>(primary);
+        var existingKeys = new HashSet<string>(primary.Select(g => $"{g.TermName}|{g.CourseName}"));
 
         foreach (var sec in secondary)
         {
-            var key = GradeMergeKey(sec);
-            if (gradesByKey.TryGetValue(key, out var existing))
+            var key = $"{sec.TermName}|{sec.CourseName}";
+            if (!existingKeys.Contains(key))
             {
-                MergeGradeDetails(existing, sec);
-            }
-            else
-            {
-                var copy = CloneGrade(sec);
-                result.Add(copy);
-                gradesByKey[key] = copy;
+                result.Add(sec);
+                existingKeys.Add(key);
             }
         }
 
@@ -1425,200 +1051,71 @@ public sealed class AcademicService
                      .ToList();
     }
 
-    private static GradeItem CloneGrade(GradeItem grade) => new()
-    {
-        Id = grade.Id,
-        TermName = grade.TermName,
-        SemesterId = grade.SemesterId,
-        CourseName = grade.CourseName,
-        CourseCode = grade.CourseCode,
-        LessonCode = grade.LessonCode,
-        Credits = grade.Credits,
-        Gpa = grade.Gpa,
-        ScoreText = grade.ScoreText,
-        PassedOverride = grade.PassedOverride
-    };
-
-    private static void MergeGradeDetails(GradeItem primary, GradeItem secondary)
-    {
-        if (!GradeHasPublishedScore(primary) && GradeHasPublishedScore(secondary))
-        {
-            primary.ScoreText = secondary.ScoreText;
-            primary.Gpa = secondary.Gpa ?? primary.Gpa;
-            primary.PassedOverride = secondary.PassedOverride ?? primary.PassedOverride;
-        }
-        else
-        {
-            primary.Gpa ??= secondary.Gpa;
-            primary.PassedOverride ??= secondary.PassedOverride;
-        }
-
-        if (string.IsNullOrWhiteSpace(primary.TermName)) primary.TermName = secondary.TermName;
-        if (!primary.SemesterId.HasValue) primary.SemesterId = secondary.SemesterId;
-        if (string.IsNullOrWhiteSpace(primary.CourseName)) primary.CourseName = secondary.CourseName;
-        if (string.IsNullOrWhiteSpace(primary.CourseCode)) primary.CourseCode = secondary.CourseCode;
-        if (string.IsNullOrWhiteSpace(primary.LessonCode)) primary.LessonCode = secondary.LessonCode;
-        if (primary.Credits <= 0 && secondary.Credits > 0) primary.Credits = secondary.Credits;
-    }
-
-    private static bool GradeHasPublishedScore(GradeItem grade)
-    {
-        var score = grade.ScoreText?.Trim();
-        if (string.IsNullOrEmpty(score)) return false;
-        return !new[] { "--", "-", "—", "未出分", "未录入", "待录入", "暂未公布", "尚未发布", "暂无成绩" }
-            .Contains(score, StringComparer.OrdinalIgnoreCase);
-    }
-
-    private static string GradeMergeKey(GradeItem grade)
-    {
-        var term = (grade.TermName ?? string.Empty).Trim().ToUpperInvariant();
-        var courseCode = grade.CourseCode?.Trim();
-        var lessonCode = grade.LessonCode?.Trim();
-        var courseName = (grade.CourseName ?? string.Empty).Trim();
-        var courseIdentity = !string.IsNullOrWhiteSpace(courseCode)
-            ? $"code:{courseCode.ToUpperInvariant()}"
-            : !string.IsNullOrWhiteSpace(lessonCode)
-                ? $"lesson:{lessonCode.ToUpperInvariant()}"
-                : $"name:{courseName.ToUpperInvariant()}";
-        return $"{term}|{courseIdentity}";
-    }
-
     private static List<ExamItem> MergeExams(List<ExamItem> uniExams, List<ExamItem> webExams)
     {
         if (uniExams.Count == 0) return webExams;
         if (webExams.Count == 0) return uniExams;
 
         var result = new List<ExamItem>(uniExams);
-        var examsByKey = new Dictionary<string, ExamItem>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in uniExams)
+
+        // 如果 Web 端有具体的座位号，补充进结果
+        foreach (var item in result)
         {
-            var key = ExamMergeKey(item);
-            if (!examsByKey.ContainsKey(key))
-                examsByKey[key] = item;
+            var match = webExams.FirstOrDefault(w => w.CourseName == item.CourseName && w.DateString == item.DateString);
+            if (match != null && !string.IsNullOrEmpty(match.SeatNumber))
+            {
+                item.SeatNumber = match.SeatNumber;
+            }
+            if (match != null && string.IsNullOrEmpty(item.Place) && !string.IsNullOrEmpty(match.Place))
+            {
+                item.Place = match.Place;
+            }
         }
 
-        // 按具体场次匹配，保留同一课程同一天的多场考试。
-        foreach (var webExam in webExams)
+        // 补充 UniApp 未包含的 Web 端排考
+        var existingNames = new HashSet<string>(result.Select(e => $"{e.CourseName}_{e.DateString}"));
+        foreach (var w in webExams)
         {
-            var key = ExamMergeKey(webExam);
-            if (examsByKey.TryGetValue(key, out var match))
+            var key = $"{w.CourseName}_{w.DateString}";
+            if (!existingNames.Contains(key))
             {
-                if (string.IsNullOrEmpty(match.SeatNumber) && !string.IsNullOrEmpty(webExam.SeatNumber))
-                    match.SeatNumber = webExam.SeatNumber;
-                if (string.IsNullOrEmpty(match.Place) && !string.IsNullOrEmpty(webExam.Place))
-                    match.Place = webExam.Place;
-            }
-            else
-            {
-                result.Add(webExam);
-                examsByKey[key] = webExam;
+                result.Add(w);
+                existingNames.Add(key);
             }
         }
 
         return result.OrderBy(e => e.DateString).ThenBy(e => e.StartTimeString).ToList();
     }
 
-    private static string ExamMergeKey(ExamItem exam)
-    {
-        var courseName = (exam.CourseName ?? string.Empty).Trim().ToUpperInvariant();
-        var date = (exam.DateString ?? string.Empty).Trim();
-        var start = (exam.StartTimeString ?? string.Empty).Trim();
-        var end = (exam.EndTimeString ?? string.Empty).Trim();
-        return $"{courseName}|{date}|{start}|{end}";
-    }
-
-    private void CheckNewGradesNotification(
-        List<GradeItem> grades,
-        bool isInitialSnapshot = false,
-        List<GradeItem>? previousGrades = null)
+    private void CheckNewGradesNotification(List<GradeItem> grades)
     {
         var notified = SettingsManager.Shared.NotifiedGradeIds;
         var unread = SettingsManager.Shared.UnreadGradeIds;
         var newOnes = new List<GradeItem>();
-        var previousGradesByMergeKey = new Dictionary<string, List<GradeItem>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var previous in previousGrades ?? new List<GradeItem>())
-        {
-            if (previous == null || string.IsNullOrWhiteSpace(previous.Id)) continue;
-            var key = GradeMergeKey(previous);
-            if (!previousGradesByMergeKey.TryGetValue(key, out var matchingGrades))
-            {
-                matchingGrades = new List<GradeItem>();
-                previousGradesByMergeKey[key] = matchingGrades;
-            }
-            matchingGrades.Add(previous);
-        }
-        bool notificationStateChanged = false;
 
-        if (isInitialSnapshot && notified.Count == 0)
+        // 首次安装/首次同步全部历史学期成绩时，直接标记为已知，不逐门轰炸
+        if (notified.Count == 0 && grades.Count > 0)
         {
-            foreach (var grade in grades)
-            {
-                if (!string.IsNullOrWhiteSpace(grade.Id))
-                    notified.Add(grade.Id);
-            }
-
-            if (notified.Count > 0)
-            {
-                SettingsManager.Shared.NotifiedGradeIds = notified;
-                SettingsManager.Shared.Save();
-            }
+            SettingsManager.Shared.NotifiedGradeIds = new HashSet<string>(grades.Select(g => g.Id));
+            SettingsManager.Shared.Save();
             return;
         }
 
         foreach (var g in grades)
         {
-            if (string.IsNullOrWhiteSpace(g.Id)) continue;
-
-            bool alreadyKnown = notified.Contains(g.Id) || unread.Contains(g.Id);
-            bool newlyPublished = GradeHasPublishedScore(g) &&
-                previousGradesByMergeKey.TryGetValue(GradeMergeKey(g), out var previousMatchingGrades) &&
-                previousMatchingGrades.Any(previous => !GradeHasPublishedScore(previous));
-            if (previousGradesByMergeKey.TryGetValue(GradeMergeKey(g), out var previousGradesForKey))
-            {
-                alreadyKnown = true;
-                foreach (var previousGrade in previousGradesForKey)
-                {
-                    var previousId = previousGrade.Id;
-                    if (string.Equals(previousId, g.Id, StringComparison.Ordinal)) continue;
-                    if (notified.Remove(previousId)) notificationStateChanged = true;
-                    if (unread.Remove(previousId))
-                    {
-                        unread.Add(g.Id);
-                        notificationStateChanged = true;
-                    }
-                }
-            }
-
-            if (newlyPublished)
+            if (!notified.Contains(g.Id))
             {
                 notified.Add(g.Id);
                 unread.Add(g.Id);
                 newOnes.Add(g);
-                notificationStateChanged = true;
-                continue;
             }
-
-            if (alreadyKnown)
-            {
-                if (notified.Add(g.Id)) notificationStateChanged = true;
-                continue;
-            }
-
-            notified.Add(g.Id);
-            unread.Add(g.Id);
-            newOnes.Add(g);
-            notificationStateChanged = true;
-        }
-
-        if (notificationStateChanged)
-        {
-            SettingsManager.Shared.NotifiedGradeIds = notified;
-            SettingsManager.Shared.UnreadGradeIds = unread;
-            SettingsManager.Shared.Save();
         }
 
         if (newOnes.Count > 0)
         {
+            SettingsManager.Shared.NotifiedGradeIds = notified;
+            SettingsManager.Shared.UnreadGradeIds = unread;
+            SettingsManager.Shared.Save();
 
             // 发送系统通知（若开启隐藏具体分数，则只提示有新科目出分）
             if (SettingsManager.Shared.HideScoreInNotification)
@@ -1633,34 +1130,85 @@ public sealed class AcademicService
         }
     }
 
-    public void ApplyWebGradeAndExamHtml(
-        string? gradeHtml,
-        string? examHtml,
-        long? expectedAccountGeneration = null)
+    /// <summary>
+    /// 检测新发布的考试安排并提醒（与 macOS detectAndNotifyNewExams 等价）：
+    /// 首次全量同步只登记不打扰；已结束的旧考试不再弹窗。
+    /// </summary>
+    private void CheckNewExamsNotification(List<ExamItem> exams, AcademicDataSnapshot? previous)
+    {
+        if (exams.Count == 0) return;
+
+        var notified = SettingsManager.Shared.NotifiedExamIds;
+
+        if (notified.Count == 0 && previous == null)
+        {
+            SettingsManager.Shared.NotifiedExamIds = new HashSet<string>(exams.Select(e => e.Id));
+            SettingsManager.Shared.Save();
+            return;
+        }
+
+        var newOnes = new List<ExamItem>();
+        foreach (var exam in exams)
+        {
+            if (!notified.Contains(exam.Id))
+            {
+                notified.Add(exam.Id);
+                newOnes.Add(exam);
+            }
+        }
+
+        if (newOnes.Count == 0) return;
+
+        SettingsManager.Shared.NotifiedExamIds = notified;
+        SettingsManager.Shared.Save();
+
+        var now = CourseCalendarHelper.BeijingNow;
+        var upcoming = newOnes
+            .Where(e => !e.IsFinished(now))
+            .OrderBy(e => e.ExamStartDate ?? DateTime.MaxValue)
+            .ToList();
+        if (upcoming.Count == 0) return;
+
+        if (upcoming.Count == 1)
+        {
+            var exam = upcoming[0];
+            NotificationHelper.Send(
+                $"📅 发现新的考试安排 · 《{exam.CourseName}》",
+                $"{exam.DateTimeString} · {exam.CountdownBadgeText(now)} · 考场：{exam.DisplayLocation}");
+        }
+        else
+        {
+            var preview = string.Join("、", upcoming.Take(3).Select(e => $"《{e.CourseName}》{e.CountdownBadgeText(now)}"));
+            NotificationHelper.Send(
+                $"📅 发现 {upcoming.Count} 门新的考试安排",
+                $"{preview}，点击「考试与成绩」查看全部安排。");
+        }
+
+        // 与 macOS 一致：除托盘通知外再弹出桌面提醒（静默后台同步时也不至于漏掉）
+        NewExamsAlertDialog.Show(upcoming, now);
+    }
+
+    public void ApplyWebGradeAndExamHtml(string? gradeHtml, string? examHtml)
     {
         try
         {
-            var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-            if (!AccountSessionManager.IsGenerationCurrent(accountGeneration))
-                return;
-            long generation;
-            AcademicDataSnapshot? prevSnapshot;
-            lock (_stateLock)
-            {
-                generation = _cacheGeneration;
-                prevSnapshot = LatestData;
-            }
+            // null = 页面不是成绩表/考试表，此时保留旧值；空列表 = 页面正常但确实没有记录
+            var webGrades = !string.IsNullOrWhiteSpace(gradeHtml) ? ParseGradesHtml(gradeHtml) : null;
+            var webExams = !string.IsNullOrWhiteSpace(examHtml) ? ParseExamsHtml(examHtml) : null;
 
-            var webGrades = !string.IsNullOrWhiteSpace(gradeHtml) ? ParseGradesHtml(gradeHtml) : new List<GradeItem>();
-            var webExams = !string.IsNullOrWhiteSpace(examHtml) ? ParseExamsHtml(examHtml) : new List<ExamItem>();
+            if ((webGrades == null || webGrades.Count == 0) && (webExams == null || webExams.Count == 0)) return;
 
-            if (webGrades.Count == 0 && webExams.Count == 0) return;
-
-            var mergedGrades = MergeGrades(prevSnapshot?.AllGrades ?? new(), webGrades);
-            var mergedExams = MergeExams(prevSnapshot?.Exams ?? new(), webExams);
+            var prevSnapshot = LatestData;
+            var mergedGrades = webGrades != null && webGrades.Count > 0
+                ? MergeGrades(prevSnapshot?.AllGrades ?? new(), webGrades)
+                : (prevSnapshot?.AllGrades ?? new());
+            var mergedExams = webExams != null && webExams.Count > 0
+                ? MergeExams(prevSnapshot?.Exams ?? new(), webExams)
+                : (prevSnapshot?.Exams ?? new());
 
             var studentId = SettingsManager.Shared.CourseStudentId;
             if (string.IsNullOrEmpty(studentId)) studentId = SettingsManager.Shared.PortalUsername;
+            if (string.IsNullOrEmpty(studentId)) studentId = "178506";
 
             var newSnapshot = new AcademicDataSnapshot
             {
@@ -1670,38 +1218,39 @@ public sealed class AcademicService
                 ProgramCompletion = prevSnapshot?.ProgramCompletion,
                 Textbooks = prevSnapshot?.Textbooks ?? new(),
                 Surveys = prevSnapshot?.Surveys ?? new(),
-                LastGradesSyncTime = DateTime.Now,
-                LastExamsSyncTime = DateTime.Now
+                YearGpaRanks = prevSnapshot?.YearGpaRanks ?? new(),
+                LastGradesSyncTime = CourseCalendarHelper.BeijingNow,
+                LastExamsSyncTime = CourseCalendarHelper.BeijingNow
             };
 
-            lock (_stateLock)
-            {
-                if (generation != _cacheGeneration) return;
-                if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                {
-                    CheckNewGradesNotification(
-                        newSnapshot.AllGrades,
-                        isInitialSnapshot: prevSnapshot == null,
-                        previousGrades: prevSnapshot?.AllGrades);
-                    LatestData = newSnapshot;
-                    SaveCache();
-                })) return;
-            }
+            CheckNewGradesNotification(newSnapshot.AllGrades);
+            CheckNewExamsNotification(newSnapshot.Exams, prevSnapshot);
+            LatestData = newSnapshot;
+            SaveCache();
             AppEvents.RaiseAcademicDataUpdated();
         }
         catch { }
     }
 
-    private bool IsCurrentCacheGeneration(long generation, long accountGeneration)
+    /// <summary>
+    /// 考试时间戳合法性：必须是 HHmm 形式且落在 00:00~23:59（与 macOS isValidExamTimeValue 等价）。
+    /// 上游常见脏数据是 0 / 80000 / null，直接格式化会产出 "00:00"、"800:00" 这类假时间。
+    /// </summary>
+    private static bool IsValidExamTimeValue(int value)
     {
-        lock (_stateLock)
-        {
-            return generation == _cacheGeneration &&
-                AccountSessionManager.IsGenerationCurrent(accountGeneration);
-        }
+        if (value < 0) return false;
+        var hour = value / 100;
+        var minute = value % 100;
+        return hour >= 0 && hour < 24 && minute >= 0 && minute < 60;
     }
 
-    public static List<GradeItem> ParseGradesHtml(string html)
+    /// <summary>
+    /// 解析 EAMS 成绩页。返回 null 表示「页面不是成绩表」（登录失效页、错误页、改版页），
+    /// 调用方据此保留旧快照，避免用空结果覆盖已有成绩。
+    /// 与 macOS parseEamsGradeHTMLIfAvailable 等价，但放宽为「有数据即认可」，
+    /// 这样学校改版导致 class 名变化时不会反而把数据全部挡掉。
+    /// </summary>
+    public static List<GradeItem>? ParseGradesHtml(string html)
     {
         var list = new List<GradeItem>();
         try
@@ -1736,10 +1285,12 @@ public sealed class AcademicService
             }
         }
         catch { }
-        return list;
+        if (list.Count > 0) return list;
+        return Regex.IsMatch(html, @"<table\b[^>]*\bstudent-grade-table\b", RegexOptions.IgnoreCase) ? list : null;
     }
 
-    public static List<ExamItem> ParseExamsHtml(string html)
+    /// <summary>解析 EAMS 考试安排页；返回 null 语义同 ParseGradesHtml。</summary>
+    public static List<ExamItem>? ParseExamsHtml(string html)
     {
         var list = new List<ExamItem>();
         try
@@ -1755,95 +1306,35 @@ public sealed class AcademicService
                     var dtStr = CleanHtml(tdMatches[3].Groups[1].Value); // 2026-11-05 08:30~10:30
                     var place = CleanHtml(tdMatches[4].Groups[1].Value);
                     var seat = CleanHtml(tdMatches[5].Groups[1].Value);
-                    var dateTimeMatch = Regex.Match(
-                        dtStr,
-                        @"^(?<date>\d{4}-\d{2}-\d{2})\s+(?<start>\d{1,2}:\d{2})~(?<end>\d{1,2}:\d{2})$");
-                    if (string.IsNullOrEmpty(name) || !dateTimeMatch.Success) continue;
 
-                    var datePart = dateTimeMatch.Groups["date"].Value;
-                    var startTime = dateTimeMatch.Groups["start"].Value;
-                    var endTime = dateTimeMatch.Groups["end"].Value;
-                    if (!TryParseExamDateTime(datePart, startTime, endTime, out var startDateTime, out var endDateTime))
+                    if (!string.IsNullOrEmpty(name) && dtStr.Contains('~'))
                     {
-                        continue;
+                        var parts = dtStr.Split(' ');
+                        var datePart = parts[0];
+                        var times = parts.Length > 1 ? parts[1].Split('~') : new[] { "08:00", "10:00" };
+
+                        list.Add(new ExamItem
+                        {
+                            Id = $"{name}|{dtStr}",
+                            CourseName = name,
+                            ExamType = type,
+                            DateTimeString = dtStr,
+                            DateString = datePart,
+                            StartTimeString = times[0],
+                            EndTimeString = times.Length > 1 ? times[1] : "",
+                            Place = place,
+                            SeatNumber = seat
+                        });
                     }
-
-                    list.Add(new ExamItem
-                    {
-                        Id = $"{name}|{dtStr}",
-                        CourseName = name,
-                        ExamType = type,
-                        DateTimeString = dtStr,
-                        DateString = datePart,
-                        StartTimeString = startDateTime.ToString("HH:mm", CultureInfo.InvariantCulture),
-                        EndTimeString = endDateTime.ToString("HH:mm", CultureInfo.InvariantCulture),
-                        Place = place,
-                        SeatNumber = seat
-                    });
                 }
             }
         }
         catch { }
-        return list;
+        if (list.Count > 0) return list;
+        return Regex.IsMatch(html, @"<table\b[^>]*\bid=[""']exams[""']", RegexOptions.IgnoreCase) ? list : null;
     }
 
-    private static bool TryParseApiExamTime(JsonElement value, out string formattedTime)
-    {
-        formattedTime = string.Empty;
-        if (value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var numericTime))
-            return TryFormatExamTime(numericTime, out formattedTime);
-
-        if (value.ValueKind != JsonValueKind.String) return false;
-        var text = value.GetString()?.Trim();
-        if (string.IsNullOrEmpty(text)) return false;
-        if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out numericTime))
-            return TryFormatExamTime(numericTime, out formattedTime);
-
-        if (!DateTime.TryParseExact(
-                text,
-                new[] { "H:mm", "HH:mm" },
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.None,
-                out var parsedTime))
-        {
-            return false;
-        }
-
-        formattedTime = parsedTime.ToString("HH:mm", CultureInfo.InvariantCulture);
-        return true;
-    }
-
-    private static bool TryFormatExamTime(int value, out string formattedTime)
-    {
-        formattedTime = string.Empty;
-        var hour = value / 100;
-        var minute = value % 100;
-        if (value < 0 || hour >= 24 || minute >= 60) return false;
-        formattedTime = $"{hour:D2}:{minute:D2}";
-        return true;
-    }
-
-    private static bool TryParseExamDateTime(
-        string date,
-        string startTime,
-        string endTime,
-        out DateTime startDateTime,
-        out DateTime endDateTime)
-    {
-        startDateTime = default;
-        endDateTime = default;
-        var formats = new[] { "yyyy-MM-dd H:mm", "yyyy-MM-dd HH:mm" };
-        return DateTime.TryParseExact(
-                $"{date} {startTime}", formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out startDateTime) &&
-            DateTime.TryParseExact(
-                $"{date} {endTime}", formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out endDateTime) &&
-            endDateTime >= startDateTime;
-    }
-
-    private static bool IsValidExamSchedule(ExamItem exam) =>
-        TryParseExamDateTime(exam.DateString, exam.StartTimeString, exam.EndTimeString, out _, out _);
-
-    private async Task<List<GradeItem>?> FetchGradesHtmlAsync(string cookie, string stdId)
+    private async Task<List<GradeItem>> FetchGradesHtmlAsync(string cookie, string stdId)
     {
         try
         {
@@ -1855,18 +1346,14 @@ public sealed class AcademicService
             if (res.IsSuccessStatusCode)
             {
                 var html = await res.Content.ReadAsStringAsync();
-                if (html.Contains("/login", StringComparison.OrdinalIgnoreCase) &&
-                    html.Contains("password", StringComparison.OrdinalIgnoreCase)) return null;
-                var parsed = ParseGradesHtml(html);
-                if (parsed.Count > 0 || Regex.IsMatch(html, @"<table\b[^>]*\bstudent-grade-table\b", RegexOptions.IgnoreCase))
-                    return parsed;
+                return ParseGradesHtml(html) ?? new List<GradeItem>();
             }
         }
         catch { }
-        return null;
+        return new List<GradeItem>();
     }
 
-    private async Task<List<ExamItem>?> FetchExamsHtmlAsync(string cookie, string stdId)
+    private async Task<List<ExamItem>> FetchExamsHtmlAsync(string cookie, string stdId)
     {
         try
         {
@@ -1878,15 +1365,11 @@ public sealed class AcademicService
             if (res.IsSuccessStatusCode)
             {
                 var html = await res.Content.ReadAsStringAsync();
-                if (html.Contains("/login", StringComparison.OrdinalIgnoreCase) &&
-                    html.Contains("password", StringComparison.OrdinalIgnoreCase)) return null;
-                var parsed = ParseExamsHtml(html);
-                if (parsed.Count > 0 || Regex.IsMatch(html, @"<table\b[^>]*\bid=[""']exams[""']", RegexOptions.IgnoreCase))
-                    return parsed;
+                return ParseExamsHtml(html) ?? new List<ExamItem>();
             }
         }
         catch { }
-        return null;
+        return new List<ExamItem>();
     }
 
     private async Task<ProgramCompletionSummary?> FetchProgramCompletionAsync(string cookie, string stdId)
@@ -1894,11 +1377,9 @@ public sealed class AcademicService
         try
         {
             var url = $"http://jxglstu.hfut.edu.cn/eams5-student/for-std/program-completion-preview/json/{stdId}";
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Add("Cookie", cookie);
-            using var res = await _client.SendAsync(req);
-            if (!res.IsSuccessStatusCode) return null;
-            var json = await res.Content.ReadAsStringAsync();
+            var json = await (await _client.SendAsync(req)).Content.ReadAsStringAsync();
 
             using var doc = CourseScheduleService.SafeParseJson(json);
             if (doc == null) return null;
@@ -1969,81 +1450,77 @@ public sealed class AcademicService
         }
     }
 
-    private async Task<List<CourseTextbookItem>?> FetchTextbooksAsync(string cookie, string semId, string bizId, string stdId)
+    private async Task<List<CourseTextbookItem>> FetchTextbooksAsync(string cookie, string semId, string bizId, string stdId)
     {
+        var list = new List<CourseTextbookItem>();
         try
         {
             var url = $"http://jxglstu.hfut.edu.cn/eams5-student/for-std/lesson-textbook/get-data?bizTypeId={bizId}&semesterId={semId}&dataId={stdId}";
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Add("Cookie", cookie);
-            using var res = await _client.SendAsync(req);
-            if (!res.IsSuccessStatusCode) return null;
-            var json = await res.Content.ReadAsStringAsync();
+            var json = await (await _client.SendAsync(req)).Content.ReadAsStringAsync();
 
             using var doc = CourseScheduleService.SafeParseJson(json);
-            if (doc == null || !doc.RootElement.TryGetProperty("lessons", out var lessons) ||
-                lessons.ValueKind != JsonValueKind.Array) return null;
-
-            var list = new List<CourseTextbookItem>();
-            foreach (var l in lessons.EnumerateArray())
+            if (doc != null && doc.RootElement.TryGetProperty("lessons", out var lessons))
             {
-                var cName = l.TryGetProperty("courseName", out var cn) ? cn.GetString() ?? "" : "";
-                var cCode = l.TryGetProperty("courseCode", out var cc) ? cc.GetString() ?? "" : "";
-                var lCode = l.TryGetProperty("lessonCode", out var lc) ? lc.GetString() ?? "" : "";
-                double cred = l.TryGetProperty("credits", out var cr) ? cr.GetDouble() : 0;
-                var type = l.TryGetProperty("courseType", out var ct) ? ct.GetString() ?? "" : "";
-                var exam = l.TryGetProperty("examMode", out var em) ? em.GetString() ?? "考试" : "考试";
-                var dept = l.TryGetProperty("department", out var dp) ? dp.GetString() ?? "" : "";
-                var book = l.TryGetProperty("textbook", out var tb) ? tb.GetString() ?? "" : "";
-
-                list.Add(new CourseTextbookItem
+                foreach (var l in lessons.EnumerateArray())
                 {
-                    Id = $"{cCode}-{lCode}",
-                    CourseName = cName,
-                    CourseCode = cCode,
-                    LessonCode = lCode,
-                    Credits = cred,
-                    CourseType = type,
-                    ExamMode = exam,
-                    Department = dept,
-                    TextbookName = book
-                });
+                    var cName = l.TryGetProperty("courseName", out var cn) ? cn.GetString() ?? "" : "";
+                    var cCode = l.TryGetProperty("courseCode", out var cc) ? cc.GetString() ?? "" : "";
+                    var lCode = l.TryGetProperty("lessonCode", out var lc) ? lc.GetString() ?? "" : "";
+                    double cred = l.TryGetProperty("credits", out var cr) ? cr.GetDouble() : 0;
+                    var type = l.TryGetProperty("courseType", out var ct) ? ct.GetString() ?? "" : "";
+                    var exam = l.TryGetProperty("examMode", out var em) ? em.GetString() ?? "考试" : "考试";
+                    var dept = l.TryGetProperty("department", out var dp) ? dp.GetString() ?? "" : "";
+                    var book = l.TryGetProperty("textbook", out var tb) ? tb.GetString() ?? "" : "";
+
+                    list.Add(new CourseTextbookItem
+                    {
+                        Id = $"{cCode}-{lCode}",
+                        CourseName = cName,
+                        CourseCode = cCode,
+                        LessonCode = lCode,
+                        Credits = cred,
+                        CourseType = type,
+                        ExamMode = exam,
+                        Department = dept,
+                        TextbookName = book
+                    });
+                }
             }
-            return lessons.GetArrayLength() == 0 || list.Count > 0 ? list : null;
         }
-        catch { return null; }
+        catch { }
+        return list;
     }
 
-    private async Task<List<LessonSurveyItem>?> FetchSurveysAsync(string cookie, string semId, string stdId)
+    private async Task<List<LessonSurveyItem>> FetchSurveysAsync(string cookie, string semId, string stdId)
     {
+        var list = new List<LessonSurveyItem>();
         try
         {
             var url = $"http://jxglstu.hfut.edu.cn/eams5-student/for-std/lesson-survey/{semId}/search/{stdId}";
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Add("Cookie", cookie);
-            using var res = await _client.SendAsync(req);
-            if (!res.IsSuccessStatusCode) return null;
-            var json = await res.Content.ReadAsStringAsync();
+            var json = await (await _client.SendAsync(req)).Content.ReadAsStringAsync();
 
             using var doc = CourseScheduleService.SafeParseJson(json);
-            if (doc == null || !doc.RootElement.TryGetProperty("forStdLessonSurveySearchVms", out var vms) ||
-                vms.ValueKind != JsonValueKind.Array) return null;
-
-            var list = new List<LessonSurveyItem>();
-            foreach (var vm in vms.EnumerateArray())
+            if (doc != null && doc.RootElement.TryGetProperty("forStdLessonSurveySearchVms", out var vms))
             {
-                var cName = vm.TryGetProperty("courseName", out var cn) ? cn.GetString() ?? "" : "";
-                var lCode = vm.TryGetProperty("lessonCode", out var lc) ? lc.GetString() ?? "" : "";
-                list.Add(new LessonSurveyItem
+                foreach (var vm in vms.EnumerateArray())
                 {
-                    Id = lCode,
-                    LessonCode = lCode,
-                    CourseName = cName
-                });
+                    var cName = vm.TryGetProperty("courseName", out var cn) ? cn.GetString() ?? "" : "";
+                    var lCode = vm.TryGetProperty("lessonCode", out var lc) ? lc.GetString() ?? "" : "";
+                    list.Add(new LessonSurveyItem
+                    {
+                        Id = lCode,
+                        LessonCode = lCode,
+                        CourseName = cName
+                    });
+                }
             }
-            return vms.GetArrayLength() == 0 || list.Count > 0 ? list : null;
         }
-        catch { return null; }
+        catch { }
+        return list;
     }
 
     private static string CleanHtml(string html)
@@ -2053,55 +1530,45 @@ public sealed class AcademicService
 
     private void SaveCache()
     {
-        var temporaryFile = _cacheFile + ".tmp";
         try
         {
             if (LatestData == null) return;
             var json = JsonSerializer.Serialize(LatestData, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(temporaryFile, json, Encoding.UTF8);
-            File.Move(temporaryFile, _cacheFile, overwrite: true);
+            AtomicFile.WriteAllText(_cacheFile, json, Encoding.UTF8);
+            AccountScope.Stamp(_cacheFile);
         }
-        catch
-        {
-            try
-            {
-                if (File.Exists(temporaryFile)) File.Delete(temporaryFile);
-            }
-            catch { }
-        }
+        catch { }
     }
 
     private void LoadCache()
     {
         try
         {
-            if (File.Exists(_cacheFile))
+            // 归属校验：切号后不得展示上一账号的成绩与考试安排
+            if (AccountScope.IsOwnedByCurrentAccount(_cacheFile))
             {
                 var json = File.ReadAllText(_cacheFile, Encoding.UTF8);
-                var cached = JsonSerializer.Deserialize<AcademicDataSnapshot>(json);
-                if (cached == null) return;
-
-                var settings = SettingsManager.Shared;
-                var currentStudentId = string.IsNullOrWhiteSpace(settings.CourseStudentId)
-                    ? settings.PortalUsername?.Trim()
-                    : settings.CourseStudentId.Trim();
-                if (string.IsNullOrWhiteSpace(currentStudentId) ||
-                    string.IsNullOrWhiteSpace(cached.StudentId) ||
-                    !string.Equals(cached.StudentId.Trim(), currentStudentId, StringComparison.OrdinalIgnoreCase))
-                {
-                    Debug.WriteLine("Ignoring academic cache because it belongs to a different or unknown student.");
-                    return;
-                }
-
-                var cachedExams = cached.Exams ?? new List<ExamItem>();
-                var validExams = cachedExams.Where(exam => exam != null && IsValidExamSchedule(exam)).ToList();
-                bool removedInvalidExams = validExams.Count != cachedExams.Count;
-                cached.Exams = validExams;
-                LatestData = cached;
-                if (removedInvalidExams) SaveCache();
+                LatestData = JsonSerializer.Deserialize<AcademicDataSnapshot>(json);
             }
         }
         catch { }
+
+        // 与 macOS 一致：已缓存的成绩/考试视为已知，避免升级或重启后把历史数据当新出分刷屏
+        var snapshot = LatestData;
+        if (snapshot == null) return;
+
+        if (SettingsManager.Shared.NotifiedGradeIds.Count == 0 && snapshot.AllGrades.Count > 0)
+        {
+            var notified = new HashSet<string>(snapshot.AllGrades.Select(g => g.Id));
+            SettingsManager.Shared.NotifiedGradeIds = notified;
+            SettingsManager.Shared.Save();
+        }
+        if (SettingsManager.Shared.NotifiedExamIds.Count == 0 && snapshot.Exams.Count > 0)
+        {
+            var notifiedExams = new HashSet<string>(snapshot.Exams.Select(e => e.Id));
+            SettingsManager.Shared.NotifiedExamIds = notifiedExams;
+            SettingsManager.Shared.Save();
+        }
     }
 }
 

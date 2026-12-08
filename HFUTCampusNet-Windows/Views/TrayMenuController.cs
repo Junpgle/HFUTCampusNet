@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -475,11 +475,14 @@ public sealed class TrayMenuController : IDisposable
         var card = CampusCardService.Shared.LatestData;
         string cardText = card != null && card.IsSuccess ? $"¥{card.BalanceYuan:F1}" : "--";
 
+        // 与 macOS 一致：摘要按「超免费 / 今日余量 / 本月余量 / 本月已用%」自适应
+        string adaptive = AdaptiveTrafficSummary();
+
         // NotifyIcon.Text on Windows is limited to 127 characters (63 on older shells, 127 on Win10/11)
-        string tooltip = $"合工大校园助手\n月流量: {flowText} | 今日: {todayGB:F1}G\n网费: {balText} | 电费: {elecText} | 饭卡: {cardText}";
+        string tooltip = $"合工大校园助手\n{adaptive} | 今日 {todayGB:F1}G\n网费: {balText} | 电费: {elecText} | 饭卡: {cardText}";
         if (tooltip.Length > 63)
         {
-            tooltip = $"工大助手 月:{flowText} 日:{todayGB:F1}G\n电:{elecText} 卡:{cardText}";
+            tooltip = $"工大助手 {adaptive}\n电:{elecText} 卡:{cardText}";
         }
         if (tooltip.Length > 63)
         {
@@ -491,6 +494,60 @@ public sealed class TrayMenuController : IDisposable
             _notifyIcon.Text = tooltip;
         }
         catch { }
+    }
+
+    private const double DailyFreeLimitMB = 30.0 * 1024.0;
+    private const double MonthlyFreeLimitMB = 200.0 * 1024.0;
+
+    /// <summary>
+    /// 流量摘要按余量自适应（与 macOS MenubarController.adaptiveTrafficSummary 等价）：
+    /// 超免费额度优先提示超出量并附网费余额；接近限额时提示剩余；否则显示本月已用百分比。
+    /// </summary>
+    private string AdaptiveTrafficSummary()
+    {
+        var net = CampusNetworkClient.Shared.LatestData;
+        var history = CampusHistoryManager.Shared;
+
+        var candidates = new List<double>();
+        var currentMB = ParseFlowToMB(net?.UsedFlow);
+        if (currentMB >= 0) candidates.Add(currentMB);
+        var monthHistoryMB = history.CurrentMonthUsedFlowMB;
+        if (monthHistoryMB >= 0) candidates.Add(monthHistoryMB);
+
+        if (candidates.Count == 0)
+        {
+            return $"已用 {net?.UsedFlow ?? "--"}";
+        }
+
+        var monthlyUsedMB = candidates.Max();
+        var dailyUsedMB = Math.Max(0, history.TodayFlowDeltaMB);
+        var dailyProgress = Math.Min(1.0, dailyUsedMB / DailyFreeLimitMB);
+        var monthlyProgress = Math.Min(1.0, monthlyUsedMB / MonthlyFreeLimitMB);
+
+        if (monthlyUsedMB > MonthlyFreeLimitMB)
+        {
+            var overFreeGB = (monthlyUsedMB - MonthlyFreeLimitMB) / 1024.0;
+            var summary = $"本月超免费 {overFreeGB:F2}G";
+            var balance = (net?.Balance ?? string.Empty).Trim();
+            if (balance.Length > 0 && balance != "--" && balance != "-- 元")
+            {
+                summary += $" | {balance}";
+            }
+            return summary;
+        }
+
+        var dailyNearLimit = dailyProgress >= 0.8;
+        var monthlyNearLimit = monthlyProgress >= 0.8;
+
+        if (dailyNearLimit && (!monthlyNearLimit || dailyProgress >= monthlyProgress))
+        {
+            return $"今日余 {Math.Max(0, DailyFreeLimitMB - dailyUsedMB) / 1024.0:F1}G";
+        }
+        if (monthlyNearLimit)
+        {
+            return $"本月余 {Math.Max(0, MonthlyFreeLimitMB - monthlyUsedMB) / 1024.0:F1}G";
+        }
+        return $"本月已用 {monthlyProgress * 100.0:F1}%";
     }
 
     private void ShowTrayContextMenu()
@@ -732,6 +789,9 @@ public sealed class TrayMenuController : IDisposable
         // 7. 自习教室 Submenu
         menu.Items.Add(BuildEmptyClassroomMenuItem());
 
+        // 7.5. 图书馆与借阅 Submenu
+        menu.Items.Add(BuildLibraryMenuItem());
+
         menu.Items.Add(CreateSeparator());
 
         // 8. 用量统计与历史分析...
@@ -765,6 +825,11 @@ public sealed class TrayMenuController : IDisposable
         var updateItem = CreateStyledMenuItem(updateTitle, null);
         updateItem.Click += (_, _) => CheckSoftwareUpdateManually();
         menu.Items.Add(updateItem);
+
+        // 13.5 关于与开源鸣谢
+        var aboutItem = CreateStyledMenuItem("ℹ️ 关于 HFUTCampusNet...", null);
+        aboutItem.Click += (_, _) => ShowAboutDialog();
+        menu.Items.Add(aboutItem);
 
         menu.Items.Add(CreateSeparator());
 
@@ -827,6 +892,10 @@ public sealed class TrayMenuController : IDisposable
         {
             rootItem.Items.Add(CreateInfoMenuItem($"更新时间：{net.LastUpdated.Value:HH:mm:ss}"));
         }
+        if (CampusNetworkClient.Shared.LastAutoReconnectAt is DateTime reconnectedAt)
+        {
+            rootItem.Items.Add(CreateInfoMenuItem($"上次自动重连：{reconnectedAt:MM-dd HH:mm:ss}"));
+        }
 
         rootItem.Items.Add(CreateSeparator());
 
@@ -834,14 +903,13 @@ public sealed class TrayMenuController : IDisposable
         var portalLoginItem = CreateStyledMenuItem("⚡ 一键认证校园网 (Portal 登录)", null);
         portalLoginItem.Click += (_, _) =>
         {
-            var accountGeneration = AccountSessionManager.Generation;
             CampusNetworkClient.Shared.ClearManualLogout();
             PortalAuthService.Shared.Login(null, null, (ok, msg) =>
             {
                 ShowNotification(ok ? "校园网认证成功" : "校园网认证提示", msg,
                     ok ? WinForms.ToolTipIcon.Info : WinForms.ToolTipIcon.Warning);
                 CampusNetworkClient.Shared.FetchData();
-            }, expectedAccountGeneration: accountGeneration);
+            });
         };
         rootItem.Items.Add(portalLoginItem);
 
@@ -960,7 +1028,7 @@ public sealed class TrayMenuController : IDisposable
             double budget = SettingsManager.Shared.CampusCardDailyBudget;
             rootItem.Items.Add(CreateInfoMenuItem($"卡内余额：¥{card.BalanceYuan:F2}   ({card.CardStatus})"));
             rootItem.Items.Add(CreateInfoMenuItem($"今日消费：¥{card.TodaySpentYuan:F2}   (日预算 ¥{budget:F0})"));
-            rootItem.Items.Add(CreateInfoMenuItem($"近 7 天消费：¥{card.WeekSpentYuan:F2}   |   本月消费：¥{card.MonthSpentYuan:F2}"));
+            rootItem.Items.Add(CreateInfoMenuItem($"本周消费：¥{card.WeekSpentYuan:F2}   |   本月消费：¥{card.MonthSpentYuan:F2}"));
             rootItem.Items.Add(CreateSeparator());
 
             rootItem.Items.Add(CreateInfoMenuItem("最近 6 笔流水记录："));
@@ -992,6 +1060,12 @@ public sealed class TrayMenuController : IDisposable
         openCardStats.Click += (_, _) => HistoryStatsWindow.Shared.ShowWindow(2);
         rootItem.Items.Add(openCardStats);
 
+        // 与 macOS 一致：账单导出除了统计窗口的「导出账单」按钮，托盘里也放一个直达入口，
+        // 否则要先切到一卡通标签页才看得到按钮，很容易以为没有这个功能
+        var exportBill = CreateStyledMenuItem("📤 导出账单 (CSV / JSON)...", null);
+        exportBill.Click += (_, _) => OnExportCardBillFromTray();
+        rootItem.Items.Add(exportBill);
+
         var refreshCard = CreateStyledMenuItem("🔄 立即刷新一卡通数据", null);
         refreshCard.Click += (_, _) => CampusCardService.Shared.FetchData();
         rootItem.Items.Add(refreshCard);
@@ -999,12 +1073,29 @@ public sealed class TrayMenuController : IDisposable
         return rootItem;
     }
 
+    /// <summary>托盘直达账单导出：不需要先切到一卡通标签页。</summary>
+    private void OnExportCardBillFromTray()
+    {
+        var card = CampusCardService.Shared.LatestData;
+        var transactions = card?.Transactions;
+        if (transactions == null || transactions.Count == 0)
+        {
+            MessageBox.Show(
+                "暂无可导出的一卡通流水。请先点「立即刷新一卡通数据」拉取最新账单。",
+                "导出账单", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        // 统计窗口没打开时不能拿它当 Owner（WPF 要求 Owner 必须是已显示的窗口）
+        var owner = HistoryStatsWindow.Shared.IsVisible ? HistoryStatsWindow.Shared : null;
+        new CampusCardExportDialog(owner, transactions, card).Show();
+    }
+
     private MenuItem BuildCourseMenuItem()
     {
         var schedule = CourseScheduleService.Shared.CurrentSchedule;
         DateTime now = CourseCalendarHelper.BeijingNow;
         var milestone = schedule?.NextCourseMilestone(now);
-        var todayCourses = schedule?.TodayLessons(now) ?? new List<CourseLesson>();
 
         string header;
         if (schedule == null)
@@ -1018,9 +1109,7 @@ public sealed class TrayMenuController : IDisposable
         }
         else
         {
-            header = todayCourses.Count > 0
-                ? "📅 今日课程：今日课程已全部结束"
-                : "📅 今日课程：今日无课";
+            header = "📅 今日课程：今日课程已全部结束";
         }
 
         var rootItem = CreateStyledMenuItem(header, null);
@@ -1107,6 +1196,22 @@ public sealed class TrayMenuController : IDisposable
 
         var rootItem = CreateStyledMenuItem(header, null);
 
+        // 校历里程碑与官方校历入口（对齐 macOS 端考试与成绩子菜单）
+        var milestone = SemesterMilestoneInfo.Calculate(schedule: CourseScheduleService.Shared.CurrentSchedule);
+        var milestoneItem = CreateStyledMenuItem(
+            $"📅 校历：第 {milestone.CurrentWeek}/{milestone.TotalWeeks} 周 ({milestone.ProgressPercentage:F0}%) · 距期末周约 {milestone.DaysUntilExamWeek} 天 · 距{milestone.VacationName} {milestone.DaysUntilVacation} 天",
+            null);
+        milestoneItem.Click += (_, _) => AcademicWindow.Shared.ShowWindow(1);
+        rootItem.Items.Add(milestoneItem);
+
+        var calendarItem = CreateStyledMenuItem($"🗓️ 打开{milestone.CampusName}官方校历...", null);
+        calendarItem.Click += (_, _) =>
+        {
+            try { Process.Start(new ProcessStartInfo(CampusCalendarService.CalendarURL()) { UseShellExecute = true }); } catch { }
+        };
+        rootItem.Items.Add(calendarItem);
+        rootItem.Items.Add(CreateSeparator());
+
         if (acad != null)
         {
             if (acad.GpaSummary != null)
@@ -1138,8 +1243,15 @@ public sealed class TrayMenuController : IDisposable
             rootItem.Items.Add(CreateSeparator());
 
             // Latest grades
-            var recentGrades = acad.Grades.Take(5).ToList();
-            rootItem.Items.Add(CreateInfoMenuItem("最新出分课程："));
+            // 注意：不能直接用 acad.Grades，教务接口按学期升序返回，前 5 条会是最早的大一课程。
+            var unreadIds = SettingsManager.Shared.UnreadGradeIds;
+            var recentGrades = acad.GradesByRecency
+                .OrderByDescending(g => unreadIds.Contains(g.Id))
+                .Take(5)
+                .ToList();
+            rootItem.Items.Add(CreateInfoMenuItem(unreadIds.Count > 0
+                ? $"最新出分课程（{unreadIds.Count} 门未读）："
+                : "最新出分课程："));
             if (recentGrades.Count == 0)
             {
                 rootItem.Items.Add(CreateInfoMenuItem("  暂无成绩数据"));
@@ -1150,7 +1262,8 @@ public sealed class TrayMenuController : IDisposable
                 foreach (var g in recentGrades)
                 {
                     string scoreText = hideScore ? "***" : $"{g.Score} (GPA {g.Gp})";
-                    var gItem = CreateStyledMenuItem($"  {g.CourseName}：{scoreText}", null);
+                    var gItem = CreateStyledMenuItem($"  {g.CourseName}：{scoreText} · {g.TermShortTag}", null);
+                    gItem.ToolTip = $"{g.TermName} · {g.DetailText}";
                     gItem.Click += (_, _) => AcademicWindow.Shared.ShowWindow(1);
                     rootItem.Items.Add(gItem);
                 }
@@ -1355,6 +1468,79 @@ public sealed class TrayMenuController : IDisposable
         return rootItem;
     }
 
+    private MenuItem BuildLibraryMenuItem()
+    {
+        var mgr = LibraryBorrowManager.Shared;
+        var current = mgr.CurrentLoans;
+        var nearest = mgr.NearestDueBook;
+
+        string header;
+        if (current.Count > 0 && nearest != null)
+        {
+            var badge = nearest.StatusBadgeText;
+            header = $"📚 图书馆：借阅中 {current.Count} 册 ({badge})";
+        }
+        else if (current.Count > 0)
+        {
+            header = $"📚 图书馆：借阅中 {current.Count} 册";
+        }
+        else
+        {
+            header = "📚 图书馆与馆藏借阅中心...";
+        }
+
+        var rootItem = CreateStyledMenuItem(header, null);
+        rootItem.Click += (_, _) =>
+        {
+            LibraryWindow.Shared.Show();
+            LibraryWindow.Shared.Activate();
+        };
+
+        if (current.Count > 0)
+        {
+            rootItem.Items.Add(CreateInfoMenuItem($"当前在借图书 ({current.Count} 册)："));
+            foreach (var b in current.Take(5))
+            {
+                var bookItem = CreateStyledMenuItem($"  📖 《{b.Title}》 · {b.StatusBadgeText}", null);
+                bookItem.Click += (_, _) =>
+                {
+                    LibraryWindow.Shared.Show();
+                    LibraryWindow.Shared.Activate();
+                };
+                rootItem.Items.Add(bookItem);
+            }
+            if (current.Count > 5)
+            {
+                rootItem.Items.Add(CreateInfoMenuItem($"  ... 其余 {current.Count - 5} 册图书请在借阅面板查看"));
+            }
+            rootItem.Items.Add(CreateSeparator());
+        }
+
+        var openWinItem = CreateStyledMenuItem("🔍 打开图书馆与检索中心...", null);
+        openWinItem.Click += (_, _) =>
+        {
+            LibraryWindow.Shared.Show();
+            LibraryWindow.Shared.Activate();
+        };
+        rootItem.Items.Add(openWinItem);
+
+        var syncItem = CreateStyledMenuItem("🔄 立即同步借阅记录 (CAS SSO)", null);
+        syncItem.Click += async (_, _) =>
+        {
+            await LibraryBorrowManager.Shared.SyncWithRemoteAsync(forceSSO: true);
+        };
+        rootItem.Items.Add(syncItem);
+
+        var portalItem = CreateStyledMenuItem("🌐 访问图书馆官方网站 ↗", null);
+        portalItem.Click += (_, _) =>
+        {
+            try { Process.Start(new ProcessStartInfo("https://lib.hfut.edu.cn") { UseShellExecute = true }); } catch { }
+        };
+        rootItem.Items.Add(portalItem);
+
+        return rootItem;
+    }
+
     public void RefreshAllDataNow()
     {
         CampusNetworkClient.Shared.FetchData();
@@ -1367,6 +1553,36 @@ public sealed class TrayMenuController : IDisposable
         }
         AcademicService.Shared.SyncAll(silent: true);
         EmptyClassroomService.Shared.SyncTodayAndTomorrowStudyRooms(forceRefresh: true);
+        _ = LibraryBorrowManager.Shared.SyncWithRemoteAsync();
+        _ = StudentPortraitEatService.Shared.SyncAsync();
+    }
+
+    /// <summary>
+    /// 关于与开源鸣谢对话框（对齐 macOS 端 MenubarController.showAboutAction）
+    /// </summary>
+    private void ShowAboutDialog()
+    {
+        const string repoUrl = "https://github.com/Junpgle/HFUTCampusNet";
+        string text =
+            $"HFUT 校园网与生活助手\n" +
+            $"版本：v{UpdateChecker.Shared.CurrentVersion} (Windows x64)\n" +
+            $"专为合肥工业大学学子打造的桌面效率伴侣。\n\n" +
+            $"【特别鸣谢参考的开源项目】\n" +
+            $"• Chiu-xaH/HFUT-Schedule (聚在工大)\n" +
+            $"  提供教务、CAS 统一认证与慧新生活服务协议与业务设计的重要参考\n" +
+            $"• elonzh/hfut\n" +
+            $"  提供合工大教务系统 (EAMS) 接口封装与会话维持机制的重要参考\n" +
+            $"• drcom-generic 与校园网自动登录开源实现\n" +
+            $"  提供 Dr.COM 网关认证与掉线自动重连的重要思路\n\n" +
+            $"开源协议：MIT License\n" +
+            $"项目主页：{repoUrl}\n\n" +
+            $"是否打开项目主页？";
+
+        var res = MessageBox.Show(text, "关于 HFUTCampusNet", MessageBoxButton.YesNo, MessageBoxImage.Information);
+        if (res == MessageBoxResult.Yes)
+        {
+            try { Process.Start(new ProcessStartInfo(repoUrl) { UseShellExecute = true }); } catch { }
+        }
     }
 
     private void CheckSoftwareUpdateManually()

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
@@ -17,16 +17,6 @@ namespace HFUTCampusNet;
 
 public sealed class EmptyClassroomService
 {
-    private sealed class EmptyClassroomCacheEnvelope
-    {
-        public EmptyClassroomCacheEnvelope() { }
-
-        public int Version { get; set; } = 1;
-        public List<ClassroomOccupationItem> Rooms { get; set; } = new();
-        public Dictionary<string, bool> SnapshotCompleteness { get; set; } = new();
-        public DateTime? LastSyncTime { get; set; }
-    }
-
     public static EmptyClassroomService Shared { get; } = new();
 
     private const string UniAppBaseUrl = "https://jwglapp.hfut.edu.cn";
@@ -36,15 +26,15 @@ public sealed class EmptyClassroomService
     private readonly HttpClient _client;
     private Timer? _timer;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
-    private readonly object _tokenGenerationLock = new();
-    private long _tokenGeneration;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private readonly ConcurrentDictionary<string, bool> _campusSnapshotCompleteness = new();
     private List<CampusBuildingOption> _buildingCatalog = new();
-    private bool _cacheFormatSupported = true;
 
     public List<ClassroomOccupationItem> CachedRooms { get; private set; } = new();
     public bool IsSyncing { get; private set; }
+
+    /// <summary>最近一次同步的鉴权失败原因（教务移动端 JWT 取不到时填写），供 UI 直白提示。</summary>
+    public string? LastAuthError { get; private set; }
     public DateTime? LastSyncTime { get; private set; }
     public string FormattedLastSync()
     {
@@ -61,16 +51,7 @@ public sealed class EmptyClassroomService
     public static List<CampusBuildingOption> AllBuildings =>
         Shared._buildingCatalog.Count > 0 ? Shared._buildingCatalog : DefaultBuildings;
 
-    public static List<int> AvailableSemesters
-    {
-        get
-        {
-            var currentSemesterId = CourseCalendarHelper.InferSemesterId();
-            return Enumerable.Range(0, 5)
-                .Select(index => currentSemesterId - index * 20)
-                .ToList();
-        }
-    }
+    public static readonly List<int> AvailableSemesters = new() { 354, 334, 314 };
     public static string SemesterTitle(int code) => CourseCalendarHelper.FormatSemesterName(code);
 
     // 默认校区与教学楼预设
@@ -110,7 +91,8 @@ public sealed class EmptyClassroomService
         var handler = new HttpClientHandler
         {
             UseCookies = false,
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
         };
         _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(35) };
 
@@ -135,7 +117,7 @@ public sealed class EmptyClassroomService
 
     public static int CurrentMinutesOfDay(DateTime? dt = null)
     {
-        var now = CourseCalendarHelper.ToBeijingTime(dt ?? DateTime.Now);
+        var now = CourseCalendarHelper.ToBeijingTime(dt ?? CourseCalendarHelper.BeijingNow);
         return now.Hour * 60 + now.Minute;
     }
 
@@ -163,16 +145,9 @@ public sealed class EmptyClassroomService
         AppEvents.RaiseEmptyClassroomUpdated();
     }
 
-    public void ClearNextDayStudyRoom()
-    {
-        SettingsManager.Shared.NextDayStudyRoom = null;
-        SettingsManager.Shared.Save();
-        AppEvents.RaiseEmptyClassroomUpdated();
-    }
-
     public void SetNextDayStudyRoom(ClassroomOccupationItem room)
     {
-        SetNextDayStudyRoom(room, (StudyCampus)room.CampusId, room.BuildingCode, room.BuildingName, room.DateString);
+        SetNextDayStudyRoom(room, (StudyCampus?)null);
     }
 
     public void SetNextDayStudyRoom(ClassroomOccupationItem room, StudyCampus? campus = null, string? buildingCode = null, string? buildingName = null, string? dateString = null)
@@ -182,8 +157,8 @@ public sealed class EmptyClassroomService
             RoomId = room.RoomId,
             RoomName = room.RoomName,
             CampusId = (int)(campus ?? (StudyCampus)room.CampusId),
-            BuildingName = buildingName ?? room.BuildingName,
-            BuildingCode = buildingCode ?? room.BuildingCode,
+            BuildingName = string.IsNullOrWhiteSpace(buildingName) ? room.BuildingName : buildingName,
+            BuildingCode = string.IsNullOrWhiteSpace(buildingCode) ? room.BuildingCode : buildingCode,
             DateString = string.IsNullOrWhiteSpace(dateString) ? room.DateString : dateString
         };
         SettingsManager.Shared.Save();
@@ -204,7 +179,7 @@ public sealed class EmptyClassroomService
     {
         var nowMin = CurrentMinutesOfDay();
         var today = TodayDateString();
-        var room = FindSelectedRoomInCache(studyRoom, today);
+        var room = CachedRooms.FirstOrDefault(r => r.RoomId == studyRoom.RoomId && r.DateString == today);
         if (room == null)
         {
             return (null, false, null, new());
@@ -218,7 +193,7 @@ public sealed class EmptyClassroomService
         var nowMin = CurrentMinutesOfDay();
         var today = TodayDateString();
         var recs = CachedRooms
-            .Where(r => IsSameBuilding(r, room) && r.RoomId != room.RoomId && r.DateString == today && r.IsAllDayFree)
+            .Where(r => r.BuildingName == room.BuildingName && r.RoomId != room.RoomId && r.DateString == today && r.IsAllDayFree)
             .Take(limit)
             .Select(r => new ClassroomNearbyRecommendation { Room = r, Proximity = new ClassroomProximity { BadgeText = r.Floor == room.Floor ? "同楼层" : $"{r.Floor}楼" } })
             .ToList();
@@ -245,7 +220,7 @@ public sealed class EmptyClassroomService
     {
         var today = TodayDateString();
         return CachedRooms
-            .Where(r => IsSameBuilding(r, room) && r.RoomId != room.RoomId && r.DateString == today && !r.IsOccupiedAtPeriod(startUnit))
+            .Where(r => r.BuildingName == room.BuildingName && r.RoomId != room.RoomId && r.DateString == today && !r.IsOccupiedAtPeriod(startUnit))
             .Take(limit)
             .ToList();
     }
@@ -254,31 +229,9 @@ public sealed class EmptyClassroomService
         StudyRoomSelectionRecord studyRoom, int startUnit, int nowMin, int limit = 4)
     {
         var today = TodayDateString();
-        var room = FindSelectedRoomInCache(studyRoom, today);
+        var room = CachedRooms.FirstOrDefault(r => r.RoomId == studyRoom.RoomId && r.DateString == today);
         if (room == null) return new();
         return NearbySwitchRecommendations(room, startUnit, nowMin, limit);
-    }
-
-    internal ClassroomOccupationItem? FindSelectedRoomInCache(StudyRoomSelectionRecord selection, string dateString)
-    {
-        var candidates = CachedRooms
-            .Where(r => r.RoomId == selection.RoomId && r.DateString == dateString)
-            .ToList();
-        return candidates.FirstOrDefault(r => r.CampusId == selection.CampusId)
-            ?? (selection.CampusId == 0 && candidates.Count == 1 ? candidates[0] : null);
-    }
-
-    private static bool IsSameBuilding(ClassroomOccupationItem candidate, ClassroomOccupationItem anchor)
-    {
-        if (candidate.CampusId != anchor.CampusId)
-            return false;
-
-        if (!string.IsNullOrWhiteSpace(candidate.BuildingCode) && !string.IsNullOrWhiteSpace(anchor.BuildingCode))
-        {
-            return string.Equals(candidate.BuildingCode, anchor.BuildingCode, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return string.Equals(candidate.BuildingName, anchor.BuildingName, StringComparison.OrdinalIgnoreCase);
     }
 
     public StudyCampus CurrentPreferredCampus => StudyCampus.Xuancheng;
@@ -404,10 +357,10 @@ public sealed class EmptyClassroomService
 
     public void FetchRooms(CampusBuildingOption building, string dateString, bool forceRefresh, Action<List<ClassroomOccupationItem>?, string?> callback)
     {
-        SyncTodayAndTomorrowStudyRooms(building.CampusId, forceRefresh, (success, error) =>
+        SyncTodayAndTomorrowStudyRooms(building.CampusId, forceRefresh, (_, _) =>
         {
             var rooms = CachedBuildingRooms(building, dateString);
-            callback(rooms, success ? null : error);
+            callback(rooms, null);
         });
     }
 
@@ -473,43 +426,30 @@ public sealed class EmptyClassroomService
         }
     }
 
-    public async Task<string?> EnsureValidTokenAsync(
-        bool forceRelogin = false,
-        long? expectedAccountGeneration = null)
+    public async Task<string?> EnsureValidTokenAsync(bool forceRelogin = false)
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return null;
-        long tokenGeneration;
-        lock (_tokenGenerationLock)
-        {
-            tokenGeneration = _tokenGeneration;
-        }
-
         await _tokenLock.WaitAsync();
         try
         {
-            if (!IsCurrentTokenGeneration(tokenGeneration, accountGeneration))
-                return null;
-
-            string? savedJwt = null;
-            string? username = null;
-            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
+            if (!forceRelogin)
             {
-                savedJwt = SettingsManager.Shared.UniAppJwt?.Trim();
-                username = SettingsManager.Shared.PortalUsername?.Trim();
-                if (string.IsNullOrEmpty(username)) username = SettingsManager.Shared.CasUsername?.Trim();
-                if (string.IsNullOrEmpty(username)) username = SettingsManager.Shared.CourseStudentId?.Trim();
-            })) return null;
+                var savedJwt = SettingsManager.Shared.UniAppJwt?.Trim();
+                if (!string.IsNullOrEmpty(savedJwt))
+                {
+                    return savedJwt;
+                }
+            }
 
-            if (!forceRelogin && !string.IsNullOrEmpty(savedJwt)) return savedJwt;
+            var username = SettingsManager.Shared.PortalUsername?.Trim();
+            if (string.IsNullOrEmpty(username)) username = SettingsManager.Shared.CasUsername?.Trim();
+            if (string.IsNullOrEmpty(username)) username = SettingsManager.Shared.CourseStudentId?.Trim();
 
             if (string.IsNullOrEmpty(username))
             {
                 return null;
             }
 
-            var candidatePasswords = await ResolveCandidatePasswordsAsync(accountGeneration);
-            if (!IsCurrentTokenGeneration(tokenGeneration, accountGeneration)) return null;
+            var candidatePasswords = await ResolveCandidatePasswordsAsync();
             if (candidatePasswords.Count == 0)
             {
                 return null;
@@ -517,9 +457,6 @@ public sealed class EmptyClassroomService
 
             foreach (var rawPwd in candidatePasswords)
             {
-                if (!IsCurrentTokenGeneration(tokenGeneration, accountGeneration))
-                    return null;
-
                 var encryptedPwd = RsaEncrypt(rawPwd, RsaPublicKeyBase64);
                 if (string.IsNullOrEmpty(encryptedPwd)) continue;
 
@@ -540,19 +477,15 @@ public sealed class EmptyClassroomService
                             var token = idTokenProp.GetString();
                             if (!string.IsNullOrEmpty(token))
                             {
-                                lock (_tokenGenerationLock)
+                                SettingsManager.Shared.UniAppJwt = token;
+                                // 校正默认密码缓存：成功后统一存成带前缀的完整形式
+                                if (rawPwd.StartsWith("Hfut@#$%", StringComparison.Ordinal) &&
+                                    !string.Equals(SettingsManager.Shared.JxglstuDefaultPasswordCache, rawPwd, StringComparison.Ordinal))
                                 {
-                                    if (_tokenGeneration != tokenGeneration ||
-                                        !AccountSessionManager.IsGenerationCurrent(accountGeneration))
-                                        return null;
-
-                                    if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                                    {
-                                        SettingsManager.Shared.UniAppJwt = token;
-                                        SettingsManager.Shared.Save();
-                                    })) return null;
-                                    return token;
+                                    SettingsManager.Shared.JxglstuDefaultPasswordCache = rawPwd;
                                 }
+                                SettingsManager.Shared.Save();
+                                return token;
                             }
                         }
                     }
@@ -568,51 +501,48 @@ public sealed class EmptyClassroomService
         }
     }
 
-    public void CancelPendingAuthentication()
-    {
-        lock (_tokenGenerationLock)
-        {
-            _tokenGeneration++;
-        }
-    }
-
-    private bool IsCurrentTokenGeneration(long tokenGeneration, long accountGeneration)
-    {
-        lock (_tokenGenerationLock)
-        {
-            return _tokenGeneration == tokenGeneration &&
-                AccountSessionManager.IsGenerationCurrent(accountGeneration);
-        }
-    }
-
-    private async Task<List<string>> ResolveCandidatePasswordsAsync(long accountGeneration)
+    private async Task<List<string>> ResolveCandidatePasswordsAsync()
     {
         var list = new List<string>();
-        string? casPwd = null;
-        string? portalPwd = null;
-        string? cached = null;
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-        {
-            casPwd = SettingsManager.Shared.CasPassword?.Trim();
-            portalPwd = SettingsManager.Shared.PortalPassword?.Trim();
-            cached = SettingsManager.Shared.JxglstuDefaultPasswordCache?.Trim();
-        })) return list;
 
         // 1. 教务 UniApp 密码主源为统一身份认证 CAS 密码
+        var casPwd = SettingsManager.Shared.CasPassword?.Trim();
         if (!string.IsNullOrEmpty(casPwd) && !list.Contains(casPwd))
         {
             list.Add(casPwd);
         }
 
         // 2. 辅源：门户/校园网密码
+        var portalPwd = SettingsManager.Shared.PortalPassword?.Trim();
         if (!string.IsNullOrEmpty(portalPwd) && !list.Contains(portalPwd))
         {
             list.Add(portalPwd);
         }
 
         // 3. 兜底备选：若之前缓存过教务默认密码
-        if (!string.IsNullOrEmpty(cached))
+        if (!string.IsNullOrEmpty(SettingsManager.Shared.JxglstuDefaultPasswordCache))
         {
+            var cached = SettingsManager.Shared.JxglstuDefaultPasswordCache.Trim();
+
+            // 兼容历史版本只缓存了身份证后 6 位、缺少「Hfut@#$%」前缀的情况。
+            // 教务移动端真实默认密码是 Hfut@#$% + 后 6 位，裸 6 位会一直 401 Bad credentials。
+            if (cached.Length == 6 && cached.All(char.IsDigit))
+            {
+                var prefixed = "Hfut@#$%" + cached;
+                if (!list.Contains(prefixed))
+                {
+                    // 优先尝试带前缀的正确形式
+                    list.Insert(0, prefixed);
+                }
+            }
+            else if (cached.StartsWith("Hfut@#$%", StringComparison.Ordinal))
+            {
+                if (!list.Contains(cached))
+                {
+                    list.Add(cached);
+                }
+            }
+
             if (!list.Contains(cached))
             {
                 list.Add(cached);
@@ -621,15 +551,11 @@ public sealed class EmptyClassroomService
         else
         {
             // 若尚未推导过且前序密码可能未设置，尝试从教务网页端推导默认密码兜底
-            var derived = await FetchJxglstuDefaultPasswordAsync(accountGeneration);
-            if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return list;
+            var derived = await FetchJxglstuDefaultPasswordAsync();
             if (!string.IsNullOrEmpty(derived))
             {
-                if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                {
-                    SettingsManager.Shared.JxglstuDefaultPasswordCache = derived;
-                    SettingsManager.Shared.Save();
-                })) return list;
+                SettingsManager.Shared.JxglstuDefaultPasswordCache = derived;
+                SettingsManager.Shared.Save();
                 if (!list.Contains(derived))
                 {
                     list.Add(derived);
@@ -640,17 +566,13 @@ public sealed class EmptyClassroomService
         return list;
     }
 
-    private async Task<string?> FetchJxglstuDefaultPasswordAsync(long accountGeneration)
+    private async Task<string?> FetchJxglstuDefaultPasswordAsync()
     {
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return null;
         try
         {
-            string? stdId = null;
-            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                stdId = SettingsManager.Shared.CourseStudentId?.Trim())) return null;
-            var cookie = await CourseScheduleService.Shared.EnsureSessionAsync(
-                expectedAccountGeneration: accountGeneration);
-            if (!AccountSessionManager.IsGenerationCurrent(accountGeneration) || string.IsNullOrEmpty(cookie))
+            var stdId = SettingsManager.Shared.CourseStudentId?.Trim();
+            var cookie = await CourseScheduleService.Shared.EnsureSessionAsync();
+            if (string.IsNullOrEmpty(cookie))
             {
                 return null;
             }
@@ -660,14 +582,12 @@ public sealed class EmptyClassroomService
             // 1. 若当前 stdId 为空或为默认值，先从 /for-std/course-table 自动发现真实 stdId
             if (string.IsNullOrEmpty(stdId) || stdId == "178506")
             {
-                stdId = null;
                 try
                 {
                     using var tableReq = new HttpRequestMessage(HttpMethod.Get, "http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
                     tableReq.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
                     tableReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
                     using var tableRes = await _client.SendAsync(tableReq);
-                    if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return null;
                     if (tableRes.IsSuccessStatusCode)
                     {
                         var tHtml = await tableRes.Content.ReadAsStringAsync();
@@ -675,11 +595,8 @@ public sealed class EmptyClassroomService
                         if (m.Success)
                         {
                             stdId = m.Groups[1].Value;
-                            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                            {
-                                SettingsManager.Shared.CourseStudentId = stdId;
-                                SettingsManager.Shared.Save();
-                            })) return null;
+                            SettingsManager.Shared.CourseStudentId = stdId;
+                            SettingsManager.Shared.Save();
                         }
                     }
                 }
@@ -689,17 +606,13 @@ public sealed class EmptyClassroomService
             if (string.IsNullOrEmpty(stdId)) return null;
 
             var derived = await RequestDefaultPasswordFromInfoAsync(stdId, cleanCookie);
-            if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return null;
             if (!string.IsNullOrEmpty(derived))
             {
                 return derived;
             }
 
             // 若第一次解析失败可能是 session 过期，强制刷新 session 重试一次
-            var refreshedCookie = await CourseScheduleService.Shared.EnsureSessionAsync(
-                forceRefresh: true,
-                expectedAccountGeneration: accountGeneration);
-            if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return null;
+            var refreshedCookie = await CourseScheduleService.Shared.EnsureSessionAsync(forceRefresh: true);
             if (!string.IsNullOrEmpty(refreshedCookie) && refreshedCookie != cookie)
             {
                 var cleanRefreshed = refreshedCookie.Contains("SESSION=") ? refreshedCookie : $"SESSION={refreshedCookie}";
@@ -754,8 +667,6 @@ public sealed class EmptyClassroomService
     {
         Task.Run(async () =>
         {
-            PromoteOrClearNextDayStudyRoom(TodayDateString());
-
             if (!await _syncLock.WaitAsync(0))
             {
                 callback?.Invoke(false, "正在同步中，请稍候...");
@@ -772,20 +683,18 @@ public sealed class EmptyClassroomService
 
                 // 若未指定校区，优先同步当前自习室所在校区（宣城 6 / 翡翠湖 3 / 屯溪路 2）
                 var activeCampusId = targetCampusId ?? (int)CurrentPreferredCampus;
-                if (!targetCampusId.HasValue && CurrentStudyRoomItem() is { } currentStudyRoom &&
-                    StudyCampusExtensions.AllCases.Contains((StudyCampus)currentStudyRoom.CampusId))
-                {
-                    activeCampusId = currentStudyRoom.CampusId;
-                }
                 var campusesToSync = targetCampusId.HasValue ? new[] { targetCampusId.Value } : new[] { activeCampusId };
 
                 var allResults = new List<ClassroomOccupationItem>();
-                var hasFreshSnapshot = false;
 
                 foreach (var campusId in campusesToSync)
                 {
-                    var todayCacheWasComplete = IsCampusSnapshotComplete(campusId, today);
-                    var tomorrowCacheWasComplete = IsCampusSnapshotComplete(campusId, tomorrow);
+                    // 先记下「拉取之前」的完整性状态：FetchCampusRoomsAsync 一进来就会把它重置为 false，
+                    // 之后就没法判断旧缓存到底可不可信了。
+                    var todayKey = $"{campusId}|{today}";
+                    var tomorrowKey = $"{campusId}|{tomorrow}";
+                    bool todayWasComplete = _campusSnapshotCompleteness.TryGetValue(todayKey, out var tc) && tc;
+                    bool tomorrowWasComplete = _campusSnapshotCompleteness.TryGetValue(tomorrowKey, out var mc) && mc;
 
                     // 并发拉取当前校区的今日与明日数据
                     var todayTask = FetchCampusRoomsAsync(campusId, today, forceRefresh);
@@ -793,19 +702,17 @@ public sealed class EmptyClassroomService
 
                     await Task.WhenAll(todayTask, tomorrowTask);
 
-                    var todayRooms = await todayTask;
-                    var tomorrowRooms = await tomorrowTask;
-                    hasFreshSnapshot |= AddSnapshotOrKeepCache(campusId, today, todayRooms, allResults, todayCacheWasComplete);
-                    hasFreshSnapshot |= AddSnapshotOrKeepCache(campusId, tomorrow, tomorrowRooms, allResults, tomorrowCacheWasComplete);
+                    AddSnapshotOrKeepCache(campusId, today, await todayTask, allResults, todayWasComplete);
+                    AddSnapshotOrKeepCache(campusId, tomorrow, await tomorrowTask, allResults, tomorrowWasComplete);
                 }
 
-                if (hasFreshSnapshot)
+                if (allResults.Count > 0)
                 {
                     // 将新拉取校区的数据合并进 CachedRooms，替换旧的该校区数据
                     var merged = CachedRooms.Where(r => !campusesToSync.Contains(r.CampusId)).ToList();
                     merged.AddRange(allResults);
                     CachedRooms = merged;
-                    LastSyncTime = DateTime.Now;
+                    LastSyncTime = CourseCalendarHelper.BeijingNow;
                     SaveCache();
                     AppEvents.RaiseEmptyClassroomUpdated();
                     var incompleteCount = campusesToSync.Sum(campusId =>
@@ -817,16 +724,27 @@ public sealed class EmptyClassroomService
                     return;
                 }
 
-                bool hasRelevantCachedRooms = CachedRooms.Any(room =>
-                    campusesToSync.Contains(room.CampusId) &&
-                    (room.DateString == today || room.DateString == tomorrow));
-                if (hasRelevantCachedRooms)
+                if (CachedRooms.Count > 0)
                 {
-                    callback?.Invoke(false, "目标校区同步失败，已保留本地缓存数据");
+                    LastSyncTime = CourseCalendarHelper.BeijingNow;
+                    callback?.Invoke(true, LastAuthError == null
+                        ? "已加载本地缓存数据"
+                        : $"已加载本地缓存数据（{LastAuthError}）");
                     return;
                 }
 
-                callback?.Invoke(false, "未能获取当前空教室数据，请检查登录或网络后重试");
+                // 兜底生成默认空教室
+                var fallback = new List<ClassroomOccupationItem>();
+                foreach (var c in campusesToSync)
+                {
+                    fallback.AddRange(GenerateDefaultClassroomCatalog(c, today));
+                    fallback.AddRange(GenerateDefaultClassroomCatalog(c, tomorrow));
+                }
+                CachedRooms = fallback;
+                LastSyncTime = CourseCalendarHelper.BeijingNow;
+                SaveCache();
+                AppEvents.RaiseEmptyClassroomUpdated();
+                callback?.Invoke(false, LastAuthError ?? "未从教务获取到排课，已加载基础教室列表");
             }
             catch (Exception ex)
             {
@@ -841,43 +759,29 @@ public sealed class EmptyClassroomService
         });
     }
 
-    private static void PromoteOrClearNextDayStudyRoom(string today)
+    private void AddSnapshotOrKeepCache(int campusId, string dateString, List<ClassroomOccupationItem> fetched,
+        List<ClassroomOccupationItem> destination, bool cachedWasComplete)
     {
-        var settings = SettingsManager.Shared;
-        var nextDayRoom = settings.NextDayStudyRoom;
-        if (nextDayRoom == null) return;
-
-        var comparison = string.CompareOrdinal(nextDayRoom.DateString, today);
-        if (comparison == 0)
-        {
-            settings.CurrentStudyRoom = nextDayRoom;
-        }
-        if (comparison <= 0)
-        {
-            settings.NextDayStudyRoom = null;
-            settings.Save();
-            AppEvents.RaiseEmptyClassroomUpdated();
-        }
-    }
-
-    private bool AddSnapshotOrKeepCache(
-        int campusId,
-        string dateString,
-        List<ClassroomOccupationItem> fetched,
-        List<ClassroomOccupationItem> destination,
-        bool cachedSnapshotWasComplete)
-    {
-        var cached = CachedRooms.Where(room => room.CampusId == campusId && room.DateString == dateString).ToList();
-        bool isComplete = IsCampusSnapshotComplete(campusId, dateString);
-        if (isComplete || (cached.Count == 0 && !cachedSnapshotWasComplete))
+        // 新快照完整 → 直接采用；新快照不完整 → 只有「从来没有过这份缓存」时才勉强用。
+        // cached.Count == 0 也可能意味着「上次确实是完整拉取、该校该日就是没有可查教室」，
+        // 这种已知完整的空快照不能被一次残缺分页覆盖成“有教室但数据不全”。
+        if (IsCampusSnapshotComplete(campusId, dateString) || (fetched.Count == 0 && cachedWasComplete))
         {
             destination.AddRange(fetched);
-            return isComplete || fetched.Count > 0;
+            return;
         }
 
-        destination.AddRange(cached);
-        _campusSnapshotCompleteness[$"{campusId}|{dateString}"] = cachedSnapshotWasComplete;
-        return false;
+        var cachedForSlot = CachedRooms
+            .Where(room => room.CampusId == campusId && room.DateString == dateString)
+            .ToList();
+
+        if (cachedForSlot.Count == 0)
+        {
+            destination.AddRange(fetched);
+            return;
+        }
+
+        destination.AddRange(cachedForSlot);
     }
 
     public async Task<List<ClassroomOccupationItem>> FetchCampusRoomsAsync(int campusId, string dateStr, bool forceRefresh = false)
@@ -885,6 +789,11 @@ public sealed class EmptyClassroomService
         const int pageSize = 350;
         const int maxPages = 50;
         var cacheKey = $"{campusId}|{dateStr}";
+        // 记住上一次的完整性判定：本轮如果完全没拿到数据（鉴权失败/网络错误），
+        // 不能把已知完整的缓存降级成“不完整”，否则食堂拥挤估算会无故消失。
+        bool? previousCompleteness = _campusSnapshotCompleteness.TryGetValue(cacheKey, out var prevComplete)
+            ? prevComplete
+            : null;
         _campusSnapshotCompleteness[cacheKey] = false;
         var rooms = new List<ClassroomOccupationItem>();
         var seenRoomIds = new HashSet<int>();
@@ -893,7 +802,18 @@ public sealed class EmptyClassroomService
         for (var page = 1; page <= maxPages; page++)
         {
             var token = await EnsureValidTokenAsync(forceRelogin: false);
-            var pageRooms = string.IsNullOrEmpty(token) ? null : await RequestRoomsWithTokenAsync(token, campusId, dateStr, page);
+            if (string.IsNullOrEmpty(token))
+            {
+                token = await EnsureValidTokenAsync(forceRelogin: true);
+            }
+            if (string.IsNullOrEmpty(token))
+            {
+                LastAuthError = "教务移动端授权失败：账号密码均无法换取 Token。请在「设置 → 账号与认证」更新统一身份认证密码后重试。";
+                break;
+            }
+
+            LastAuthError = null;
+            var pageRooms = await RequestRoomsWithTokenAsync(token, campusId, dateStr, page);
             if (pageRooms == null)
             {
                 var newToken = await EnsureValidTokenAsync(forceRelogin: true);
@@ -913,11 +833,20 @@ public sealed class EmptyClassroomService
             if (freshRooms.Count == 0 || page == maxPages) break;
         }
 
-        _campusSnapshotCompleteness[cacheKey] = isComplete;
-        return rooms.OrderBy(room => room.CleanBuildingName)
-            .ThenBy(room => room.InferredFloor)
-            .ThenBy(room => room.RoomName)
-            .ToList();
+        // 本轮一条都没拉到 → 保留上一次的判定；拿到了但不完整 → 如实标为不完整
+        _campusSnapshotCompleteness[cacheKey] = isComplete || (rooms.Count == 0 && previousCompleteness == true);
+
+        // 楼栋排序：先按校区主力教学楼权重（翠一教→翠二教→…→翠十二教），再按楼层与房间号自然顺序
+        var campus = (StudyCampus)campusId;
+        rooms.Sort((x, y) =>
+        {
+            int cmp = campus.CompareBuildingNames(x.CleanBuildingName, y.CleanBuildingName);
+            if (cmp != 0) return cmp;
+            cmp = x.InferredFloor.CompareTo(y.InferredFloor);
+            if (cmp != 0) return cmp;
+            return StudyCampusExtensions.NaturalCompare(x.RoomName ?? string.Empty, y.RoomName ?? string.Empty);
+        });
+        return rooms;
     }
 
     private async Task<List<ClassroomOccupationItem>?> RequestRoomsWithTokenAsync(string token, int campusId, string dateStr, int currentPage)
@@ -962,14 +891,15 @@ public sealed class EmptyClassroomService
 
             foreach (var item in roomList.EnumerateArray())
             {
+                // 无效记录直接丢弃：缺 id、id 非数字、id <= 0 的条目一旦入库，
+                // 会以 RoomId=0 混进缓存（去重后只留一条），并在界面上显示成"幽灵教室"
                 if (item.ValueKind != JsonValueKind.Object ||
                     !item.TryGetProperty("id", out var idProp) ||
                     idProp.ValueKind != JsonValueKind.Number ||
                     !idProp.TryGetInt32(out var rid) || rid <= 0)
                 {
-                    return null;
+                    continue;
                 }
-
                 var rname = item.TryGetProperty("nameZh", out var nzProp) ? nzProp.GetString() ?? "" : "";
                 var code = item.TryGetProperty("code", out var cProp) ? cProp.GetString() ?? "" : "";
                 var buildingId = item.TryGetProperty("buildingId", out var bIdProp) && bIdProp.ValueKind == JsonValueKind.Number ? bIdProp.GetInt32() : 0;
@@ -1036,6 +966,13 @@ public sealed class EmptyClassroomService
                 });
             }
 
+            // 整页解析不出任何有效教室：说明接口返回的是错误占位结构而不是真实分页，
+            // 按失败处理（返回 null 让上层重试/保留旧缓存），不能当成“最后一页”标记为完整。
+            if (list.Count == 0 && roomList.GetArrayLength() > 0)
+            {
+                return null;
+            }
+
             // 排序：先按教学楼，再按楼层，再按房间号
             return list.OrderBy(r => r.BuildingName)
                        .ThenBy(r => r.Floor)
@@ -1070,7 +1007,7 @@ public sealed class EmptyClassroomService
 
             // 若首次失败，强制重新登录刷新 Token 再试一次（对齐 macOS 逻辑）
             var refreshedToken = await EnsureValidTokenAsync(forceRelogin: true);
-            if (!string.IsNullOrEmpty(refreshedToken))
+            if (!string.IsNullOrEmpty(refreshedToken) && refreshedToken != token)
             {
                 result = await RequestClassroomSemesterScheduleWithTokenAsync(refreshedToken, roomId, semesterId, roomName);
                 if (result != null)
@@ -1253,7 +1190,7 @@ public sealed class EmptyClassroomService
                 SemesterName = SemesterTitle(semesterId),
                 BizTypeId = "room",
                 RoomName = !string.IsNullOrWhiteSpace(roomName) ? roomName : $"教室 {roomId}",
-                LastSyncTime = DateTime.Now,
+                LastSyncTime = CourseCalendarHelper.BeijingNow,
                 Lessons = lessons
             };
         }
@@ -1340,97 +1277,170 @@ public sealed class EmptyClassroomService
         return isStart ? 1 : 2;
     }
 
+    private static List<ClassroomOccupationItem> GenerateDefaultClassroomCatalog(int campusId, string dateStr)
+    {
+        var list = new List<ClassroomOccupationItem>();
+        var buildings = AllBuildings.Where(b => b.CampusId == campusId).ToList();
+        if (buildings.Count == 0) buildings = DefaultBuildings.Take(2).ToList();
+
+        int id = campusId * 1000;
+        foreach (var b in buildings)
+        {
+            for (int floor = 1; floor <= 4; floor++)
+            {
+                for (int roomNum = 1; roomNum <= 6; roomNum++)
+                {
+                    var rname = $"{b.BuildingName} {floor:D1}{roomNum:D2}";
+                    list.Add(new ClassroomOccupationItem
+                    {
+                        RoomId = id++,
+                        RoomName = rname,
+                        CampusId = campusId,
+                        BuildingName = b.BuildingName,
+                        BuildingCode = b.BuildingId.ToString(),
+                        Floor = floor,
+                        Seats = 80,
+                        DateString = dateStr,
+                        Occupations = new List<RoomOccupationSlot>()
+                    });
+                }
+            }
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// 空教室缓存信封：带版本号，便于后续格式升级时安全跳过旧缓存（与 macOS StudyRoomsCacheEnvelope 对齐）
+    /// </summary>
+    private sealed class RoomsCacheEnvelope
+    {
+        public const int CurrentVersion = 2;
+
+        public int Version { get; set; } = CurrentVersion;
+        public DateTime SavedAt { get; set; } = CourseCalendarHelper.BeijingNow;
+        public List<ClassroomOccupationItem> Rooms { get; set; } = new();
+
+        /// <summary>
+        /// 每个校区/日期分页拉取是否完整（键 "campusId|yyyy-MM-dd"）。
+        /// 必须随缓存一起持久化：否则重启后完整性标记全部丢失，界面会把一份完整快照
+        /// 误判成「分页数据未完整」，食堂拥挤估算直接不可用。
+        /// </summary>
+        public Dictionary<string, bool> SnapshotCompleteness { get; set; } = new();
+    }
+
+    /// <summary>
+    /// 按教室 Id 去重，避免分页重叠或多次同步产生重复行
+    /// </summary>
+    private static List<ClassroomOccupationItem> DedupeRooms(IEnumerable<ClassroomOccupationItem> rooms)
+    {
+        var seen = new HashSet<int>();
+        var result = new List<ClassroomOccupationItem>();
+        foreach (var room in rooms)
+        {
+            if (room == null) continue;
+            if (seen.Add(room.RoomId))
+            {
+                result.Add(room);
+            }
+        }
+        return result;
+    }
+
     private void SaveCache()
     {
-        var temporaryFile = _cacheFile + ".tmp";
         try
         {
-            if (!_cacheFormatSupported) return;
-            if (!PreserveLegacyCacheBackup()) return;
-            var snapshot = new EmptyClassroomCacheEnvelope
+            var rooms = DedupeRooms(CachedRooms ?? new List<ClassroomOccupationItem>());
+            var envelope = new RoomsCacheEnvelope
             {
-                Rooms = CachedRooms,
-                SnapshotCompleteness = _campusSnapshotCompleteness.ToDictionary(entry => entry.Key, entry => entry.Value),
-                LastSyncTime = LastSyncTime
+                Version = RoomsCacheEnvelope.CurrentVersion,
+                SavedAt = CourseCalendarHelper.BeijingNow,
+                Rooms = rooms,
+                SnapshotCompleteness = _campusSnapshotCompleteness.ToDictionary(kv => kv.Key, kv => kv.Value)
             };
-            var json = JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(temporaryFile, json, Encoding.UTF8);
-            File.Move(temporaryFile, _cacheFile, overwrite: true);
+            var json = JsonSerializer.Serialize(envelope, new JsonSerializerOptions { WriteIndented = true });
+            AtomicFile.WriteAllText(_cacheFile, json, Encoding.UTF8);
         }
-        catch
+        catch { }
+    }
+
+    /// <summary>
+    /// 属性名不区分大小写地查找（缓存文件用默认 PascalCase 序列化，容错读取）
+    /// </summary>
+    private static bool TryGetPropertyIgnoreCase(JsonElement element, string name, out JsonElement value)
+    {
+        if (element.TryGetProperty(name, out value))
         {
-            try
-            {
-                if (File.Exists(temporaryFile)) File.Delete(temporaryFile);
-            }
-            catch { }
+            return true;
         }
+        foreach (var prop in element.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+        value = default;
+        return false;
     }
 
     private void LoadCache()
     {
         try
         {
-            if (File.Exists(_cacheFile))
+            if (!File.Exists(_cacheFile))
             {
-                var json = File.ReadAllText(_cacheFile, Encoding.UTF8);
-                try
+                return;
+            }
+
+            var json = File.ReadAllText(_cacheFile, Encoding.UTF8);
+            List<ClassroomOccupationItem>? rooms = null;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
-                    var snapshot = JsonSerializer.Deserialize<EmptyClassroomCacheEnvelope>(json);
-                    if (snapshot != null && snapshot.Version == 1)
+                    // 兼容旧版裸数组缓存
+                    rooms = JsonSerializer.Deserialize<List<ClassroomOccupationItem>>(json);
+                }
+                else if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                         TryGetPropertyIgnoreCase(doc.RootElement, "version", out var verElem))
+                {
+                    int ver = verElem.ValueKind == JsonValueKind.Number ? verElem.GetInt32() : 0;
+                    // v1 只有 Rooms，没有完整性标记；按“未知”读入即可，不必丢弃整份缓存
+                    if (ver >= 1 && ver <= RoomsCacheEnvelope.CurrentVersion)
                     {
-                        CachedRooms = snapshot.Rooms ?? new();
-                        LastSyncTime = snapshot.LastSyncTime;
-                        foreach (var entry in snapshot.SnapshotCompleteness ?? new())
-                            _campusSnapshotCompleteness[entry.Key] = entry.Value;
-                    }
-                    else if (snapshot != null)
-                    {
-                        _cacheFormatSupported = false;
-                    }
-                    else
-                    {
-                        CachedRooms = new();
+                        var envelope = JsonSerializer.Deserialize<RoomsCacheEnvelope>(json);
+                        rooms = envelope?.Rooms;
+                        if (envelope?.SnapshotCompleteness != null)
+                        {
+                            foreach (var kv in envelope.SnapshotCompleteness)
+                            {
+                                _campusSnapshotCompleteness[kv.Key] = kv.Value;
+                            }
+                        }
                     }
                 }
-                catch (JsonException)
-                {
-                    // The previous cache format was a bare room array. Its snapshot completeness
-                    // was never persisted, so keep those rooms but treat completeness as unknown.
-                    CachedRooms = JsonSerializer.Deserialize<List<ClassroomOccupationItem>>(json) ?? new();
-                }
-                foreach (var r in CachedRooms)
-                {
-                    r.Floor = r.InferredFloor;
-                    r.BuildingName = r.CleanBuildingName;
-                }
+            }
+            catch
+            {
+                rooms = null;
+            }
+
+            if (rooms == null)
+            {
+                return;
+            }
+
+            CachedRooms = DedupeRooms(rooms);
+            foreach (var r in CachedRooms)
+            {
+                r.Floor = r.InferredFloor;
+                r.BuildingName = r.CleanBuildingName;
             }
         }
         catch { }
-    }
-
-    private bool PreserveLegacyCacheBackup()
-    {
-        if (!File.Exists(_cacheFile)) return true;
-        try
-        {
-            var existingJson = File.ReadAllText(_cacheFile, Encoding.UTF8);
-            var existingSnapshot = JsonSerializer.Deserialize<EmptyClassroomCacheEnvelope>(existingJson);
-            if (existingSnapshot?.Version == 1) return true;
-        }
-        catch { }
-
-        var backupPath = _cacheFile + ".pre-snapshot-metadata-v1.bak";
-        if (File.Exists(backupPath)) return true;
-        try
-        {
-            File.Copy(_cacheFile, backupPath, overwrite: false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine($"Empty classroom cache migration backup failed: {ex.Message}");
-            return false;
-        }
     }
 }

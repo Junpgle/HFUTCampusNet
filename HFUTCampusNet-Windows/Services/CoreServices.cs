@@ -1,9 +1,10 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
@@ -32,6 +33,8 @@ public static class AppEvents
     public static event Action? AcademicDataUpdated;
     public static event Action? UpdateCheckFinished;
     public static event Action? AuthStatusUpdated;
+    public static event Action? LibraryDataUpdated;
+    public static event Action? StudentPortraitUpdated;
 
     public static void RaiseNetworkDataUpdated() => NetworkDataUpdated?.Invoke();
     public static void RaiseSpeedUpdated(string d, string u, string c) => SpeedUpdated?.Invoke(d, u, c);
@@ -43,6 +46,8 @@ public static class AppEvents
     public static void RaiseAcademicDataUpdated() => AcademicDataUpdated?.Invoke();
     public static void RaiseUpdateCheckFinished() => UpdateCheckFinished?.Invoke();
     public static void RaiseAuthStatusUpdated() => AuthStatusUpdated?.Invoke();
+    public static void RaiseLibraryDataUpdated() => LibraryDataUpdated?.Invoke();
+    public static void RaiseStudentPortraitUpdated() => StudentPortraitUpdated?.Invoke();
 
     public static void InvokeOnUI(Action action)
     {
@@ -70,8 +75,6 @@ public sealed class SettingsManager
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "HFUTCampusNet");
     private static readonly string SettingsFile = Path.Combine(AppDataFolder, "settings.json");
-    private static readonly object SaveLock = new();
-    private static bool _settingsBackupRequired;
 
     // 配置字段
     public string? SessionCookie { get; set; }
@@ -91,6 +94,7 @@ public sealed class SettingsManager
 
     public string CourseStudentId { get; set; } = string.Empty;
     public string CourseSemesterId { get; set; } = "354";
+    /// <summary>用户是否手动选过学期：为 true 时自动同步不得用教务返回的学期覆盖用户选择。</summary>
     public bool CourseSemesterIdManuallySelected { get; set; }
     public string CourseBizTypeId { get; set; } = "23";
     public string? CourseSessionCookie { get; set; }
@@ -99,6 +103,12 @@ public sealed class SettingsManager
 
     public string? HuixinAuthToken { get; set; }
     public string? CasTgcCookie { get; set; }
+    public string? EhallAuthToken { get; set; }
+    /// <summary>学生一张表（oneform.hfut.edu.cn）OAuth access_token，用于专业排名与学年绩点排名。</summary>
+    public string? OneFormAuthToken { get; set; }
+    public string? LibraryToken { get; set; }
+    public string? LibraryUserName { get; set; }
+    public int LibraryBorrowCount { get; set; }
     public string? UniAppJwt { get; set; }
     public string? JxglstuDefaultPasswordCache { get; set; }
     public string CasUsername => PortalUsername;
@@ -123,6 +133,8 @@ public sealed class SettingsManager
 
     public HashSet<string> NotifiedGradeIds { get; set; } = new();
     public HashSet<string> UnreadGradeIds { get; set; } = new();
+    /// <summary>已提醒过的考试 ID，避免重启/切号后把旧考试当新安排重复弹窗。</summary>
+    public HashSet<string> NotifiedExamIds { get; set; } = new();
 
     public bool IsDormConfigured => !string.IsNullOrWhiteSpace(DormBuilding) && !string.IsNullOrWhiteSpace(DormRoom);
 
@@ -141,10 +153,7 @@ public sealed class SettingsManager
         {
             try
             {
-                const string runKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-                using var key = value
-                    ? Registry.CurrentUser.CreateSubKey(runKeyPath)
-                    : Registry.CurrentUser.OpenSubKey(runKeyPath, true);
+                using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true);
                 if (key == null) return;
                 if (value)
                 {
@@ -165,76 +174,31 @@ public sealed class SettingsManager
 
     public void Save()
     {
-        lock (SaveLock)
+        try
         {
-            var temporaryFile = SettingsFile + ".tmp";
-            try
-            {
-                if (_settingsBackupRequired)
-                {
-                    if (!TryBackupUnreadableSettings()) return;
-                    _settingsBackupRequired = false;
-                }
-
-                Directory.CreateDirectory(AppDataFolder);
-                var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(temporaryFile, json, Encoding.UTF8);
-                File.Move(temporaryFile, SettingsFile, overwrite: true);
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[SettingsManager] Save failed: {ex.Message}");
-                try
-                {
-                    if (File.Exists(temporaryFile)) File.Delete(temporaryFile);
-                }
-                catch { }
-            }
+            Directory.CreateDirectory(AppDataFolder);
+            var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+            AtomicFile.WriteAllText(SettingsFile, json, Encoding.UTF8);
         }
-    }
-
-    internal void SetHuixinAuthTokenAndSave(string? token)
-    {
-        HuixinAuthToken = token;
-        Save();
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[SettingsManager] Save failed: {ex.Message}");
+        }
     }
 
     private static SettingsManager Load()
     {
-        if (!File.Exists(SettingsFile)) return new SettingsManager();
-
         try
         {
-            var json = File.ReadAllText(SettingsFile, Encoding.UTF8);
-            var obj = JsonSerializer.Deserialize<SettingsManager>(json);
-            if (obj == null) throw new JsonException("Settings file does not contain a JSON object.");
-            obj.NotifiedGradeIds ??= new();
-            obj.UnreadGradeIds ??= new();
-            return obj;
+            if (File.Exists(SettingsFile))
+            {
+                var json = File.ReadAllText(SettingsFile, Encoding.UTF8);
+                var obj = JsonSerializer.Deserialize<SettingsManager>(json);
+                if (obj != null) return obj;
+            }
         }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[SettingsManager] Load failed: {ex.Message}");
-            _settingsBackupRequired = !TryBackupUnreadableSettings();
-        }
+        catch { }
         return new SettingsManager();
-    }
-
-    private static bool TryBackupUnreadableSettings()
-    {
-        if (!File.Exists(SettingsFile)) return true;
-
-        var backupFile = SettingsFile + $".load-failure-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}.bak";
-        try
-        {
-            File.Copy(SettingsFile, backupFile, overwrite: false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[SettingsManager] Could not preserve unreadable settings: {ex.Message}");
-            return false;
-        }
     }
 }
 
@@ -245,34 +209,94 @@ public sealed class SettingsManager
 public sealed class CampusHistoryManager
 {
     public static CampusHistoryManager Shared { get; } = new();
-    private const int FlowAccountingVersion = 2;
-    private const int FlowHistoryPartitionVersion = 1;
-    private const int FlowHistoryContinuityVersion = 1;
-    private const int ElectricityHistoryContinuityVersion = 1;
 
     private readonly string _historyFile;
     private readonly object _lock = new();
-    private Dictionary<string, List<ElectricityDailyRecord>> _archivedElectricityRecords = new(StringComparer.Ordinal);
-    private Dictionary<string, List<FlowDailyRecord>> _archivedFlowRecords = new(StringComparer.Ordinal);
-    private string _activeElectricityDormKey = string.Empty;
-    private string _activeFlowAccountKey = string.Empty;
-    private bool _historyBackupRequired;
-    private bool _electricityPartitionBackupRequired;
-    private bool _flowAccountPartitionBackupRequired;
-    private bool _flowAccountingMigrationBackupRequired;
-    private bool _flowContinuityMigrationBackupRequired;
-    private bool _electricityContinuityMigrationBackupRequired;
 
+    /// <summary>当前账号的流量历史（对外只暴露这一份）。</summary>
     public List<FlowDailyRecord> FlowRecords { get; private set; } = new();
+
+    /// <summary>当前宿舍的电费历史（对外只暴露这一份）。</summary>
     public List<ElectricityDailyRecord> ElectricityRecords { get; private set; } = new();
+
+    // 按账号 / 宿舍归档的其他分区，切换回来时原样恢复（与 macOS flowRecordsByAccount /
+    // archivedElectricityRecords 等价）。原先实现是直接清空，换宿舍或换号一次就永久丢历史。
+    private readonly Dictionary<string, List<FlowDailyRecord>> _flowByAccount = new();
+    private readonly Dictionary<string, List<ElectricityDailyRecord>> _electricityByDorm = new();
+    private string _activeFlowAccountKey = string.Empty;
+    private string _activeDormKey = string.Empty;
 
     private CampusHistoryManager()
     {
         var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HFUTCampusNet");
         Directory.CreateDirectory(appData);
         _historyFile = Path.Combine(appData, "campus_history_stats.json");
+        _activeFlowAccountKey = AccountScope.CurrentKey;
+        _activeDormKey = CurrentDormKey();
         Load();
     }
+
+    private static string CurrentDormKey()
+    {
+        var s = SettingsManager.Shared;
+        var campus = (s.DormCampus ?? string.Empty).Trim();
+        var building = (s.DormBuilding ?? string.Empty).Trim();
+        var room = (s.DormRoom ?? string.Empty).Trim();
+        var endNumber = (s.DormEndNumber ?? string.Empty).Trim();
+        if (building.Length == 0 && room.Length == 0) return "__legacy_unassigned__";
+        return $"{campus}|{building}|{room}|{endNumber}";
+    }
+
+    /// <summary>
+    /// 账号切换后调用：把当前流量历史存回旧分区，并载入新账号的分区。
+    /// </summary>
+    public void SwitchFlowAccount()
+    {
+        lock (_lock)
+        {
+            var newKey = AccountScope.CurrentKey;
+            if (string.Equals(newKey, _activeFlowAccountKey, StringComparison.Ordinal)) return;
+
+            StashCurrentFlow();
+            _activeFlowAccountKey = newKey;
+            FlowRecords = _flowByAccount.TryGetValue(newKey, out var restored) && restored.Count > 0
+                ? restored
+                : new List<FlowDailyRecord>();
+            Save();
+        }
+    }
+
+    /// <summary>
+    /// 宿舍配置变更后调用：把当前电费历史存回旧宿舍分区，并载入新宿舍的分区。
+    /// </summary>
+    public void ActivateElectricityHistory()
+    {
+        lock (_lock)
+        {
+            var newKey = CurrentDormKey();
+            if (string.Equals(newKey, _activeDormKey, StringComparison.Ordinal)) return;
+
+            if (ElectricityRecords.Count > 0)
+            {
+                _electricityByDorm[_activeDormKey] = ElectricityRecords;
+            }
+            _activeDormKey = newKey;
+            ElectricityRecords = _electricityByDorm.TryGetValue(newKey, out var restored) && restored.Count > 0
+                ? restored
+                : new List<ElectricityDailyRecord>();
+            Save();
+        }
+        AppEvents.RaiseHistoryStatsUpdated();
+    }
+
+    private void StashCurrentFlow()
+    {
+        if (FlowRecords.Count > 0)
+        {
+            _flowByAccount[_activeFlowAccountKey] = FlowRecords;
+        }
+    }
+
 
     public double TodayFlowDeltaMB
     {
@@ -292,12 +316,8 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var now = CourseCalendarHelper.BeijingNow;
-                var today = CourseCalendarHelper.DateString(now);
-                var cutoff = now.Date.AddDays(-6).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                return FlowRecords.Where(r =>
-                    string.CompareOrdinal(r.DateString, cutoff) >= 0 &&
-                    string.CompareOrdinal(r.DateString, today) <= 0).Sum(r => r.DeltaMB);
+                var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                return FlowRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0).Sum(r => r.DeltaMB);
             }
         }
     }
@@ -308,12 +328,8 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var now = CourseCalendarHelper.BeijingNow;
-                var today = CourseCalendarHelper.DateString(now);
-                var cutoff = now.Date.AddDays(-6).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                var records = FlowRecords.Where(r =>
-                    string.CompareOrdinal(r.DateString, cutoff) >= 0 &&
-                    string.CompareOrdinal(r.DateString, today) <= 0).ToList();
+                var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var records = FlowRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0).ToList();
                 return records.Count > 0 ? records.Average(r => r.DeltaMB) : 0.0;
             }
         }
@@ -339,14 +355,9 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var now = CourseCalendarHelper.BeijingNow;
-                var today = CourseCalendarHelper.DateString(now);
-                var cutoff = now.Date.AddDays(-6).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                var records = ElectricityRecords.Where(r =>
-                    string.CompareOrdinal(r.DateString, cutoff) >= 0 &&
-                    string.CompareOrdinal(r.DateString, today) <= 0 &&
-                    r.CostRMB > 0).ToList();
-                return records.Count > 0 ? records.Average(r => r.CostRMB) : 0.0;
+                var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var records = ElectricityRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0 && r.CostRMB > 0).ToList();
+                return records.Count > 0 ? records.Average(r => r.CostRMB) : 1.20;
             }
         }
     }
@@ -360,11 +371,11 @@ public sealed class CampusHistoryManager
             {
                 var today = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
                 var prefix = today.Substring(0, 7);
-                // LatestUsedMB is the portal's month-to-date cumulative counter. Summing
-                // daily deltas loses usage before the first sample when monitoring starts mid-month.
+                // LatestUsedMB 是门户的「本月累计」计数器，所以直接取本月最近一条记录即可。
+                // 早先用日增量求和，会在月中才开始监控时丢掉月初到首个采样点之间的用量。
                 return FlowRecords
-                    .Where(r => r.DateString.StartsWith(prefix, StringComparison.Ordinal) &&
-                        string.CompareOrdinal(r.DateString, today) <= 0)
+                    .Where(r => r.DateString.StartsWith(prefix, StringComparison.Ordinal)
+                        && string.CompareOrdinal(r.DateString, today) <= 0)
                     .OrderByDescending(r => r.DateString)
                     .FirstOrDefault()?.LatestUsedMB ?? 0.0;
             }
@@ -396,11 +407,9 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var today = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
                 return FlowRecords
-                    .Where(r => string.CompareOrdinal(r.DateString, today) <= 0)
-                    .OrderBy(r => r.DateString)
-                    .LastOrDefault()?.BalanceRMB;
+                    .OrderByDescending(r => r.DateString, StringComparer.Ordinal)
+                    .FirstOrDefault()?.BalanceRMB;
             }
         }
     }
@@ -411,14 +420,9 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var today = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
-                var latest = ElectricityRecords
-                    .Where(r => string.CompareOrdinal(r.DateString, today) <= 0)
-                    .OrderByDescending(r => r.DateString)
-                    .FirstOrDefault();
+                var latest = ElectricityRecords.OrderByDescending(r => r.DateString).FirstOrDefault();
                 if (latest == null || latest.LatestBalanceRMB <= 0) return null;
-                var avg = Past7DaysElectricityDailyAverageRMB;
-                if (avg <= 0.001) return null;
+                var avg = Math.Max(0.5, Past7DaysElectricityDailyAverageRMB);
                 return (int)Math.Max(1, Math.Floor(latest.LatestBalanceRMB / avg));
             }
         }
@@ -430,11 +434,7 @@ public sealed class CampusHistoryManager
         {
             lock (_lock)
             {
-                var today = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
-                return ElectricityRecords
-                    .Where(r => string.CompareOrdinal(r.DateString, today) <= 0)
-                    .OrderByDescending(r => r.DateString)
-                    .FirstOrDefault();
+                return ElectricityRecords.OrderByDescending(r => r.DateString).FirstOrDefault();
             }
         }
     }
@@ -443,12 +443,8 @@ public sealed class CampusHistoryManager
     {
         lock (_lock)
         {
-            var now = CourseCalendarHelper.BeijingNow;
-            var today = CourseCalendarHelper.DateString(now);
-            var cutoff = now.Date.AddDays(-(Math.Max(1, days) - 1)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            return FlowRecords.Where(r =>
-                    string.CompareOrdinal(r.DateString, cutoff) >= 0 &&
-                    string.CompareOrdinal(r.DateString, today) <= 0)
+            var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            return FlowRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0)
                 .OrderBy(r => r.DateString)
                 .ToList();
         }
@@ -458,80 +454,39 @@ public sealed class CampusHistoryManager
     {
         lock (_lock)
         {
-            var now = CourseCalendarHelper.BeijingNow;
-            var today = CourseCalendarHelper.DateString(now);
-            var cutoff = now.Date.AddDays(-(Math.Max(1, days) - 1)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            return ElectricityRecords.Where(r =>
-                    string.CompareOrdinal(r.DateString, cutoff) >= 0 &&
-                    string.CompareOrdinal(r.DateString, today) <= 0)
+            var cutoff = CourseCalendarHelper.BeijingNow.Date.AddDays(-days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            return ElectricityRecords.Where(r => string.CompareOrdinal(r.DateString, cutoff) >= 0)
                 .OrderBy(r => r.DateString)
                 .ToList();
         }
     }
 
-    public void RecordFlow(double usedMB, double? balanceRMB = null, DateTime? observedAt = null)
+    public void RecordFlow(double usedMB)
     {
-        if (!double.IsFinite(usedMB) || usedMB < 0) return;
-
         lock (_lock)
         {
-            var sampleTime = observedAt ?? CourseCalendarHelper.BeijingNow;
-            var today = CourseCalendarHelper.DateString(sampleTime);
-            var currentDay = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
-            if (!today.StartsWith(currentDay[..7], StringComparison.Ordinal)) return;
-
-            if (!CompleteFlowAccountingMigrationIfNeeded()) return;
-            var validBalanceRMB = balanceRMB.HasValue &&
-                double.IsFinite(balanceRMB.Value) && balanceRMB.Value >= 0
-                ? balanceRMB
-                : null;
-            var monthPrefix = today[..7];
-            // 网关流量是本月累计值；用同月最近一次采样衔接当天，避免跨日后首次刷新漏算。
-            var previousRecord = FlowRecords
-                .Where(r => string.CompareOrdinal(r.DateString, today) < 0 &&
-                    r.DateString.StartsWith(monthPrefix, StringComparison.Ordinal))
-                .OrderBy(r => r.DateString)
-                .LastOrDefault();
+            var now = CourseCalendarHelper.BeijingNow;
+            var today = CourseCalendarHelper.DateString(now);
             var record = FlowRecords.FirstOrDefault(r => r.DateString == today);
-            var isMonthlyReset = record != null && today.EndsWith("-01", StringComparison.Ordinal) &&
-                usedMB < record.LatestUsedMB * 0.5;
-            var effectiveUsedMB = isMonthlyReset
-                ? usedMB
-                : Math.Max(usedMB, Math.Max(record?.LatestUsedMB ?? 0.0, previousRecord?.LatestUsedMB ?? 0.0));
             if (record == null)
             {
-                var startUsedMB = effectiveUsedMB;
-                if (previousRecord == null)
-                {
-                    if (today.EndsWith("-01", StringComparison.Ordinal)) startUsedMB = 0.0;
-                }
-                else if (effectiveUsedMB >= previousRecord.LatestUsedMB)
-                {
-                    startUsedMB = previousRecord.LatestUsedMB;
-                }
                 record = new FlowDailyRecord
                 {
                     DateString = today,
-                    StartUsedMB = startUsedMB,
-                    LatestUsedMB = effectiveUsedMB,
-                    BalanceRMB = validBalanceRMB,
-                    LastUpdated = DateTime.Now
+                    StartUsedMB = usedMB,
+                    LatestUsedMB = usedMB,
+                    LastUpdated = now
                 };
                 FlowRecords.Add(record);
             }
             else
             {
-                if (isMonthlyReset || (previousRecord == null && today.EndsWith("-01", StringComparison.Ordinal)))
-                    record.StartUsedMB = 0.0;
-                else if (previousRecord != null)
-                {
-                    record.StartUsedMB = previousRecord.LatestUsedMB;
-                }
-                record.LatestUsedMB = effectiveUsedMB;
-                if (validBalanceRMB.HasValue) record.BalanceRMB = validBalanceRMB;
-                record.LastUpdated = DateTime.Now;
+                // 同一天内计数器倒退只可能是门户跨月重置或统计口径变更，
+                // 此时把基准一起下移，否则当天增量会被算成 0。
+                if (usedMB + 0.5 < record.StartUsedMB) record.StartUsedMB = usedMB;
+                record.LatestUsedMB = usedMB;
+                record.LastUpdated = now;
             }
-            ReconcileFlowContinuity(FlowRecords);
             Save();
         }
         AppEvents.RaiseHistoryStatsUpdated();
@@ -541,14 +496,20 @@ public sealed class CampusHistoryManager
     {
         lock (_lock)
         {
-            var today = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
+            var now = CourseCalendarHelper.BeijingNow;
+            var today = CourseCalendarHelper.DateString(now);
+
+            // 上一条历史记录（用于判断今天是否发生了充值）
             var previousRecord = ElectricityRecords
                 .Where(r => string.CompareOrdinal(r.DateString, today) < 0)
-                .OrderBy(r => r.DateString)
+                .OrderBy(r => r.DateString, StringComparer.Ordinal)
                 .LastOrDefault();
+
             var record = ElectricityRecords.FirstOrDefault(r => r.DateString == today);
             if (record == null)
             {
+                // 余额比上次低 → 只是正常消耗，把基准接到上次的余额上，
+                // 这样跨零点的消耗不会丢；余额变高 → 说明充过值，从新余额重新起算。
                 var startBalanceRMB = previousRecord != null && balanceRMB <= previousRecord.LatestBalanceRMB
                     ? previousRecord.LatestBalanceRMB
                     : balanceRMB;
@@ -558,7 +519,7 @@ public sealed class CampusHistoryManager
                     StartBalanceRMB = startBalanceRMB,
                     LatestBalanceRMB = balanceRMB,
                     RemainingKWh = remainingKWh,
-                    LastUpdated = DateTime.Now
+                    LastUpdated = now
                 };
                 ElectricityRecords.Add(record);
             }
@@ -567,77 +528,25 @@ public sealed class CampusHistoryManager
                 var accumulatedCostRMB = record.CostRMB;
                 if (balanceRMB > record.LatestBalanceRMB + 0.05)
                 {
+                    // 当天充值：把基准抬到「新余额 + 已累计花费」，已花掉的钱不会被抹掉
                     record.StartBalanceRMB = balanceRMB + accumulatedCostRMB;
                 }
-                else if (balanceRMB > record.LatestBalanceRMB)
+                else if (previousRecord != null
+                         && balanceRMB <= previousRecord.LatestBalanceRMB
+                         && record.StartBalanceRMB <= previousRecord.LatestBalanceRMB + 0.05)
                 {
-                    record.StartBalanceRMB += balanceRMB - record.LatestBalanceRMB;
+                    // 当天首次采样晚于零点：以昨天余额为基准，补上跨零点的消耗。
+                    // 若今天已经因充值抬高过基准（Start > 昨天余额），这里必须跳过，
+                    // 否则充值后再消费到低于昨天余额时，当天花费会被算少。
+                    record.StartBalanceRMB = previousRecord.LatestBalanceRMB;
                 }
                 record.LatestBalanceRMB = balanceRMB;
                 record.RemainingKWh = remainingKWh;
-                record.LastUpdated = DateTime.Now;
+                record.LastUpdated = now;
             }
-            if (ReconcileElectricityContinuity(ElectricityRecords))
-                _electricityContinuityMigrationBackupRequired = true;
             Save();
         }
         AppEvents.RaiseHistoryStatsUpdated();
-    }
-
-    public bool ActivateCurrentElectricityDorm()
-    {
-        var targetDormKey = CreateElectricityDormKey(SettingsManager.Shared);
-        bool changed;
-        lock (_lock)
-        {
-            changed = SwitchElectricityDormLocked(targetDormKey);
-            if (changed)
-            {
-                if (ReconcileElectricityContinuity(ElectricityRecords))
-                    _electricityContinuityMigrationBackupRequired = true;
-                Save();
-            }
-        }
-        if (changed) AppEvents.RaiseHistoryStatsUpdated();
-        return changed;
-    }
-
-    public bool ActivateCurrentFlowAccount(string username)
-    {
-        var targetAccountKey = CreateFlowAccountKey(username);
-        bool changed;
-        lock (_lock)
-        {
-            if (string.Equals(_activeFlowAccountKey, targetAccountKey, StringComparison.Ordinal))
-                return false;
-
-            if (string.Equals(_activeFlowAccountKey, CreateFlowAccountKey(string.Empty), StringComparison.Ordinal) &&
-                _archivedFlowRecords.Count == 0)
-            {
-                // Legacy records migrated before a username was configured belong to the first configured account.
-                _flowContinuityMigrationBackupRequired = true;
-                _activeFlowAccountKey = targetAccountKey;
-                ReconcileFlowContinuity(FlowRecords);
-                Save();
-                changed = true;
-            }
-            else
-            {
-                _archivedFlowRecords[_activeFlowAccountKey] = FlowRecords.ToList();
-                if (_archivedFlowRecords.Remove(targetAccountKey, out var targetRecords))
-                    FlowRecords = targetRecords ?? new();
-                else
-                    FlowRecords = new();
-
-                _activeFlowAccountKey = targetAccountKey;
-                _flowContinuityMigrationBackupRequired = true;
-                ReconcileFlowContinuity(FlowRecords);
-                Save();
-                changed = true;
-            }
-        }
-        if (changed) AppEvents.RaiseHistoryStatsUpdated();
-        return changed;
     }
 
     public void ClearElectricityHistory()
@@ -645,6 +554,8 @@ public sealed class CampusHistoryManager
         lock (_lock)
         {
             ElectricityRecords.Clear();
+            // 连归档分区一起清，否则清空后换个宿舍再切回来旧数据又会冒出来
+            _electricityByDorm.Remove(_activeDormKey);
             Save();
         }
         AppEvents.RaiseHistoryStatsUpdated();
@@ -652,508 +563,86 @@ public sealed class CampusHistoryManager
 
     private void Save()
     {
-        if (_historyBackupRequired && !TryBackupUnreadableHistory()) return;
-        _historyBackupRequired = false;
-        if (_flowAccountPartitionBackupRequired && !BackupHistoryBeforeFlowAccountPartitionMigration()) return;
-        _flowAccountPartitionBackupRequired = false;
-        if (_electricityPartitionBackupRequired && !BackupHistoryBeforeElectricityPartitionMigration()) return;
-        _electricityPartitionBackupRequired = false;
-        if (_flowContinuityMigrationBackupRequired && !BackupHistoryBeforeFlowContinuityMigration()) return;
-        _flowContinuityMigrationBackupRequired = false;
-        if (_electricityContinuityMigrationBackupRequired && !BackupHistoryBeforeElectricityContinuityMigration()) return;
-        _electricityContinuityMigrationBackupRequired = false;
-        if (!CompleteFlowAccountingMigrationIfNeeded()) return;
-
-        var temporaryFile = _historyFile + ".tmp";
         try
         {
-            var flowRecordsByAccount = new Dictionary<string, List<FlowDailyRecord>>(_archivedFlowRecords, StringComparer.Ordinal)
+            StashCurrentFlow();
+            if (ElectricityRecords.Count > 0)
             {
-                [_activeFlowAccountKey] = FlowRecords
-            };
+                _electricityByDorm[_activeDormKey] = ElectricityRecords;
+            }
+
             var data = new
             {
-                FlowAccountingVersion,
-                FlowHistoryPartitionVersion,
-                FlowHistoryContinuityVersion,
-                ElectricityHistoryContinuityVersion,
-                FlowRecordsByAccount = flowRecordsByAccount,
-                ElectricityDormKey = _activeElectricityDormKey,
-                ArchivedElectricityRecords = _archivedElectricityRecords,
                 Flow = FlowRecords,
-                Electricity = ElectricityRecords
+                Electricity = ElectricityRecords,
+                FlowByAccount = _flowByAccount,
+                ElectricityByDorm = _electricityByDorm,
+                ActiveFlowAccount = _activeFlowAccountKey,
+                ActiveDorm = _activeDormKey
             };
             var json = JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(temporaryFile, json, Encoding.UTF8);
-            File.Move(temporaryFile, _historyFile, overwrite: true);
+            AtomicFile.WriteAllText(_historyFile, json, Encoding.UTF8);
         }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[CampusHistoryManager] Save failed: {ex.Message}");
-            try
-            {
-                if (File.Exists(temporaryFile)) File.Delete(temporaryFile);
-            }
-            catch { }
-        }
+        catch { }
     }
 
     private void Load()
     {
-        _activeElectricityDormKey = CreateElectricityDormKey(SettingsManager.Shared);
-        _activeFlowAccountKey = CreateFlowAccountKey(SettingsManager.Shared.PortalUsername);
         try
         {
             if (!File.Exists(_historyFile)) return;
             var json = File.ReadAllText(_historyFile, Encoding.UTF8);
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
-            bool needsSave = false;
-            int flowPartitionVersion = root.TryGetProperty("FlowHistoryPartitionVersion", out var flowPartitionVersionProp) &&
-                flowPartitionVersionProp.TryGetInt32(out var parsedPartitionVersion) ? parsedPartitionVersion : 0;
-            bool loadedFlowPartitions = false;
-            if (flowPartitionVersion >= FlowHistoryPartitionVersion &&
-                root.TryGetProperty("FlowRecordsByAccount", out var flowPartitionsProp))
-            {
-                try
-                {
-                    var flowPartitions = JsonSerializer.Deserialize<Dictionary<string, List<FlowDailyRecord>>>(flowPartitionsProp.GetRawText());
-                    if (flowPartitions != null &&
-                        flowPartitions.Values.All(records => records != null && records.All(record => record != null)))
-                    {
-                        _archivedFlowRecords = new Dictionary<string, List<FlowDailyRecord>>(flowPartitions, StringComparer.Ordinal);
-                        if (_archivedFlowRecords.Remove(_activeFlowAccountKey, out var accountRecords))
-                            FlowRecords = accountRecords ?? new();
-                        else
-                            FlowRecords = new();
-                        loadedFlowPartitions = true;
-                    }
-                }
-                catch (JsonException ex)
-                {
-                    Debug.WriteLine($"Flow account partitions are invalid; recovering legacy flow history: {ex.Message}");
-                }
-            }
 
-            if (!loadedFlowPartitions)
+            // 旧格式直接写在 Flow / Electricity 里，视为归属当前账号与当前宿舍
+            if (root.TryGetProperty("Flow", out var flowProp))
             {
-                // Keep the readable legacy snapshot when a newer partition field is malformed.
-                LoadLegacyFlowRecords(root);
-                if (!BackupHistoryBeforeFlowAccountPartitionMigration())
-                    _flowAccountPartitionBackupRequired = true;
-                needsSave = true;
+                FlowRecords = JsonSerializer.Deserialize<List<FlowDailyRecord>>(flowProp.GetRawText()) ?? new();
             }
-            if (doc.RootElement.TryGetProperty("Electricity", out var elecProp))
+            if (root.TryGetProperty("Electricity", out var elecProp))
             {
                 ElectricityRecords = JsonSerializer.Deserialize<List<ElectricityDailyRecord>>(elecProp.GetRawText()) ?? new();
             }
-            if (root.TryGetProperty("ArchivedElectricityRecords", out var archivedProp))
-            {
-                bool loadedElectricityArchive = false;
-                try
-                {
-                    var archived = JsonSerializer.Deserialize<Dictionary<string, List<ElectricityDailyRecord>>>(archivedProp.GetRawText());
-                    if (archived != null &&
-                        archived.Values.All(records => records != null && records.All(record => record != null)))
-                    {
-                        _archivedElectricityRecords = new Dictionary<string, List<ElectricityDailyRecord>>(archived, StringComparer.Ordinal);
-                        loadedElectricityArchive = true;
-                    }
-                }
-                catch (JsonException ex)
-                {
-                    Debug.WriteLine($"Electricity history archive is invalid: {ex.Message}");
-                }
 
-                if (!loadedElectricityArchive)
+            // 新格式：分区存档
+            if (root.TryGetProperty("FlowByAccount", out var faProp) && faProp.ValueKind == JsonValueKind.Object)
+            {
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, List<FlowDailyRecord>>>(faProp.GetRawText());
+                if (parsed != null)
                 {
-                    Debug.WriteLine("Electricity history archive is invalid; preserving the original history file before continuing.");
-                    if (!_historyBackupRequired)
-                        _historyBackupRequired = !TryBackupUnreadableHistory();
+                    foreach (var kv in parsed) _flowByAccount[kv.Key] = kv.Value;
+                }
+            }
+            if (root.TryGetProperty("ElectricityByDorm", out var eaProp) && eaProp.ValueKind == JsonValueKind.Object)
+            {
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, List<ElectricityDailyRecord>>>(eaProp.GetRawText());
+                if (parsed != null)
+                {
+                    foreach (var kv in parsed) _electricityByDorm[kv.Key] = kv.Value;
                 }
             }
 
-            var currentDormKey = CreateElectricityDormKey(SettingsManager.Shared);
-            bool hasPersistedDormKey = root.TryGetProperty("ElectricityDormKey", out var dormKeyProp) &&
-                dormKeyProp.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(dormKeyProp.GetString());
-            if (hasPersistedDormKey)
+            // 只保留当前身份的数据在内存中，其他分区的数据留在字典里等切回时恢复
+            if (_flowByAccount.TryGetValue(_activeFlowAccountKey, out var ownFlow))
             {
-                _activeElectricityDormKey = dormKeyProp.GetString()!;
-                if (!SwitchElectricityDormLocked(currentDormKey))
-                    _archivedElectricityRecords.Remove(currentDormKey);
-                else
-                    needsSave = true;
+                FlowRecords = ownFlow;
             }
-            else
+            else if (FlowRecords.Count > 0)
             {
-                // Legacy records belong to the dorm currently configured in settings.
-                if (BackupHistoryBeforeElectricityPartitionMigration())
-                {
-                    _activeElectricityDormKey = currentDormKey;
-                    _archivedElectricityRecords.Remove(currentDormKey);
-                    needsSave = true;
-                }
-                else
-                {
-                    _electricityPartitionBackupRequired = true;
-                }
+                _flowByAccount[_activeFlowAccountKey] = FlowRecords;
             }
 
-            int version = doc.RootElement.TryGetProperty("FlowAccountingVersion", out var versionProp) &&
-                versionProp.TryGetInt32(out var parsedVersion) ? parsedVersion : 0;
-            if (version < FlowAccountingVersion)
+            if (_electricityByDorm.TryGetValue(_activeDormKey, out var ownElec))
             {
-                _flowAccountingMigrationBackupRequired = true;
-                CompleteFlowAccountingMigrationIfNeeded();
-                needsSave = true;
+                ElectricityRecords = ownElec;
             }
-
-            int continuityVersion = root.TryGetProperty("FlowHistoryContinuityVersion", out var continuityVersionProp) &&
-                continuityVersionProp.TryGetInt32(out var parsedContinuityVersion) ? parsedContinuityVersion : 0;
-            if (continuityVersion < FlowHistoryContinuityVersion)
+            else if (ElectricityRecords.Count > 0)
             {
-                _flowContinuityMigrationBackupRequired = true;
-                ReconcileFlowContinuity(FlowRecords);
-                foreach (var records in _archivedFlowRecords.Values)
-                    ReconcileFlowContinuity(records);
-                needsSave = true;
-            }
-            int electricityContinuityVersion = root.TryGetProperty("ElectricityHistoryContinuityVersion", out var electricityContinuityVersionProp) &&
-                electricityContinuityVersionProp.TryGetInt32(out var parsedElectricityContinuityVersion)
-                    ? parsedElectricityContinuityVersion
-                    : 0;
-            if (electricityContinuityVersion < ElectricityHistoryContinuityVersion)
-            {
-                _electricityContinuityMigrationBackupRequired = true;
-                ReconcileElectricityContinuity(ElectricityRecords);
-                foreach (var records in _archivedElectricityRecords.Values)
-                    ReconcileElectricityContinuity(records);
-                needsSave = true;
-            }
-            if (needsSave) Save();
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[CampusHistoryManager] Load failed: {ex.Message}");
-            _historyBackupRequired = !TryBackupUnreadableHistory();
-        }
-    }
-
-    private bool SwitchElectricityDormLocked(string targetDormKey)
-    {
-        if (string.Equals(_activeElectricityDormKey, targetDormKey, StringComparison.Ordinal))
-            return false;
-
-        if (!string.IsNullOrEmpty(_activeElectricityDormKey))
-            _archivedElectricityRecords[_activeElectricityDormKey] = ElectricityRecords.ToList();
-
-        if (_archivedElectricityRecords.Remove(targetDormKey, out var targetRecords))
-            ElectricityRecords = targetRecords ?? new();
-        else
-            ElectricityRecords = new();
-
-        _activeElectricityDormKey = targetDormKey;
-        return true;
-    }
-
-    private static string CreateElectricityDormKey(SettingsManager settings) => JsonSerializer.Serialize(new[]
-    {
-        settings.DormCampus ?? "宣城校区",
-        settings.DormBuilding ?? string.Empty,
-        settings.DormRoom ?? string.Empty,
-        settings.DormEndNumber ?? "11"
-    });
-
-    private static string CreateFlowAccountKey(string? username)
-    {
-        var normalizedUsername = username?.Trim().ToUpperInvariant();
-        if (string.IsNullOrEmpty(normalizedUsername)) normalizedUsername = "UNCONFIGURED";
-        using var sha256 = SHA256.Create();
-        var hash = sha256.ComputeHash(Encoding.UTF8.GetBytes($"portal-username:{normalizedUsername}"));
-        return Convert.ToHexString(hash).ToLowerInvariant();
-    }
-
-    private void LoadLegacyFlowRecords(JsonElement root)
-    {
-        if (root.TryGetProperty("Flow", out var flowProp))
-            FlowRecords = JsonSerializer.Deserialize<List<FlowDailyRecord>>(flowProp.GetRawText()) ?? new();
-        else
-            FlowRecords = new();
-    }
-
-    private bool BackupHistoryBeforeFlowAccountPartitionMigration()
-    {
-        if (!File.Exists(_historyFile)) return true;
-        var backupFile = _historyFile + ".pre-flow-account-partition-v1.bak";
-        if (File.Exists(backupFile)) return true;
-        try
-        {
-            File.Copy(_historyFile, backupFile, overwrite: false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"Flow account history migration backup failed: {ex.Message}");
-            return false;
-        }
-    }
-
-    private bool BackupHistoryBeforeElectricityPartitionMigration()
-    {
-        if (!File.Exists(_historyFile)) return true;
-        var backupFile = _historyFile + ".pre-dorm-history-partition.bak";
-        if (File.Exists(backupFile)) return true;
-        try
-        {
-            File.Copy(_historyFile, backupFile, overwrite: false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"Electricity history migration backup failed: {ex.Message}");
-            return false;
-        }
-    }
-
-    private bool BackupHistoryBeforeFlowMigration()
-    {
-        if (!File.Exists(_historyFile)) return true;
-        var backupFile = _historyFile + ".pre-traffic-scale-v2.bak";
-        if (File.Exists(backupFile)) return true;
-        try
-        {
-            File.Copy(_historyFile, backupFile, overwrite: false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"Flow history migration backup failed: {ex.Message}");
-            return false;
-        }
-    }
-
-    private bool BackupHistoryBeforeFlowContinuityMigration()
-    {
-        if (!File.Exists(_historyFile)) return true;
-        var backupFile = _historyFile + ".pre-flow-continuity-v1.bak";
-        if (File.Exists(backupFile)) return true;
-        try
-        {
-            File.Copy(_historyFile, backupFile, overwrite: false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"Flow continuity migration backup failed: {ex.Message}");
-            return false;
-        }
-    }
-
-    private bool BackupHistoryBeforeElectricityContinuityMigration()
-    {
-        if (!File.Exists(_historyFile)) return true;
-        var backupFile = _historyFile + ".pre-electricity-continuity-v1.bak";
-        if (File.Exists(backupFile)) return true;
-        try
-        {
-            File.Copy(_historyFile, backupFile, overwrite: false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"Electricity continuity migration backup failed: {ex.Message}");
-            return false;
-        }
-    }
-
-    private static bool ReconcileElectricityContinuity(List<ElectricityDailyRecord> records)
-    {
-        if (records.Count < 2) return false;
-
-        records.Sort((left, right) => string.CompareOrdinal(left.DateString, right.DateString));
-        var expanded = new List<ElectricityDailyRecord>(records.Count);
-        expanded.Add(records[0]);
-        bool modified = false;
-
-        for (int i = 1; i < records.Count; i++)
-        {
-            var previous = expanded[^1];
-            var current = records[i];
-            if (DateTime.TryParseExact(previous.DateString, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var previousDate) &&
-                DateTime.TryParseExact(current.DateString, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var currentDate))
-            {
-                int gap = (currentDate.Date - previousDate.Date).Days;
-                bool validBalances = double.IsFinite(previous.LatestBalanceRMB) &&
-                    double.IsFinite(current.StartBalanceRMB) &&
-                    double.IsFinite(current.LatestBalanceRMB) &&
-                    previous.LatestBalanceRMB >= current.LatestBalanceRMB &&
-                    Math.Abs(current.StartBalanceRMB - previous.LatestBalanceRMB) <= 0.001;
-                bool hasRechargeEvidence = previous.RemainingKWh is double previousRemainingKWh &&
-                    current.RemainingKWh is double currentRemainingKWh &&
-                    double.IsFinite(previousRemainingKWh) &&
-                    double.IsFinite(currentRemainingKWh) &&
-                    currentRemainingKWh > previousRemainingKWh + 0.05;
-
-                if (gap > 1 && gap <= 30 && validBalances && !hasRechargeEvidence &&
-                    previous.LatestBalanceRMB - current.LatestBalanceRMB > 0.001)
-                {
-                    var dailyCost = (previous.LatestBalanceRMB - current.LatestBalanceRMB) / gap;
-                    for (int step = 1; step < gap; step++)
-                    {
-                        var startBalance = previous.LatestBalanceRMB - dailyCost * (step - 1);
-                        var endBalance = previous.LatestBalanceRMB - dailyCost * step;
-                        double? remainingKWh = null;
-                        if (previous.RemainingKWh is double previousKWh &&
-                            current.RemainingKWh is double currentKWh &&
-                            double.IsFinite(previousKWh) && double.IsFinite(currentKWh) &&
-                            previousKWh >= currentKWh)
-                        {
-                            var dailyKWh = (previousKWh - currentKWh) / gap;
-                            remainingKWh = Math.Max(0.0, previousKWh - dailyKWh * step);
-                        }
-
-                        expanded.Add(new ElectricityDailyRecord
-                        {
-                            DateString = previousDate.AddDays(step).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                            StartBalanceRMB = startBalance,
-                            LatestBalanceRMB = endBalance,
-                            RemainingKWh = remainingKWh,
-                            LastUpdated = current.LastUpdated
-                        });
-                    }
-
-                    current.StartBalanceRMB = previous.LatestBalanceRMB - dailyCost * (gap - 1);
-                    modified = true;
-                }
-            }
-
-            expanded.Add(current);
-        }
-
-        if (modified)
-        {
-            records.Clear();
-            records.AddRange(expanded);
-        }
-        return modified;
-    }
-
-    private static bool ReconcileFlowContinuity(List<FlowDailyRecord> records)
-    {
-        if (records.Count < 2) return false;
-
-        records.Sort((left, right) => string.CompareOrdinal(left.DateString, right.DateString));
-        var expanded = new List<FlowDailyRecord>(records.Count);
-        expanded.Add(records[0]);
-        bool modified = false;
-
-        for (int i = 1; i < records.Count; i++)
-        {
-            var previous = expanded[^1];
-            var current = records[i];
-            if (DateTime.TryParseExact(previous.DateString, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var previousDate) &&
-                DateTime.TryParseExact(current.DateString, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var currentDate) &&
-                previousDate.Year == currentDate.Year && previousDate.Month == currentDate.Month &&
-                current.LatestUsedMB >= previous.LatestUsedMB)
-            {
-                int gap = (currentDate.Date - previousDate.Date).Days;
-                if (gap > 1 && gap <= 30)
-                {
-                    double targetEndOfPreviousDay;
-                    if (current.StartUsedMB > previous.LatestUsedMB + 0.01 &&
-                        current.StartUsedMB <= current.LatestUsedMB)
-                    {
-                        targetEndOfPreviousDay = current.StartUsedMB;
-                    }
-                    else
-                    {
-                        var stepMB = (current.LatestUsedMB - previous.LatestUsedMB) / gap;
-                        targetEndOfPreviousDay = previous.LatestUsedMB + stepMB * (gap - 1);
-                    }
-
-                    var offlineDailyMB = Math.Max(0.0,
-                        (targetEndOfPreviousDay - previous.LatestUsedMB) / (gap - 1));
-                    for (int step = 1; step < gap; step++)
-                    {
-                        var missingDate = previousDate.AddDays(step).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                        var startMB = previous.LatestUsedMB + offlineDailyMB * (step - 1);
-                        var endMB = previous.LatestUsedMB + offlineDailyMB * step;
-                        expanded.Add(new FlowDailyRecord
-                        {
-                            DateString = missingDate,
-                            StartUsedMB = startMB,
-                            LatestUsedMB = endMB,
-                            BalanceRMB = previous.BalanceRMB,
-                            LastUpdated = current.LastUpdated
-                        });
-                    }
-
-                    current.StartUsedMB = targetEndOfPreviousDay;
-                    modified = true;
-                }
-                else if (gap == 1 && Math.Abs(current.StartUsedMB - previous.LatestUsedMB) > 0.01)
-                {
-                    current.StartUsedMB = previous.LatestUsedMB;
-                    modified = true;
-                }
-            }
-
-            expanded.Add(current);
-        }
-
-        if (modified)
-            ReplaceRecords(records, expanded);
-        return modified;
-    }
-
-    private static void ReplaceRecords(List<FlowDailyRecord> target, List<FlowDailyRecord> replacement)
-    {
-        target.Clear();
-        target.AddRange(replacement);
-    }
-
-    private bool CompleteFlowAccountingMigrationIfNeeded()
-    {
-        if (!_flowAccountingMigrationBackupRequired) return true;
-        if (!BackupHistoryBeforeFlowMigration()) return false;
-
-        foreach (var record in FlowRecords)
-        {
-            record.StartUsedMB *= 2.0;
-            record.LatestUsedMB *= 2.0;
-        }
-        foreach (var records in _archivedFlowRecords.Values)
-        {
-            foreach (var record in records)
-            {
-                record.StartUsedMB *= 2.0;
-                record.LatestUsedMB *= 2.0;
+                _electricityByDorm[_activeDormKey] = ElectricityRecords;
             }
         }
-
-        _flowAccountingMigrationBackupRequired = false;
-        return true;
-    }
-
-    private bool TryBackupUnreadableHistory()
-    {
-        if (!File.Exists(_historyFile)) return true;
-
-        var backupFile = _historyFile + $".load-failure-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}.bak";
-        try
-        {
-            File.Copy(_historyFile, backupFile, overwrite: false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[CampusHistoryManager] Could not preserve unreadable history: {ex.Message}");
-            return false;
-        }
+        catch { }
     }
 }
 
@@ -1259,6 +748,28 @@ public static class NotificationHelper
             }
         });
     }
+
+    /// <summary>
+    /// 关键状态提示（自动重连等）：走自绘右下角浮窗。
+    /// 托盘气球提示会被“通知和操作”关闭、专注助手、资源管理器重启等系统设置静默吞掉，
+    /// 且程序拿不到失败回调；自绘浮窗不依赖通知权限，用户一定能看到。
+    /// 浮窗异常时退回气球提示。
+    /// </summary>
+    public static void SendToast(string title, string body)
+    {
+        AppEvents.InvokeOnUI(() =>
+        {
+            try
+            {
+                ToastWindow.Show(title, body);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[NotificationHelper] Toast failed: {ex.Message}");
+                try { TrayMenuController.Shared.ShowNotification(title, body); } catch { }
+            }
+        });
+    }
 }
 
 #endregion
@@ -1278,7 +789,9 @@ public sealed class PortalAuthService
             UseCookies = true,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
         };
-        _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+        // 网关是本机 HTTP（172.18.3.3），正常响应在百毫秒级；
+        // 超时设短一点，断网时能更快判定“离线”并触发重连，而不是干等 8 秒。
+        _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(3) };
     }
 
     public async Task<(bool Online, string Username, string Ip, double FlowMB, double Fee, int TimeMin)> CheckStatusAsync()
@@ -1287,29 +800,71 @@ public sealed class PortalAuthService
         {
             var resBytes = await _client.GetByteArrayAsync("http://172.18.3.3/");
             var res = DecodeHtml(resBytes);
-            if (res.Contains("Dr.COMWebLoginID_1.htm") || res.Contains("DispTFM") || res.Contains("v4ip") || res.Contains("ss5"))
+            LastGatewayReachable = !string.IsNullOrEmpty(res);
+            if (string.IsNullOrEmpty(res))
             {
-                var uid = ExtractVar("uid", res) ?? "校园网用户";
-                var v4ip = ExtractVar("v4ip", res) ?? "";
-                double.TryParse(ExtractVar("flow", res), NumberStyles.Float, CultureInfo.InvariantCulture, out double flowKB);
-                double.TryParse(ExtractVar("fee", res), NumberStyles.Float, CultureInfo.InvariantCulture, out double feeRaw);
-                int.TryParse(ExtractVar("time", res), out int timeSec);
-
-                double feeYuan = feeRaw >= 0 ? feeRaw / 10000.0 : 0;
-                return (true, uid, v4ip, flowKB / 1024.0, feeYuan, timeSec / 60);
+                return (false, "", "", 0, 0, 0);
             }
+
+            if (res.Contains("Dr.COMWebLoginID_1.htm") || res.Contains("DispTFM"))
+            {
+                // 已认证首页只有部分网关会带 uid，缺失时保留兜底称呼，但不参与学号比对
+                var uidOnline = ExtractVar("uid", res) ?? "校园网用户";
+                return BuildOnlineStatus(res, uidOnline);
+            }
+
+            if (res.Contains("Dr.COMWebLoginID_0.htm") || res.Contains("DDDDD"))
+            {
+                // 认证登录页：明确未认证
+                return (false, "", "", 0, 0, 0);
+            }
+
+            // 其他形态：按 uid 是否出现判断登录态（与 macOS 端一致）
+            var uid = ExtractVar("uid", res);
+            if (!string.IsNullOrWhiteSpace(uid))
+            {
+                return BuildOnlineStatus(res, uid!.Trim());
+            }
+
             return (false, "", "", 0, 0, 0);
         }
         catch
         {
+            LastGatewayReachable = false;
             return (false, "", "", 0, 0, 0);
         }
+    }
+
+    /// <summary>
+    /// 上一次探测是否能连上校园网网关（172.18.3.3）。
+    /// 用它区分“在校园网内但未认证”（可自动重连）与“根本不在校园网/断网”（重试没意义且要等超时）。
+    /// </summary>
+    public bool LastGatewayReachable { get; private set; }
+
+    private static (bool Online, string Username, string Ip, double FlowMB, double Fee, int TimeMin) BuildOnlineStatus(string res, string uid)
+    {
+        var v4ip = ExtractVar("v4ip", res) ?? "";
+        double.TryParse(ExtractVar("flow", res), NumberStyles.Float, CultureInfo.InvariantCulture, out double flowKB);
+        double.TryParse(ExtractVar("fee", res), NumberStyles.Float, CultureInfo.InvariantCulture, out double feeRaw);
+        int.TryParse(ExtractVar("time", res), out int timeSec);
+
+        double feeYuan = feeRaw >= 0 ? feeRaw / 10000.0 : 0;
+        return (true, uid, v4ip, flowKB / 1024.0, feeYuan, timeSec / 60);
     }
 
     public async Task<(bool Success, string Message)> LoginAsync(string username, string password)
     {
         try
         {
+            // 先自检：若本机已在线且学号严格匹配，直接判定成功，避免重复提交认证请求
+            var current = await CheckStatusAsync();
+            if (current.Online &&
+                !string.IsNullOrWhiteSpace(current.Username) &&
+                string.Equals(current.Username.Trim(), username.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return (true, $"当前设备已认证在线（学号: {current.Username}），网络通畅！");
+            }
+
             var pid = "2";
             var calg = "12345678";
             var tmpchar = $"{pid}{password}{calg}";
@@ -1341,10 +896,7 @@ public sealed class PortalAuthService
             }
 
             var status = await CheckStatusAsync();
-            if (status.Online && string.Equals(status.Username, username, StringComparison.Ordinal))
-                return (true, "当前设备已使用该账号在线");
-            if (status.Online)
-                return (false, $"当前设备已以账号 {status.Username} 在线，未确认 {username} 登录成功");
+            if (status.Online) return (true, "校园网认证成功");
             return (false, "认证未通过");
         }
         catch (Exception ex)
@@ -1362,40 +914,20 @@ public sealed class PortalAuthService
         catch { }
     }
 
-    public void Login(
-        string? username,
-        string? password,
-        Action<bool, string>? callback = null,
-        long? expectedAccountGeneration = null)
+    public void Login(string? username, string? password, Action<bool, string>? callback = null)
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        var u = username ?? string.Empty;
-        var p = password ?? string.Empty;
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-        {
-            if (string.IsNullOrEmpty(u)) u = SettingsManager.Shared.PortalUsername;
-            if (string.IsNullOrEmpty(p)) p = SettingsManager.Shared.PortalPassword;
-        })) return;
+        var u = !string.IsNullOrEmpty(username) ? username : SettingsManager.Shared.PortalUsername;
+        var p = !string.IsNullOrEmpty(password) ? password : SettingsManager.Shared.PortalPassword;
         if (string.IsNullOrEmpty(u) || string.IsNullOrEmpty(p))
         {
-            AppEvents.InvokeOnUI(() =>
-            {
-                if (AccountSessionManager.IsGenerationCurrent(accountGeneration))
-                    callback?.Invoke(false, "未配置校园网认证账号或密码");
-            });
+            callback?.Invoke(false, "未配置校园网认证账号或密码");
             return;
         }
 
         Task.Run(async () =>
         {
-            if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return;
             var (ok, msg) = await LoginAsync(u, p);
-            if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return;
-            AppEvents.InvokeOnUI(() =>
-            {
-                if (AccountSessionManager.IsGenerationCurrent(accountGeneration))
-                    callback?.Invoke(ok, msg);
-            });
+            AppEvents.InvokeOnUI(() => callback?.Invoke(ok, msg));
         });
     }
 
@@ -1438,20 +970,68 @@ public sealed class CampusNetworkClient
     private Timer? _syncTimer;
     private readonly HttpClient _client;
     private readonly HttpClient _selfServiceClient;
-    private readonly object _accountStateLock = new();
-    private readonly object _selfServiceLoginLock = new();
-    private readonly AsyncLocal<long?> _fetchGenerationContext = new();
-    private long _fetchGeneration;
-    private long _onlineDevicesGeneration;
-    private long _selfServiceLoginSequence;
-    private long _selfServiceLoginOwner;
-    private int _lastPortalFlowMonthKey;
+    private int _isFetchingSelfService = 0;
+    private readonly object _generationLock = new();
+    private int _generation;
+    private int _activeFetchGeneration;
+    private int _isFetching = 0;
+
+    /// <summary>
+    /// 心跳（在线状态检测）间隔；与用户设置的“数据刷新频率”解耦。
+    /// 网关探测是本机 HTTP 请求（172.18.3.3），几乎不产生外网流量，所以可以压到十几秒级，
+    /// 只为了尽快发现“会话被网关踢掉”这种不会有物理网络事件的情况。
+    /// </summary>
+    private const int HeartbeatOnlineSeconds = 15;
+    /// <summary>掉线且在校园网内：首次快速重试间隔（连续失败会指数退避，最长 60 秒）。</summary>
+    private const int HeartbeatOfflineSeconds = 5;
+    /// <summary>自动重连连续失败时的退避上限，避免狂刷认证接口把账号打进风控。</summary>
+    private const int HeartbeatReconnectMaxSeconds = 60;
+
+    /// <summary>自服务仪表盘（流量/余额/设备）上次拉取时间，按 RefreshInterval 节流。</summary>
+    private DateTime _lastDashboardPoll = DateTime.MinValue;
+    /// <summary>手动注销时刻：网关会话异步拆除，6 秒内读到的“仍在线”视为过渡态。</summary>
+    private DateTime _manualLogoutAt = DateTime.MinValue;
+    private bool _wasOffline;
+
+    // —— 即时触发源（对齐 macOS 的 NWPathMonitor + 唤醒监听）——
+    private readonly object _netChangeLock = new();
+    private DateTime _lastNetChangeAt = DateTime.MinValue;
+    private bool _networkHooksInstalled;
+    /// <summary>自动重连连续失败次数，用于心跳退避。</summary>
+    private int _consecutiveReconnectFailures;
+    /// <summary>启动/网络刚恢复时的快速补探次数（网关一时不可达可能只是网卡还在关联）。</summary>
+    private int _fastProbeRetries;
+    private const int FastProbeMaxRetries = 3;
+    private const int FastProbeDelayMs = 2500;
+    /// <summary>首次判定掉线的时刻：用来过滤“探测抖动”，避免一次断网弹出好几条恢复提示。</summary>
+    private DateTime _offlineSince = DateTime.MinValue;
+    /// <summary>
+    /// 上一次“网关确认在线”的时刻。掉线通常发生在两次心跳之间，
+    /// 所以要衡量“这次真的断了多久”，必须用「本次恢复时间 - 上次确认在线时间」，
+    /// 不能用单轮探测耗时：掉线检测和自动重连挤在同一次心跳里时，那只有 1~2 秒，
+    /// 会被抖动过滤误判成抖动而吞掉通知（手动注销网关后重连无提示就是这么来的）。
+    /// </summary>
+    private DateTime _lastOnlineConfirmedAt = DateTime.MinValue;
+    /// <summary>上一次弹“已自动重连”的时间，20 秒内不重复打扰。</summary>
+    private DateTime _lastRecoveryNotifyAt = DateTime.MinValue;
+    /// <summary>
+    /// 本次掉线是否属于“网关可达但会话没了”（被踢下线 / 在别处注销）：
+    /// 这类掉线是确凿的会话问题，恢复必须告知用户，不能当 Wi-Fi 抖动过滤掉。
+    /// </summary>
+    private bool _offlineWasSessionKick;
+
+    /// <summary>
+    /// 当前界面上「已用/可用流量」所属的月份键（yyyyMM）。跨月时门户计数器归零，
+    /// 需要先把界面清成占位符再填新值，否则月初会短暂显示上个月的整月用量。
+    /// </summary>
+    private int _lastFlowSampleMonthKey = CourseCalendarHelper.BeijingNow.Year * 100 + CourseCalendarHelper.BeijingNow.Month;
 
     private CampusNetworkClient()
     {
         var handler = new HttpClientHandler
         {
             UseCookies = true,
+            ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
         };
         _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
@@ -1459,354 +1039,547 @@ public sealed class CampusNetworkClient
         var selfHandler = new HttpClientHandler
         {
             UseCookies = false,
+            ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
         };
         _selfServiceClient = new HttpClient(selfHandler) { Timeout = TimeSpan.FromSeconds(10) };
+
+        // 浮窗诊断：把“是否真的弹出来了”写进 network.log，
+        // 以后排查“通知没提示”就能区分「没发」和「发了但被系统吞掉」
+        ToastWindow.Log = NetLog;
     }
 
     public void StartMonitoring()
     {
         _syncTimer?.Dispose();
+        _lastDashboardPoll = DateTime.MinValue;
+        _wasOffline = false;
+        _consecutiveReconnectFailures = 0;
+        _fastProbeRetries = 0;
+        _lastOnlineConfirmedAt = DateTime.MinValue;
+        _offlineSince = DateTime.MinValue;
+        InstallNetworkHooks();
+
+        NetLog($"心跳启动：在线 {HeartbeatOnlineSeconds}s / 离线 {HeartbeatOfflineSeconds}s（失败退避至 {HeartbeatReconnectMaxSeconds}s），" +
+               $"数据刷新 {SettingsManager.Shared.RefreshInterval:F0}s，自动登录 {SettingsManager.Shared.AutoLoginPortal}，" +
+               $"凭据 {(string.IsNullOrEmpty(SettingsManager.Shared.PortalPassword) ? "缺失" : "已保存")}");
+
+        // 打开应用立刻探一次：若已在校园网但未认证，这一步就会完成重连。
         FetchData();
-        var intervalMs = (int)(Math.Max(30, SettingsManager.Shared.RefreshInterval) * 1000);
+
+        var intervalMs = HeartbeatIntervalMs();
         _syncTimer = new Timer(_ => FetchData(), null, intervalMs, intervalMs);
     }
 
-    public void ClearAccountScopedData()
+    /// <summary>
+    /// 注册系统级网络事件。macOS 端靠 NWPathMonitor 做到“Wi-Fi 一断/一上就反应”，
+    /// Windows 对应的是 NetworkChange（地址/可用性变化）与 SystemEvents.PowerModeChanged（休眠唤醒）。
+    /// 装上以后就不必再靠定时器“猜”网络状态，掉线/恢复都是事件驱动。
+    /// </summary>
+    private void InstallNetworkHooks()
     {
-        lock (_accountStateLock)
+        if (_networkHooksInstalled) return;
+        try
         {
-            _fetchGeneration++;
-            _onlineDevicesGeneration++;
-            LatestData = new CampusNetworkData();
-            _lastPortalFlowMonthKey = 0;
+            NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+            NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+            Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            _networkHooksInstalled = true;
+            NetLog("已启用网络状态监听（网络可用性 / IP 地址变化 / 系统唤醒）");
         }
-        lock (_selfServiceLoginLock)
+        catch (Exception ex)
         {
-            _selfServiceLoginOwner = 0;
+            NetLog($"网络状态监听注册失败（不影响定时心跳）：{ex.Message}");
         }
-        AppEvents.InvokeOnUI(AppEvents.RaiseNetworkDataUpdated);
     }
 
-    public bool TrySetSessionCookie(string cookie, long expectedAccountGeneration)
+    private void RemoveNetworkHooks()
     {
-        return TryUpdateForAccount(expectedAccountGeneration, () =>
+        if (!_networkHooksInstalled) return;
+        try { NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged; } catch { }
+        try { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; } catch { }
+        try { Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
+        _networkHooksInstalled = false;
+    }
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (e.IsAvailable)
         {
-            SettingsManager.Shared.SessionCookie = cookie;
-            SettingsManager.Shared.Save();
+            // Wi-Fi 重新关联：立刻探测 + 自动认证，不再等下一个心跳周期
+            RequestImmediateCheck("网络已连接", forceDashboard: true);
+        }
+        else
+        {
+            // 物理断网：秒级把状态置为离线，别让 UI 继续显示“在线”
+            MarkOfflineInstantly("网络连接已断开");
+        }
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        // 换 Wi-Fi、DHCP 续租、从有线切无线都会触发，且常常连发多次 → 内部做合并
+        if (!NetworkInterface.GetIsNetworkAvailable())
+        {
+            MarkOfflineInstantly("网络连接已断开");
+            return;
+        }
+        RequestImmediateCheck("网络地址发生变化");
+    }
+
+    private void OnPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode != Microsoft.Win32.PowerModes.Resume) return;
+        // 睡眠唤醒后网卡要重新关联，稍等一下再探（与 macOS 的 1.2s 延迟一致）
+        RequestImmediateCheck("系统从睡眠唤醒", delayMs: 1200, forceDashboard: true);
+    }
+
+    /// <summary>
+    /// 请求立即做一次心跳+自动重连。
+    /// 地址变化事件在 DHCP 续租/漫游时会连续触发（实测每 2 秒一次），
+    /// 所以按状态取不同的合并窗口：已掉线时 2 秒（追求尽快恢复），在线时 8 秒（只是防漫游漏判）。
+    /// 只有“网络可用性恢复/系统唤醒”这种真·恢复点才强制刷新自服务仪表盘，
+    /// 否则每次地址变化都去拉 TLS 仪表盘，纯属浪费流量。
+    /// </summary>
+    private void RequestImmediateCheck(string trigger, int delayMs = 0, bool forceDashboard = false)
+    {
+        // 在线 3 秒 / 离线 2 秒：网关是内网 HTTP（3 秒超时），探测成本极低，
+        // 这样 Wi-Fi 掉了能在几秒内判定离线并开始重连，而不是等 15 秒心跳。
+        var windowMs = LatestData.IsLoggedIn ? 3000 : 2000;
+        lock (_netChangeLock)
+        {
+            var now = DateTime.UtcNow;
+            if ((now - _lastNetChangeAt).TotalMilliseconds < windowMs) return;
+            _lastNetChangeAt = now;
+        }
+
+        NetLog($"网络事件触发检测：{trigger}（{(delayMs > 0 ? $"{delayMs}ms 后" : "立即")}）");
+        _fastProbeRetries = 0;
+        Task.Run(async () =>
+        {
+            try
+            {
+                if (delayMs > 0) await Task.Delay(delayMs);
+                if (forceDashboard) _lastDashboardPoll = DateTime.MinValue;
+                FetchData();
+            }
+            catch { }
         });
     }
 
-    private bool IsCurrentAccount(long accountGeneration)
+    /// <summary>物理断网时立即反映到 UI（macOS 的 markOfflineInstantly 等价物）。</summary>
+    private void MarkOfflineInstantly(string reason)
     {
-        if (!AccountSessionManager.IsGenerationCurrent(accountGeneration)) return false;
-        var expectedFetchGeneration = _fetchGenerationContext.Value;
-        if (!expectedFetchGeneration.HasValue) return true;
-
-        lock (_accountStateLock)
-        {
-            return expectedFetchGeneration.Value == _fetchGeneration;
-        }
+        var wasOnline = LatestData.IsLoggedIn;
+        _wasOffline = true;
+        // 物理断网（Wi-Fi 掉了/漫游）：不是会话被踢，恢复时按 3 秒抖动阈值判断
+        _offlineWasSessionKick = false;
+        if (_offlineSince == DateTime.MinValue) _offlineSince = DateTime.Now;
+        _consecutiveReconnectFailures = 0;
+        LatestData.IsLoggedIn = false;
+        LatestData.ErrorMessage = IsManualLogout ? "已手动注销校园网" : reason;
+        LatestData.LastUpdated = CourseCalendarHelper.BeijingNow;
+        if (wasOnline) NetLog($"网络断开：{reason}");
+        RescheduleHeartbeat();
+        AppEvents.RaiseNetworkDataUpdated();
     }
 
-    private bool TryUpdateForAccount(long accountGeneration, Action update)
+    /// <summary>网络状态诊断日志：只在状态变化/重连动作时写，便于排查“掉线是否自动上线”。</summary>
+    private static void NetLog(string message)
     {
-        lock (_accountStateLock)
+        try
         {
-            var expectedFetchGeneration = _fetchGenerationContext.Value;
-            if (expectedFetchGeneration.HasValue && expectedFetchGeneration.Value != _fetchGeneration)
-                return false;
-            return AccountSessionManager.TryRunForGeneration(accountGeneration, update);
-        }
-    }
-
-    private bool TryBeginOnlineDevicesRequest(long accountGeneration, out long requestGeneration)
-    {
-        lock (_accountStateLock)
-        {
-            var expectedFetchGeneration = _fetchGenerationContext.Value;
-            if (expectedFetchGeneration.HasValue && expectedFetchGeneration.Value != _fetchGeneration)
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HFUTCampusNet");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "network.log");
+            var fi = new FileInfo(path);
+            if (fi.Exists && fi.Length > 512 * 1024)
             {
-                requestGeneration = 0;
-                return false;
+                var lines = File.ReadAllLines(path);
+                File.WriteAllLines(path, lines.Skip(lines.Length / 2), Encoding.UTF8);
             }
-
-            bool accountIsCurrent = false;
-            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () => accountIsCurrent = true) ||
-                !accountIsCurrent)
-            {
-                requestGeneration = 0;
-                return false;
-            }
-
-            requestGeneration = ++_onlineDevicesGeneration;
-            return true;
+            File.AppendAllText(path, $"{CourseCalendarHelper.BeijingNow:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}", Encoding.UTF8);
         }
+        catch { }
     }
 
-    private bool IsCurrentOnlineDevicesRequest(long accountGeneration, long requestGeneration)
+    /// <summary>
+    /// 心跳间隔：只用于“网关是否还在线 / 是否需要自动重连”，必须是秒级反应。
+    /// 用户设置里的“数据刷新频率”（30s~600s）以前被直接当作心跳，
+    /// 设成 5 分钟时掉线后要等 5 分钟才会重连，这就是“下线不自动上线”的根因。
+    /// </summary>
+    private int HeartbeatIntervalMs()
     {
-        lock (_accountStateLock)
-        {
-            var expectedFetchGeneration = _fetchGenerationContext.Value;
-            if (requestGeneration != _onlineDevicesGeneration ||
-                (expectedFetchGeneration.HasValue && expectedFetchGeneration.Value != _fetchGeneration))
-                return false;
+        if (LatestData.IsLoggedIn) return HeartbeatOnlineSeconds * 1000;
 
-            bool accountIsCurrent = false;
-            return AccountSessionManager.TryRunForGeneration(accountGeneration, () => accountIsCurrent = true) &&
-                accountIsCurrent;
+        // 在校园网内但已掉线：5 秒起快速重试；连续失败则退避（5→10→20→40→60 秒），
+        // 避免密码错误时每 5 秒就提交一次认证，把账号打进风控。
+        if (PortalAuthService.Shared.LastGatewayReachable)
+        {
+            var n = Math.Min(_consecutiveReconnectFailures, 4);
+            var sec = Math.Min(HeartbeatOfflineSeconds << n, HeartbeatReconnectMaxSeconds);
+            return sec * 1000;
         }
+
+        // 根本连不上网关（校外/未关联 Wi-Fi）：退回 30 秒，别每次空等 3 秒超时；
+        // 真回到校园网时，网络事件会立刻把我们唤醒。
+        return 30 * 1000;
     }
 
-    private bool TryUpdateOnlineDevicesForRequest(
-        long accountGeneration,
-        long requestGeneration,
-        string expectedCookie,
-        Action update)
+    private void RescheduleHeartbeat()
     {
-        lock (_accountStateLock)
+        var timer = _syncTimer;
+        if (timer == null) return;
+        try
         {
-            var expectedFetchGeneration = _fetchGenerationContext.Value;
-            if (requestGeneration != _onlineDevicesGeneration ||
-                (expectedFetchGeneration.HasValue && expectedFetchGeneration.Value != _fetchGeneration))
-                return false;
-
-            bool updated = false;
-            bool accountIsCurrent = AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            {
-                if (!string.Equals(SettingsManager.Shared.SessionCookie?.Trim(), expectedCookie, StringComparison.Ordinal))
-                    return;
-
-                update();
-                updated = true;
-            });
-            return accountIsCurrent && updated;
+            var ms = HeartbeatIntervalMs();
+            timer.Change(ms, ms);
         }
+        catch (ObjectDisposedException) { }
     }
 
-    private long BeginFetchRequest()
+    /// <summary>自服务数据按“数据刷新频率”节流，心跳不受影响。</summary>
+    private bool ShouldPollDashboard()
     {
-        lock (_accountStateLock)
-        {
-            return ++_fetchGeneration;
-        }
+        var poll = TimeSpan.FromSeconds(Math.Max(30, SettingsManager.Shared.RefreshInterval));
+        if (DateTime.UtcNow - _lastDashboardPoll < poll) return false;
+        _lastDashboardPoll = DateTime.UtcNow;
+        return true;
     }
 
     public void FetchData()
     {
-        var accountGeneration = AccountSessionManager.Generation;
-        var fetchGeneration = BeginFetchRequest();
-        var requestTime = CourseCalendarHelper.BeijingNow;
-        var requestMonthKey = requestTime.Year * 100 + requestTime.Month;
         Task.Run(async () =>
         {
-            _fetchGenerationContext.Value = fetchGeneration;
+            // 心跳（在线 15 秒 / 离线 5 秒）与手动刷新可能重叠，串行化避免并发写 LatestData
+            if (Interlocked.Exchange(ref _isFetching, 1) == 1) return;
+
+            int generation = CurrentGeneration();
+            _activeFetchGeneration = generation;
+            // 这一轮开始时是否仍处于“刚才掉线”的状态：如果是，说明是网络刚恢复后的首轮探测，
+            // 要把自服务仪表盘（流量/余额）一起刷新，否则界面会短暂显示 -- M
+            bool wasOfflineAtStart = _wasOffline;
             try
             {
                 var (online, uid, ip, flowMB, fee, timeMin) = await PortalAuthService.Shared.CheckStatusAsync();
-                if (!IsCurrentAccount(accountGeneration)) return;
                 if (online)
                 {
-                    double actualFlowMB = flowMB * 2.0;
-                    var observedAt = requestTime;
-                    bool requestMonthStillCurrent = false;
-                    if (!TryUpdateForAccount(accountGeneration, () =>
+                    // 手动注销后的 6 秒内，网关会话可能尚未异步拆除完成，
+                    // 此时读到的“在线”是过渡态，不能覆盖“已手动注销”的意图
+                    if (IsManualLogout)
                     {
-                        LatestData.IsLoggedIn = true;
-                        var beijingNow = CourseCalendarHelper.BeijingNow;
-                        var currentMonthKey = beijingNow.Year * 100 + beijingNow.Month;
-                        observedAt = beijingNow;
-                        requestMonthStillCurrent = requestMonthKey == currentMonthKey;
-                        if (requestMonthStillCurrent && _lastPortalFlowMonthKey != requestMonthKey)
+                        if (DateTime.Now - _manualLogoutAt < TimeSpan.FromSeconds(6))
                         {
-                            LatestData.UsedFlow = "-- M";
-                            LatestData.AvailableFlow = "-- M";
-                            _lastPortalFlowMonthKey = requestMonthKey;
+                            LatestData.IsLoggedIn = false;
+                            LatestData.ErrorMessage = "已手动注销校园网";
+                            return;
                         }
-                        if (flowMB > 0 && requestMonthStillCurrent)
-                        {
-                            var curMB = LatestData.UsedMB ?? 0.0;
-                            if (curMB == 0 || actualFlowMB >= curMB)
-                            {
-                                LatestData.UsedFlow = actualFlowMB >= 1024 ? $"{actualFlowMB / 1024.0:F2} G" : $"{actualFlowMB:F0} M";
-                            }
-                        }
-                        // 网关在部分网络状态下会返回 0；不要用它覆盖自服务里的真实余额，
-                        // 也不要在自服务同步前把占位值替换成误导性的 0.00 元。
-                        if (fee > 0 &&
-                            (string.IsNullOrWhiteSpace(LatestData.Balance) || LatestData.Balance == "-- 元"))
-                        {
-                            LatestData.Balance = $"{fee:F2} 元";
-                        }
-                        if (flowMB > 0)
-                        {
-                            LatestData.AvailableFlow = $"{Math.Max(0, 200.0 * 1024.0 - actualFlowMB):F0} M";
-                        }
-                        LatestData.LastUpdated = DateTime.Now;
-                        LatestData.ErrorMessage = null;
+                        IsManualLogout = false;
+                    }
 
-                        if (flowMB > 0 && requestMonthStillCurrent)
+                    LatestData.IsLoggedIn = true;
+                    var portalNow = CourseCalendarHelper.BeijingNow;
+                    if (flowMB > 0)
+                    {
+                        // 跨月时网关计数器归零，若不先清屏，「flowMB 变小就不覆盖」的
+                        // 单调保护会让界面一直挂着上个月的整月用量。
+                        EnsureFlowMonthCurrent(portalNow, "网关");
+                        var curMB = LatestData.UsedMB ?? 0.0;
+                        if (curMB == 0 || flowMB >= curMB)
                         {
-                            var balanceRMB = fee > 0
-                                ? fee
-                                : CampusNetworkData.ParseBalanceRMB(LatestData.Balance);
-                            CampusHistoryManager.Shared.RecordFlow(actualFlowMB, balanceRMB, observedAt);
+                            LatestData.UsedFlow = flowMB >= 1024 ? $"{flowMB / 1024.0:F2} G" : $"{flowMB:F0} M";
                         }
-                    })) return;
+                    }
+                    // 网关在部分网络状态下会返回 0；不要用它覆盖自服务里的真实余额，
+                    // 也不要在自服务同步前把占位值替换成误导性的 0.00 元。
+                    if (fee > 0 &&
+                        (string.IsNullOrWhiteSpace(LatestData.Balance) || LatestData.Balance == "-- 元"))
+                    {
+                        LatestData.Balance = $"{fee:F2} 元";
+                    }
+                    if (flowMB > 0)
+                    {
+                        LatestData.AvailableFlow = $"{Math.Max(0, 200.0 * 1024.0 - flowMB):F0} M";
+                    }
+                    LatestData.LastUpdated = portalNow;
+                    LatestData.ErrorMessage = null;
+                    _consecutiveReconnectFailures = 0;
+                    _fastProbeRetries = 0;
+
+                    if (flowMB > 0)
+                    {
+                        SafeRecordFlow(flowMB);
+                    }
 
                     // 在线状态也要定期刷新自服务仪表盘。以前这里仅更新网关数据，
                     // 导致自服务的月流量与余额在在线时一直停留在旧值。
+                    // 但自服务是有成本的 TLS 请求，按用户设置的“数据刷新频率”节流，
+                    // 心跳（在线 15 秒）只查网关轻量首页。
+                    bool pollDashboard = wasOfflineAtStart || ShouldPollDashboard();
                     bool dashboardRefreshed = false;
-                    bool hasSelfServiceAuth = false;
-                    if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
+                    bool hasSelfServiceAuth =
+                        !string.IsNullOrWhiteSpace(SettingsManager.Shared.SessionCookie) ||
+                        (!string.IsNullOrWhiteSpace(SettingsManager.Shared.PortalUsername) &&
+                         !string.IsNullOrWhiteSpace(SettingsManager.Shared.PortalPassword));
+                    if (hasSelfServiceAuth && pollDashboard)
                     {
-                        hasSelfServiceAuth =
-                            !string.IsNullOrWhiteSpace(SettingsManager.Shared.SessionCookie) ||
-                            (!string.IsNullOrWhiteSpace(SettingsManager.Shared.PortalUsername) &&
-                             !string.IsNullOrWhiteSpace(SettingsManager.Shared.PortalPassword));
-                    })) return;
-                    if (hasSelfServiceAuth)
-                    {
-                        try { dashboardRefreshed = await FetchDashboardDataAsync(accountGeneration); } catch { }
+                        try { dashboardRefreshed = await FetchDashboardDataAsync(); } catch { }
                     }
-                    if (!IsCurrentAccount(accountGeneration)) return;
 
                     // 成功解析仪表盘时 ApplyParsedDashboardHTML 已会刷新设备列表；
                     // 解析失败但会话仍有效时，仍单独更新在线设备。
-                    string? sessionCookie = null;
-                    if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                        sessionCookie = SettingsManager.Shared.SessionCookie)) return;
-                    if (!dashboardRefreshed && !string.IsNullOrWhiteSpace(sessionCookie))
+                    if (!dashboardRefreshed && pollDashboard && !string.IsNullOrWhiteSpace(SettingsManager.Shared.SessionCookie))
                     {
-                        try { await FetchOnlineDevicesAsync(accountGeneration); } catch { }
+                        try { await FetchOnlineDevicesAsync(); } catch { }
                     }
                 }
                 else
                 {
-                    // 若开启了自动登录网关，尝试自动认证
-                    string portalUsername = string.Empty;
-                    string portalPassword = string.Empty;
-                    bool autoLoginPortal = false;
-                    if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
+                    // 明确置为离线，否则掉线后 IsLoggedIn 会残留 true，
+                    // 心跳会按“在线 15 秒”跑，也不会触发重连通知
+                    bool firstOffline = !_wasOffline;
+                    // 立刻标记掉线：自动重连往往在同一次心跳内完成，
+                    // 若等到 finally 才置位，"恢复在线"的提示就永远触发不了（用户看不到重连通知）。
+                    _wasOffline = true;
+                    if (firstOffline)
                     {
-                        portalUsername = SettingsManager.Shared.PortalUsername;
-                        portalPassword = SettingsManager.Shared.PortalPassword;
-                        autoLoginPortal = SettingsManager.Shared.AutoLoginPortal;
-                    })) return;
-                    if (autoLoginPortal && !string.IsNullOrEmpty(portalUsername))
+                        // 网关本身可达却没认证 → 会话被踢/在别处注销，不是网络抖动
+                        _offlineWasSessionKick = PortalAuthService.Shared.LastGatewayReachable;
+                    }
+                    if (_offlineSince == DateTime.MinValue) _offlineSince = DateTime.Now;
+                    LatestData.IsLoggedIn = false;
+                    if (firstOffline)
                     {
-                        var (ok, _) = await PortalAuthService.Shared.LoginAsync(
-                            portalUsername,
-                            portalPassword);
-                        if (!IsCurrentAccount(accountGeneration)) return;
-                        if (ok)
+                        NetLog($"检测到掉线：网关可达={PortalAuthService.Shared.LastGatewayReachable}，" +
+                               $"手动注销={IsManualLogout}");
+                    }
+
+                    // 掉线自动重连：与 macOS 一致，手动注销后不再自动上线，
+                    // 其余情况只要开启自动登录、密码可用、网关可达，就立即无感重连。
+                    if (!IsManualLogout &&
+                        PortalAuthService.Shared.LastGatewayReachable &&
+                        SettingsManager.Shared.AutoLoginPortal &&
+                        !string.IsNullOrEmpty(SettingsManager.Shared.PortalUsername) &&
+                        !string.IsNullOrEmpty(SettingsManager.Shared.PortalPassword))
+                    {
+                        if (firstOffline) NetLog("自动重连：提交 Portal 认证");
+                        var (ok, msg) = await PortalAuthService.Shared.LoginAsync(
+                            SettingsManager.Shared.PortalUsername,
+                            SettingsManager.Shared.PortalPassword);
+                        if (ok && IsCurrentGeneration(generation))
                         {
-                            FetchData();
-                            return;
+                            // 网关认证成功到真正放行有短暂延迟，稍等再复核一次
+                            await Task.Delay(600);
+                            var after = await PortalAuthService.Shared.CheckStatusAsync();
+                            if (after.Online)
+                            {
+                                LatestData.IsLoggedIn = true;
+                                LatestData.ErrorMessage = null;
+                                LatestData.LastUpdated = CourseCalendarHelper.BeijingNow;
+                                _lastDashboardPoll = DateTime.MinValue;
+                                _consecutiveReconnectFailures = 0;
+                                _fastProbeRetries = 0;
+                                NetLog("自动重连：认证成功，已恢复在线");
+                            }
+                            else
+                            {
+                                _consecutiveReconnectFailures++;
+                                if (firstOffline) NetLog("自动重连：认证返回成功但复核仍离线");
+                            }
                         }
+                        else
+                        {
+                            _consecutiveReconnectFailures++;
+                            // 第一次详细记，之后每 5 次记一次（退避后重试频率已经很低）
+                            if (firstOffline || _consecutiveReconnectFailures % 5 == 0)
+                            {
+                                NetLog($"自动重连：失败（{msg}），连续 {_consecutiveReconnectFailures} 次，" +
+                                       $"下次 {HeartbeatIntervalMs() / 1000}s 后重试");
+                            }
+                        }
+                    }
+                    else if (firstOffline && !IsManualLogout)
+                    {
+                        NetLog($"自动重连已跳过：网关可达={PortalAuthService.Shared.LastGatewayReachable}，" +
+                               $"开关={SettingsManager.Shared.AutoLoginPortal}，" +
+                               $"凭据={(string.IsNullOrEmpty(SettingsManager.Shared.PortalPassword) ? "缺失" : "已保存")}");
                     }
 
                     // 离线/校外模式下，尝试自服务抓取
+                    // 注意：自服务在校外网络也能访问，它成功不代表网关已认证，
+                    // 这里先记住网关真实状态，抓完再还原，避免把“离线”误显示成“在线”。
+                    bool gatewayOnline = LatestData.IsLoggedIn;
                     bool dashOk = false;
                     try
                     {
-                        bool hasSelfServiceAuth = false;
-                        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
+                        if (ShouldPollDashboard() &&
+                            (!string.IsNullOrEmpty(SettingsManager.Shared.SessionCookie) ||
+                             (!string.IsNullOrEmpty(SettingsManager.Shared.PortalUsername) && !string.IsNullOrEmpty(SettingsManager.Shared.PortalPassword))))
                         {
-                            hasSelfServiceAuth = !string.IsNullOrEmpty(SettingsManager.Shared.SessionCookie) ||
-                                (!string.IsNullOrEmpty(SettingsManager.Shared.PortalUsername) &&
-                                 !string.IsNullOrEmpty(SettingsManager.Shared.PortalPassword));
-                        })) return;
-                        if (hasSelfServiceAuth)
-                        {
-                            dashOk = await FetchDashboardDataAsync(accountGeneration);
+                            dashOk = await FetchDashboardDataAsync();
                         }
                     }
                     catch { }
-                    if (!IsCurrentAccount(accountGeneration)) return;
+
+                    if (!gatewayOnline)
+                    {
+                        LatestData.IsLoggedIn = false;
+                    }
 
                     if (!dashOk)
                     {
                         // Fallback 慧新易校
                         try
                         {
-                            var hxObservedAt = CourseCalendarHelper.BeijingNow;
-                            var (hxFlow, hxBalance) = await ElectricityService.Shared.FetchSchoolNetInfoFromHuiXinAsync(
-                                accountGeneration);
-                            if (!IsCurrentAccount(accountGeneration)) return;
-                            var hxRequestMonth = hxObservedAt.Year * 100 + hxObservedAt.Month;
-                            var hxResponseAt = CourseCalendarHelper.BeijingNow;
-                            var hxResponseMonthStillCurrent = hxRequestMonth == hxResponseAt.Year * 100 + hxResponseAt.Month;
-                            if (!string.IsNullOrEmpty(hxFlow) || !string.IsNullOrEmpty(hxBalance))
+                            var (hxFlowRaw, hxBalance) = await ElectricityService.Shared.FetchSchoolNetInfoFromHuiXinAsync();
+                            if (!string.IsNullOrEmpty(hxFlowRaw) || !string.IsNullOrEmpty(hxBalance))
                             {
-                                var actualHxFlow = hxResponseMonthStillCurrent
-                                    ? CampusNetworkData.ActualTrafficFlow(hxFlow) ?? hxFlow
-                                    : null;
-                                if (!TryUpdateForAccount(accountGeneration, () =>
+                                // 惠新返回的同样是计费计数器，统一换算成实际流量
+                                var hxFlow = CampusNetworkData.ActualTrafficFlow(hxFlowRaw) ?? hxFlowRaw;
+                                var hxNow = CourseCalendarHelper.BeijingNow;
+                                EnsureFlowMonthCurrent(hxNow, "慧新易校");
+                                LatestData.IsLoggedIn = false;
+                                if (!string.IsNullOrEmpty(hxFlow) &&
+                                    (string.IsNullOrWhiteSpace(LatestData.UsedFlow) || LatestData.UsedFlow == "-- M"))
                                 {
-                                    LatestData.IsLoggedIn = false;
-                                    if (hxResponseMonthStillCurrent && _lastPortalFlowMonthKey != hxRequestMonth)
-                                    {
-                                        LatestData.UsedFlow = "-- M";
-                                        LatestData.AvailableFlow = "-- M";
-                                        _lastPortalFlowMonthKey = hxRequestMonth;
-                                    }
-                                    if (hxResponseMonthStillCurrent && !string.IsNullOrEmpty(hxFlow) &&
-                                        (string.IsNullOrWhiteSpace(LatestData.UsedFlow) || LatestData.UsedFlow == "-- M"))
-                                    {
-                                        LatestData.UsedFlow = actualHxFlow ?? hxFlow;
-                                    }
-                                    if (!string.IsNullOrEmpty(hxBalance) &&
-                                        (string.IsNullOrWhiteSpace(LatestData.Balance) || LatestData.Balance == "-- 元"))
-                                    {
-                                        LatestData.Balance = hxBalance;
-                                    }
-                                    LatestData.ErrorMessage = "未处于校园网Wi-Fi (已同步慧新易校数据)";
-                                    LatestData.LastUpdated = DateTime.Now;
+                                    LatestData.UsedFlow = hxFlow;
+                                }
+                                if (!string.IsNullOrEmpty(hxBalance) &&
+                                    (string.IsNullOrWhiteSpace(LatestData.Balance) || LatestData.Balance == "-- 元"))
+                                {
+                                    LatestData.Balance = hxBalance;
+                                }
+                                LatestData.ErrorMessage = "未处于校园网Wi-Fi (已同步慧新易校数据)";
+                                LatestData.LastUpdated = hxNow;
 
-                                    if (!string.IsNullOrEmpty(actualHxFlow))
+                                if (!string.IsNullOrEmpty(hxFlow))
+                                {
+                                    var cleanMB = Regex.Match(hxFlow, @"[0-9]+(?:\.[0-9]+)?");
+                                    if (cleanMB.Success && double.TryParse(cleanMB.Value, NumberStyles.Any, CultureInfo.InvariantCulture, out double parsedMB))
                                     {
-                                        var cleanMB = Regex.Match(actualHxFlow, @"[0-9]+(?:\.[0-9]+)?");
-                                        if (cleanMB.Success && double.TryParse(cleanMB.Value, NumberStyles.Any, CultureInfo.InvariantCulture, out double parsedMB))
-                                        {
-                                            if (actualHxFlow.Contains("G", StringComparison.OrdinalIgnoreCase)) parsedMB *= 1024.0;
-                                            CampusHistoryManager.Shared.RecordFlow(
-                                                parsedMB,
-                                                CampusNetworkData.ParseBalanceRMB(LatestData.Balance),
-                                                hxObservedAt);
-                                        }
+                                        SafeRecordFlow(parsedMB);
                                     }
-                                })) return;
+                                }
                             }
                             else
                             {
-                                TryUpdateForAccount(accountGeneration, () =>
-                                {
-                                    LatestData.IsLoggedIn = false;
-                                    LatestData.ErrorMessage = "未登录校园网";
-                                });
+                                LatestData.IsLoggedIn = false;
+                                LatestData.ErrorMessage = "未登录校园网";
                             }
                         }
                         catch
                         {
-                            TryUpdateForAccount(accountGeneration, () =>
-                            {
-                                LatestData.IsLoggedIn = false;
-                                LatestData.ErrorMessage = "未登录校园网";
-                            });
+                            LatestData.IsLoggedIn = false;
+                            LatestData.ErrorMessage = "未登录校园网";
                         }
                     }
                 }
             }
             catch (Exception ex)
             {
-                TryUpdateForAccount(accountGeneration, () => LatestData.ErrorMessage = ex.Message);
+                LatestData.ErrorMessage = ex.Message;
             }
             finally
             {
-                if (IsCurrentAccount(accountGeneration))
-                    AppEvents.RaiseNetworkDataUpdated();
+                Interlocked.Exchange(ref _isFetching, 0);
+
+                bool onlineNow = LatestData.IsLoggedIn;
+                // 本轮之前最后一次确认在线的时刻：用它衡量“真实掉线时长”。
+                // 云端掉线往往发生在两次心跳之间，单轮探测耗时只有 1~2 秒，
+                // 拿它做抖动过滤会把“掉线→自动重连”秒级完成的提示全部吞掉。
+                var lastConfirmedAt = _lastOnlineConfirmedAt;
+                if (onlineNow) _lastOnlineConfirmedAt = DateTime.Now;
+
+                if (onlineNow && _wasOffline)
+                {
+                    // 掉线后自动重连成功：给一次桌面反馈（与 macOS 的横幅一致）
+                    _wasOffline = false;
+                    LastAutoReconnectAt = DateTime.Now;
+
+                    // 刚恢复时自服务数据可能还没拉回来（占位 -- M / -- 元），
+                    // 这种占位值不要写进通知和日志，否则提示看起来像出错了
+                    static string? Real(string? text) =>
+                        string.IsNullOrWhiteSpace(text) || text.StartsWith("--", StringComparison.Ordinal) ? null : text;
+                    var flowText = Real(LatestData.UsedFlow);
+                    var balanceText = Real(LatestData.Balance);
+                    var detail = string.Join(" · ", new[]
+                    {
+                        flowText == null ? null : $"已用 {flowText}",
+                        balanceText == null ? null : $"余额 {balanceText}"
+                    }.Where(x => x != null));
+
+                    NetLog($"恢复在线{(detail.Length > 0 ? "：" + detail : "")}");
+
+                    // 真实掉线时长：上次确认在线 → 本次恢复。
+                    // 本次运行还从未确认在线（刚启动就从离线恢复）时退回掉线时刻。
+                    var offlineFor = lastConfirmedAt != DateTime.MinValue
+                        ? DateTime.Now - lastConfirmedAt
+                        : (_offlineSince == DateTime.MinValue ? TimeSpan.Zero : DateTime.Now - _offlineSince);
+                    var sinceLastNotify = _lastRecoveryNotifyAt == DateTime.MinValue
+                        ? TimeSpan.MaxValue
+                        : DateTime.Now - _lastRecoveryNotifyAt;
+                    var sessionKick = _offlineWasSessionKick;
+                    _offlineSince = DateTime.MinValue;
+                    _offlineWasSessionKick = false;
+
+                    // 抖动过滤：只有真正掉线超过 3 秒才弹，避免 Wi-Fi 反复抖动连弹好几条。
+                    // 例外：会话被踢（网关可达却没认证，如手动注销/他处踢下线）属确凿掉线，
+                    // 恢复必须告知；这种情况去抖窗口也从 20 秒缩到 5 秒。
+                    var minOffline = sessionKick ? TimeSpan.Zero : TimeSpan.FromSeconds(3);
+                    var minGap = sessionKick ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(20);
+                    if (offlineFor >= minOffline && sinceLastNotify >= minGap)
+                    {
+                        _lastRecoveryNotifyAt = DateTime.Now;
+                        var reason = sessionKick ? "会话已失效，已自动重新认证" : "设备重新认证成功";
+                        try
+                        {
+                            // 自绘浮窗：不依赖系统通知权限，避免“日志说发了、用户却什么都没看到”
+                            NotificationHelper.SendToast(
+                                "合工大校园网已自动重连",
+                                detail.Length > 0 ? $"{reason} · {detail}" : reason);
+                            NetLog($"已发起恢复通知（离线 {offlineFor.TotalSeconds:F0}s{(sessionKick ? "，会话被踢" : "")}）");
+                        }
+                        catch (Exception ex)
+                        {
+                            NetLog($"恢复通知发送失败：{ex.Message}");
+                        }
+                    }
+                    else
+                    {
+                        var sinceText = sinceLastNotify == TimeSpan.MaxValue ? "首次" : $"{sinceLastNotify.TotalSeconds:F0}s";
+                        NetLog($"恢复提示已合并（离线 {(offlineFor == TimeSpan.Zero ? "<1" : offlineFor.TotalSeconds.ToString("F0"))}s，" +
+                               $"距上次提示 {sinceText}{(sessionKick ? "，会话被踢" : "")}）");
+                    }
+                }
+                else if (!onlineNow)
+                {
+                    _wasOffline = true;
+                }
+
+                // 启动/网络刚恢复时网卡可能还在关联，网关一时不可达属正常。
+                // 以前要等满一个心跳周期（30 秒）才会再探；这里 2.5 秒后补探，最多 3 次。
+                if (!onlineNow &&
+                    !PortalAuthService.Shared.LastGatewayReachable &&
+                    _fastProbeRetries < FastProbeMaxRetries)
+                {
+                    _fastProbeRetries++;
+                    var attempt = _fastProbeRetries;
+                    NetLog($"网关暂时不可达，{FastProbeDelayMs}ms 后补探（第 {attempt}/{FastProbeMaxRetries} 次）");
+                    Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await Task.Delay(FastProbeDelayMs);
+                            FetchData();
+                        }
+                        catch { }
+                    });
+                }
+
+                // 在线/离线切换后立刻调整心跳节奏：离线 5 秒起快速重试（失败退避），在线 15 秒
+                RescheduleHeartbeat();
+                AppEvents.RaiseNetworkDataUpdated();
             }
         });
     }
@@ -1817,53 +1590,34 @@ public sealed class CampusNetworkClient
     /// </summary>
     public void FetchOnlineDevices(Action<bool, string>? callback = null)
     {
-        var accountGeneration = AccountSessionManager.Generation;
         Task.Run(async () =>
         {
             try
             {
-                var result = await FetchOnlineDevicesAsync(accountGeneration);
-                if (IsCurrentAccount(accountGeneration))
-                    callback?.Invoke(result.Success, result.Message);
+                var result = await FetchOnlineDevicesAsync();
+                callback?.Invoke(result.Success, result.Message);
             }
             catch (Exception ex)
             {
-                if (IsCurrentAccount(accountGeneration))
-                    callback?.Invoke(false, ex.Message);
+                callback?.Invoke(false, ex.Message);
             }
         });
     }
 
-    public async Task<(bool Success, string Message, List<OnlineDeviceSession> Devices)> FetchOnlineDevicesAsync(
-        long? expectedAccountGeneration = null)
+    public async Task<(bool Success, string Message, List<OnlineDeviceSession> Devices)> FetchOnlineDevicesAsync()
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
         try
         {
-            if (!IsCurrentAccount(accountGeneration)) return (false, "账号已切换", new());
-            if (!TryBeginOnlineDevicesRequest(accountGeneration, out var requestGeneration))
-                return (false, "设备列表请求已过期", new());
-            string? cookie = null;
-            string? username = null;
-            string? password = null;
-            if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            {
-                cookie = SettingsManager.Shared.SessionCookie?.Trim();
-                username = SettingsManager.Shared.PortalUsername;
-                password = SettingsManager.Shared.PortalPassword;
-            })) return (false, "账号已切换", new());
+            var cookie = SettingsManager.Shared.SessionCookie?.Trim();
             if (string.IsNullOrEmpty(cookie))
             {
-                if (!string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(password))
+                if (!string.IsNullOrEmpty(SettingsManager.Shared.PortalUsername) &&
+                    !string.IsNullOrEmpty(SettingsManager.Shared.PortalPassword))
                 {
-                    var (loginOk, _) = await SilentLoginSelfServiceAndFetchAsync(accountGeneration);
-                    if (!IsCurrentOnlineDevicesRequest(accountGeneration, requestGeneration))
-                        return (false, "设备列表请求已过期", new());
+                    var (loginOk, _) = await SilentLoginSelfServiceAndFetchAsync();
                     if (loginOk)
                     {
-                        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                            cookie = SettingsManager.Shared.SessionCookie?.Trim()))
-                            return (false, "账号已切换", new());
+                        cookie = SettingsManager.Shared.SessionCookie?.Trim();
                     }
                 }
             }
@@ -1880,103 +1634,78 @@ public sealed class CampusNetworkClient
             req.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
 
             using var resp = await _selfServiceClient.SendAsync(req);
-            if (!IsCurrentOnlineDevicesRequest(accountGeneration, requestGeneration))
-                return (false, "设备列表请求已过期", new());
-            if ((int)resp.StatusCode == 301 || (int)resp.StatusCode == 302 ||
-                resp.StatusCode == HttpStatusCode.Unauthorized || resp.StatusCode == HttpStatusCode.Forbidden)
+            if ((int)resp.StatusCode == 301 || (int)resp.StatusCode == 302)
             {
-                bool cookieCleared = TryUpdateOnlineDevicesForRequest(accountGeneration, requestGeneration, cookie, () =>
-                {
-                    SettingsManager.Shared.SessionCookie = null;
-                    SettingsManager.Shared.Save();
-                });
-                if (!cookieCleared) return (false, "设备列表请求已过期", new());
+                SettingsManager.Shared.SessionCookie = null;
+                SettingsManager.Shared.Save();
                 return (false, "自服务会话已失效", new());
             }
-            if (!resp.IsSuccessStatusCode)
-                return (false, $"设备列表请求失败 (HTTP {(int)resp.StatusCode})", new());
 
             var text = await resp.Content.ReadAsStringAsync();
-            if (!IsCurrentOnlineDevicesRequest(accountGeneration, requestGeneration))
-                return (false, "设备列表请求已过期", new());
-            var responsePath = resp.RequestMessage?.RequestUri?.AbsolutePath ?? string.Empty;
-            bool isLoginPage = text.Contains("欢迎登录用户自助服务系统", StringComparison.Ordinal) ||
-                responsePath.Contains("/Self/login", StringComparison.OrdinalIgnoreCase);
-            if (isLoginPage)
+            if (string.IsNullOrWhiteSpace(text) || text.Contains("欢迎登录用户自助服务系统") || text.TrimStart().StartsWith("<"))
             {
-                bool cookieCleared = TryUpdateOnlineDevicesForRequest(accountGeneration, requestGeneration, cookie, () =>
-                {
-                    SettingsManager.Shared.SessionCookie = null;
-                    SettingsManager.Shared.Save();
-                });
-                if (!cookieCleared) return (false, "设备列表请求已过期", new());
+                SettingsManager.Shared.SessionCookie = null;
+                SettingsManager.Shared.Save();
                 return (false, "自服务会话已失效", new());
             }
-            if (string.IsNullOrWhiteSpace(text))
-                return (false, "设备列表响应为空", new());
 
             var list = new List<OnlineDeviceSession>();
             using (var doc = JsonDocument.Parse(text))
             {
-                if (doc.RootElement.ValueKind != JsonValueKind.Array)
-                    return (false, "设备列表响应格式无效", new());
-
-                foreach (var item in doc.RootElement.EnumerateArray())
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
-                    var sid = item.TryGetProperty("sessionId", out var sidProp) ? sidProp.GetString() ?? "" : "";
-                    if (string.IsNullOrEmpty(sid)) continue;
-
-                    var ip = item.TryGetProperty("ip", out var ipProp) ? ipProp.GetString() ?? "--" : "--";
-                    var mac = item.TryGetProperty("mac", out var macProp) ? macProp.GetString() ?? "" : "";
-                    var loginTime = item.TryGetProperty("loginTime", out var ltProp) ? ltProp.GetString() ?? "--" : "--";
-
-                    int useTimeSec = 0;
-                    if (item.TryGetProperty("useTime", out var utProp))
+                    foreach (var item in doc.RootElement.EnumerateArray())
                     {
-                        if (utProp.ValueKind == JsonValueKind.Number) useTimeSec = utProp.GetInt32();
-                        else if (int.TryParse(utProp.GetString(), out int utVal)) useTimeSec = utVal;
+                        var sid = item.TryGetProperty("sessionId", out var sidProp) ? sidProp.GetString() ?? "" : "";
+                        if (string.IsNullOrEmpty(sid)) continue;
+
+                        var ip = item.TryGetProperty("ip", out var ipProp) ? ipProp.GetString() ?? "--" : "--";
+                        var mac = item.TryGetProperty("mac", out var macProp) ? macProp.GetString() ?? "" : "";
+                        var loginTime = item.TryGetProperty("loginTime", out var ltProp) ? ltProp.GetString() ?? "--" : "--";
+
+                        int useTimeSec = 0;
+                        if (item.TryGetProperty("useTime", out var utProp))
+                        {
+                            if (utProp.ValueKind == JsonValueKind.Number) useTimeSec = utProp.GetInt32();
+                            else if (int.TryParse(utProp.GetString(), out int utVal)) useTimeSec = utVal;
+                        }
+                        int useMinutes = Math.Max(0, (int)Math.Round(useTimeSec / 60.0));
+
+                        double downKB = 0, upKB = 0;
+                        if (item.TryGetProperty("downFlow", out var dfProp))
+                        {
+                            if (dfProp.ValueKind == JsonValueKind.Number) downKB = dfProp.GetDouble();
+                            else if (double.TryParse(dfProp.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out double dfVal)) downKB = dfVal;
+                        }
+                        if (item.TryGetProperty("upFlow", out var ufProp))
+                        {
+                            if (ufProp.ValueKind == JsonValueKind.Number) upKB = ufProp.GetDouble();
+                            else if (double.TryParse(ufProp.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out double ufVal)) upKB = ufVal;
+                        }
+                        double usedMB = (downKB + upKB) / 1024.0;
+
+                        var termType = item.TryGetProperty("terminalType", out var ttProp) ? ttProp.GetString() ?? "在线终端" : "在线终端";
+                        if (termType.StartsWith("#")) termType = termType[1..];
+                        if (string.IsNullOrWhiteSpace(termType)) termType = "在线终端";
+
+                        var hostName = item.TryGetProperty("hostName", out var hnProp) ? hnProp.GetString() ?? "" : "";
+
+                        list.Add(new OnlineDeviceSession
+                        {
+                            SessionId = sid,
+                            Ip = ip,
+                            Mac = mac,
+                            LoginTime = loginTime,
+                            UseMinutes = useMinutes,
+                            UsedFlowMB = usedMB,
+                            TerminalType = termType,
+                            HostName = hostName
+                        });
                     }
-                    int useMinutes = Math.Max(0, (int)Math.Round(useTimeSec / 60.0));
-
-                    double downKB = 0, upKB = 0;
-                    if (item.TryGetProperty("downFlow", out var dfProp))
-                    {
-                        if (dfProp.ValueKind == JsonValueKind.Number) downKB = dfProp.GetDouble();
-                        else if (double.TryParse(dfProp.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out double dfVal)) downKB = dfVal;
-                    }
-                    if (item.TryGetProperty("upFlow", out var ufProp))
-                    {
-                        if (ufProp.ValueKind == JsonValueKind.Number) upKB = ufProp.GetDouble();
-                        else if (double.TryParse(ufProp.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out double ufVal)) upKB = ufVal;
-                    }
-                    double usedMB = (downKB + upKB) / 1024.0;
-
-                    var termType = item.TryGetProperty("terminalType", out var ttProp) ? ttProp.GetString() ?? "在线终端" : "在线终端";
-                    if (termType.StartsWith("#")) termType = termType[1..];
-                    if (string.IsNullOrWhiteSpace(termType)) termType = "在线终端";
-
-                    var hostName = item.TryGetProperty("hostName", out var hnProp) ? hnProp.GetString() ?? "" : "";
-
-                    list.Add(new OnlineDeviceSession
-                    {
-                        SessionId = sid,
-                        Ip = ip,
-                        Mac = mac,
-                        LoginTime = loginTime,
-                        UseMinutes = useMinutes,
-                        UsedFlowMB = usedMB,
-                        TerminalType = termType,
-                        HostName = hostName
-                    });
                 }
             }
 
-            if (!TryUpdateOnlineDevicesForRequest(
-                accountGeneration,
-                requestGeneration,
-                cookie,
-                () => LatestData.OnlineDevices = list))
-                return (false, "设备列表请求已过期", new());
+            LatestData.OnlineDevices = list;
             AppEvents.RaiseNetworkDataUpdated();
             return (true, $"已获取 {list.Count} 台在线终端设备", list);
         }
@@ -1989,31 +1718,19 @@ public sealed class CampusNetworkClient
     /// <summary>
     /// 静默后台登录校园网自服务系统 (xywzz.hfut.edu.cn:8443) 并抓取流量
     /// </summary>
-    public async Task<(bool Success, string Message)> SilentLoginSelfServiceAndFetchAsync(
-        long? expectedAccountGeneration = null,
-        DateTime? observedAt = null)
+    public async Task<(bool Success, string Message)> SilentLoginSelfServiceAndFetchAsync(DateTime? observedAt = null)
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        var sampleTime = observedAt ?? CourseCalendarHelper.BeijingNow;
-        string? username = null;
-        string? password = null;
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-        {
-            username = SettingsManager.Shared.PortalUsername?.Trim();
-            password = SettingsManager.Shared.PortalPassword?.Trim();
-        })) return (false, "账号已切换");
+        var requestAt = observedAt ?? CourseCalendarHelper.BeijingNow;
+        var username = SettingsManager.Shared.PortalUsername?.Trim();
+        var password = SettingsManager.Shared.PortalPassword?.Trim();
         if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password))
         {
             return (false, "请先在偏好设置中配置学号与密码");
         }
 
-        long loginRequestId;
-        lock (_selfServiceLoginLock)
+        if (Interlocked.CompareExchange(ref _isFetchingSelfService, 1, 0) != 0)
         {
-            if (_selfServiceLoginOwner != 0)
-                return (false, "正在进行自服务认证中...");
-            loginRequestId = ++_selfServiceLoginSequence;
-            _selfServiceLoginOwner = loginRequestId;
+            return (false, "正在进行自服务认证中...");
         }
 
         try
@@ -2022,9 +1739,7 @@ public sealed class CampusNetworkClient
             using var step1Req = new HttpRequestMessage(HttpMethod.Get, "https://xywzz.hfut.edu.cn:8443/Self/login/?302=LI");
             step1Req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
             using var step1Resp = await _selfServiceClient.SendAsync(step1Req);
-            if (!IsCurrentAccount(accountGeneration)) return (false, "账号已切换");
             var step1Html = await step1Resp.Content.ReadAsStringAsync();
-            if (!IsCurrentAccount(accountGeneration)) return (false, "账号已切换");
 
             string? sid = null;
             if (step1Resp.Headers.TryGetValues("Set-Cookie", out var setCookies))
@@ -2058,7 +1773,6 @@ public sealed class CampusNetworkClient
             step2Req.Headers.TryAddWithoutValidation("Referer", "https://xywzz.hfut.edu.cn:8443/Self/login/?302=LI");
             step2Req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
             using var step2Resp = await _selfServiceClient.SendAsync(step2Req);
-            if (!IsCurrentAccount(accountGeneration)) return (false, "账号已切换");
 
             // Step 3: POST verify
             using var md5 = MD5.Create();
@@ -2073,9 +1787,7 @@ public sealed class CampusNetworkClient
             step3Req.Content = new StringContent(formBody, Encoding.UTF8, "application/x-www-form-urlencoded");
 
             using var step3Resp = await _selfServiceClient.SendAsync(step3Req);
-            if (!IsCurrentAccount(accountGeneration)) return (false, "账号已切换");
             var step3Html = await step3Resp.Content.ReadAsStringAsync();
-            if (!IsCurrentAccount(accountGeneration)) return (false, "账号已切换");
 
             string finalSid = sid;
             if (step3Resp.Headers.TryGetValues("Set-Cookie", out var verifyCookies))
@@ -2087,15 +1799,12 @@ public sealed class CampusNetworkClient
                 }
             }
 
-            if (!TryUpdateForAccount(accountGeneration, () =>
-            {
-                SettingsManager.Shared.SessionCookie = $"JSESSIONID={finalSid}";
-                SettingsManager.Shared.Save();
-            })) return (false, "账号已切换");
+            SettingsManager.Shared.SessionCookie = $"JSESSIONID={finalSid}";
+            SettingsManager.Shared.Save();
 
             if (step3Html.Contains("可用流量") || step3Html.Contains("已用流量"))
             {
-                ApplyParsedDashboardHTML(step3Html, accountGeneration, sampleTime);
+                ApplyParsedDashboardHTML(step3Html, requestAt);
                 return (true, "自服务系统登录成功");
             }
 
@@ -2107,29 +1816,21 @@ public sealed class CampusNetworkClient
         }
         finally
         {
-            lock (_selfServiceLoginLock)
-            {
-                if (_selfServiceLoginOwner == loginRequestId)
-                    _selfServiceLoginOwner = 0;
-            }
+            Interlocked.Exchange(ref _isFetchingSelfService, 0);
         }
     }
 
     /// <summary>
     /// 抓取自服务仪表盘流量与余额页面（单向拉取，绝不循环递归）
     /// </summary>
-    public async Task<bool> FetchDashboardDataAsync(long? expectedAccountGeneration = null)
+    public async Task<bool> FetchDashboardDataAsync()
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        var sampleTime = CourseCalendarHelper.BeijingNow;
-        if (!IsCurrentAccount(accountGeneration)) return false;
-        string? cookie = null;
-        if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-            cookie = SettingsManager.Shared.SessionCookie?.Trim())) return false;
+        var requestAt = CourseCalendarHelper.BeijingNow;
+        var cookie = SettingsManager.Shared.SessionCookie?.Trim();
         if (string.IsNullOrEmpty(cookie))
         {
-            var (ok, _) = await SilentLoginSelfServiceAndFetchAsync(accountGeneration, sampleTime);
-            return IsCurrentAccount(accountGeneration) && ok;
+            var (ok, _) = await SilentLoginSelfServiceAndFetchAsync();
+            return ok;
         }
 
         try
@@ -2141,32 +1842,24 @@ public sealed class CampusNetworkClient
             req.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
 
             using var resp = await _selfServiceClient.SendAsync(req);
-            if (!IsCurrentAccount(accountGeneration)) return false;
             if ((int)resp.StatusCode == 301 || (int)resp.StatusCode == 302)
             {
-                if (!TryUpdateForAccount(accountGeneration, () =>
-                {
-                    SettingsManager.Shared.SessionCookie = null;
-                    SettingsManager.Shared.Save();
-                })) return false;
-                var (ok, _) = await SilentLoginSelfServiceAndFetchAsync(accountGeneration, sampleTime);
-                return IsCurrentAccount(accountGeneration) && ok;
+                SettingsManager.Shared.SessionCookie = null;
+                SettingsManager.Shared.Save();
+                var (ok, _) = await SilentLoginSelfServiceAndFetchAsync();
+                return ok;
             }
 
             var html = await resp.Content.ReadAsStringAsync();
-            if (!IsCurrentAccount(accountGeneration)) return false;
             if (html.Contains("欢迎登录用户自助服务系统") && !html.Contains("已用流量"))
             {
-                if (!TryUpdateForAccount(accountGeneration, () =>
-                {
-                    SettingsManager.Shared.SessionCookie = null;
-                    SettingsManager.Shared.Save();
-                })) return false;
-                var (ok, _) = await SilentLoginSelfServiceAndFetchAsync(accountGeneration, sampleTime);
-                return IsCurrentAccount(accountGeneration) && ok;
+                SettingsManager.Shared.SessionCookie = null;
+                SettingsManager.Shared.Save();
+                var (ok, _) = await SilentLoginSelfServiceAndFetchAsync();
+                return ok;
             }
 
-            return ApplyParsedDashboardHTML(html, accountGeneration, sampleTime);
+            return ApplyParsedDashboardHTML(html, requestAt);
         }
         catch
         {
@@ -2179,18 +1872,11 @@ public sealed class CampusNetworkClient
     /// </summary>
     public void KickDevice(OnlineDeviceSession session, Action<bool, string> callback)
     {
-        var accountGeneration = AccountSessionManager.Generation;
         Task.Run(async () =>
         {
             try
             {
-                string? cookie = null;
-                if (!AccountSessionManager.TryRunForGeneration(accountGeneration, () =>
-                    cookie = SettingsManager.Shared.SessionCookie?.Trim()))
-                {
-                    callback(false, "账号已切换");
-                    return;
-                }
+                var cookie = SettingsManager.Shared.SessionCookie?.Trim();
                 if (string.IsNullOrEmpty(cookie))
                 {
                     callback(false, "自服务会话未就绪，请先登录自服务系统");
@@ -2206,26 +1892,13 @@ public sealed class CampusNetworkClient
 
                 using var res = await _selfServiceClient.SendAsync(req);
                 var content = await res.Content.ReadAsStringAsync();
-                if (!IsCurrentAccount(accountGeneration))
-                {
-                    callback(false, "账号已切换");
-                    return;
-                }
                 bool ok = res.IsSuccessStatusCode && (content.Contains("success") || content.Contains("true") || content.Contains("成功"));
 
                 if (ok)
                 {
-                    if (!TryUpdateForAccount(accountGeneration, () =>
-                    {
-                        LatestData.OnlineDevices.RemoveAll(d => d.SessionId == session.SessionId);
-                        _onlineDevicesGeneration++;
-                    }))
-                    {
-                        callback(false, "账号已切换");
-                        return;
-                    }
+                    LatestData.OnlineDevices.RemoveAll(d => d.SessionId == session.SessionId);
                     AppEvents.RaiseNetworkDataUpdated();
-                    _ = Task.Run(async () => { try { await FetchOnlineDevicesAsync(accountGeneration); } catch { } });
+                    _ = Task.Run(async () => { try { await FetchOnlineDevicesAsync(); } catch { } });
                     callback(true, "设备已成功强制下线");
                 }
                 else
@@ -2244,6 +1917,7 @@ public sealed class CampusNetworkClient
     {
         _syncTimer?.Dispose();
         _syncTimer = null;
+        RemoveNetworkHooks();
     }
 
     public void KickOnlineDevice(string sessionId, Action<bool, string> callback)
@@ -2252,157 +1926,222 @@ public sealed class CampusNetworkClient
         KickDevice(session, callback);
     }
 
+    /// <summary>最近一次掉线自动重连成功的时刻（null 表示本次运行还没发生过）。</summary>
+    public DateTime? LastAutoReconnectAt { get; private set; }
+
     public bool IsManualLogout { get; set; }
-    public void ClearManualLogout() => IsManualLogout = false;
-    public void MarkManualLogout() => IsManualLogout = true;
-    public void UpdateInterval(double seconds)
+
+    public void ClearManualLogout()
     {
-        var intervalMs = (int)(Math.Max(5, seconds) * 1000);
-        _syncTimer?.Change(intervalMs, intervalMs);
+        IsManualLogout = false;
+        _manualLogoutAt = DateTime.MinValue;
+        // 用户主动点了认证/重新登录：这是手动上线，不是“自动重连”，
+        // 不参与恢复提示（否则会和“认证成功”提示重复弹两条）
+        _wasOffline = false;
+        _offlineSince = DateTime.MinValue;
+        _offlineWasSessionKick = false;
     }
 
-    public bool ApplyParsedDashboardHTML(
-        string html,
-        long? expectedAccountGeneration = null,
-        DateTime? observedAt = null)
+    public void MarkManualLogout()
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        var sampleTime = observedAt ?? CourseCalendarHelper.BeijingNow;
-        bool flowSampleIsCurrentMonth = IsFlowSampleInCurrentMonth(sampleTime);
-        var sampleMonth = CourseCalendarHelper.ToBeijingTime(sampleTime);
-        int sampleMonthKey = sampleMonth.Year * 100 + sampleMonth.Month;
+        IsManualLogout = true;
+        _manualLogoutAt = DateTime.Now;
+        // 立刻反映到界面，不等下一个心跳。
+        // 手动注销是用户主动下线的意图，不算“掉线”，
+        // 后续一旦重新在线也不该报“已自动重连”（用户自己知道下线了）。
+        LatestData.IsLoggedIn = false;
+        LatestData.ErrorMessage = "已手动注销校园网";
+        LatestData.LastUpdated = CourseCalendarHelper.BeijingNow;
+        _wasOffline = false;
+        _offlineSince = DateTime.MinValue;
+        _offlineWasSessionKick = false;
+        NetLog("手动注销：已停止自动重连，等待用户手动认证");
+        RescheduleHeartbeat();
+        AppEvents.RaiseNetworkDataUpdated();
+    }
+
+    /// <summary>
+    /// 账号切换时调用：让在途的校园网/自服务请求结果失效，
+    /// 避免上一账号的流量写入新账号的每日历史。
+    /// </summary>
+    public void CancelPendingRequests()
+    {
+        lock (_generationLock)
+        {
+            _generation++;
+        }
+    }
+
+    private int CurrentGeneration()
+    {
+        lock (_generationLock)
+        {
+            return _generation;
+        }
+    }
+
+    private bool IsCurrentGeneration(int generation)
+    {
+        lock (_generationLock)
+        {
+            return generation == _generation;
+        }
+    }
+
+    /// <summary>记录流量历史前先校验代际，迟到响应不写历史。</summary>
+    private void SafeRecordFlow(double usedMB)
+    {
+        if (!IsCurrentGeneration(_activeFetchGeneration))
+        {
+            return;
+        }
+        CampusHistoryManager.Shared.RecordFlow(usedMB);
+    }
+    public void UpdateInterval(double seconds)
+    {
+        // 用户改的是“数据刷新频率”，心跳节奏（掉线检测/自动重连）不受它影响。
+        // 重置节流基准后立刻抓一次，让设置生效可见。
+        _lastDashboardPoll = DateTime.MinValue;
+        RescheduleHeartbeat();
+        FetchData();
+    }
+
+    /// <summary>
+    /// 跨月时把界面上的流量清成占位符（门户累计计数器在月初归零），
+    /// 避免月初短暂显示上个月的整月用量。返回是否发生了跨月重置。
+    /// </summary>
+    private bool EnsureFlowMonthCurrent(DateTime now, string source)
+    {
+        var monthKey = now.Year * 100 + now.Month;
+        if (_lastFlowSampleMonthKey == monthKey) return false;
+        _lastFlowSampleMonthKey = monthKey;
+        LatestData.UsedFlow = "-- M";
+        LatestData.AvailableFlow = "-- M";
+        NetLog($"进入新的计费月份 {now:yyyy-MM}，已重置流量显示（{source}）");
+        return true;
+    }
+
+    /// <param name="observedAt">发起请求的时刻。请求与响应跨越月份时，拿回来的累计流量属于上个月，不能当作本月数据。</param>
+    public bool ApplyParsedDashboardHTML(string html, DateTime? observedAt = null)
+    {
         var parsed = ParseDashboardHTML(html);
         if (parsed == null) return false;
 
-        bool hasRealData = false;
-        if (!TryUpdateForAccount(accountGeneration, () =>
+        // 自助服务给的是计费计数器 (上行+下行)/2，界面统一换算成实际流量
+        var actualUsed = CampusNetworkData.ActualTrafficFlow(parsed.UsedFlow) ?? parsed.UsedFlow;
+        var actualAvailable = CampusNetworkData.ActualTrafficFlow(parsed.AvailableFlow) ?? parsed.AvailableFlow;
+
+        var requestAt = observedAt ?? CourseCalendarHelper.BeijingNow;
+        var responseAt = CourseCalendarHelper.BeijingNow;
+        // 请求在 23:59:59 发出、响应在 00:00:01 到达时，计数器已按新月归零，
+        // 但数值是上月的整月累计；这种响应只取余额，流量等下一轮再刷。
+        var crossMonth = requestAt.Year != responseAt.Year || requestAt.Month != responseAt.Month;
+        if (crossMonth)
         {
-            if (flowSampleIsCurrentMonth && !string.IsNullOrEmpty(parsed.UsedFlow) && parsed.UsedFlow != "-- M")
-            {
-                LatestData.UsedFlow = parsed.UsedFlow;
-                _lastPortalFlowMonthKey = sampleMonthKey;
-                hasRealData = true;
-            }
-            if (flowSampleIsCurrentMonth && !string.IsNullOrEmpty(parsed.AvailableFlow) && parsed.AvailableFlow != "-- M")
-            {
-                LatestData.AvailableFlow = parsed.AvailableFlow;
-                _lastPortalFlowMonthKey = sampleMonthKey;
-                hasRealData = true;
-            }
-            if (!string.IsNullOrEmpty(parsed.Balance) && parsed.Balance != "-- 元")
-            {
-                LatestData.Balance = parsed.Balance;
-                hasRealData = true;
-            }
-            if (!string.IsNullOrEmpty(parsed.FlowProtection) && parsed.FlowProtection != "--")
-            {
-                LatestData.FlowProtection = parsed.FlowProtection;
-            }
+            NetLog($"跨月响应已丢弃流量字段：请求 {requestAt:yyyy-MM-dd HH:mm:ss} → 响应 {responseAt:yyyy-MM-dd HH:mm:ss}");
+            actualUsed = null;
+            actualAvailable = null;
+        }
+        else
+        {
+            EnsureFlowMonthCurrent(responseAt, "仪表盘");
+        }
 
-            if (!hasRealData) return;
+        bool hasRealData = false;
+        if (!string.IsNullOrEmpty(actualUsed) && actualUsed != "-- M")
+        {
+            LatestData.UsedFlow = actualUsed;
+            hasRealData = true;
+        }
+        if (!string.IsNullOrEmpty(actualAvailable) && actualAvailable != "-- M")
+        {
+            LatestData.AvailableFlow = actualAvailable;
+            hasRealData = true;
+        }
+        if (!string.IsNullOrEmpty(parsed.Balance) && parsed.Balance != "-- 元")
+        {
+            LatestData.Balance = parsed.Balance;
+            hasRealData = true;
+        }
+        if (!string.IsNullOrEmpty(parsed.FlowProtection) && parsed.FlowProtection != "--")
+        {
+            LatestData.FlowProtection = parsed.FlowProtection;
+        }
 
-            // A newer dashboard snapshot supersedes device-list requests already in flight.
-            _onlineDevicesGeneration++;
-            LatestData.IsLoggedIn = true;
-            LatestData.LastUpdated = DateTime.Now;
-            LatestData.ErrorMessage = null;
-
-            // 记录历史流量
-            if (flowSampleIsCurrentMonth && !string.IsNullOrEmpty(parsed.UsedFlow))
-            {
-                var m = Regex.Match(parsed.UsedFlow, @"[0-9]+(?:\.[0-9]+)?");
-                if (m.Success && double.TryParse(m.Value, NumberStyles.Any, CultureInfo.InvariantCulture, out double flowVal))
-                {
-                    if (parsed.UsedFlow.Contains("G", StringComparison.OrdinalIgnoreCase)) flowVal *= 1024.0;
-                    CampusHistoryManager.Shared.RecordFlow(
-                        flowVal,
-                        CampusNetworkData.ParseBalanceRMB(LatestData.Balance),
-                        sampleTime);
-                }
-            }
-        })) return false;
         if (!hasRealData) return false;
 
+        LatestData.IsLoggedIn = true;
+        LatestData.LastUpdated = responseAt;
+        LatestData.ErrorMessage = null;
         AppEvents.RaiseNetworkDataUpdated();
 
+        // 记录历史流量（记实际流量口径）
+        if (!string.IsNullOrEmpty(actualUsed))
+        {
+            var m = Regex.Match(actualUsed, @"[0-9]+(?:\.[0-9]+)?");
+            if (m.Success && double.TryParse(m.Value, NumberStyles.Any, CultureInfo.InvariantCulture, out double flowVal))
+            {
+                if (actualUsed.Contains("G", StringComparison.OrdinalIgnoreCase)) flowVal *= 1024.0;
+                SafeRecordFlow(flowVal);
+            }
+        }
+
         // 提取在线设备
-        Task.Run(async () => { try { await FetchOnlineDevicesAsync(accountGeneration); } catch { } });
+        Task.Run(async () => { try { await FetchOnlineDevicesAsync(); } catch { } });
         return true;
     }
 
-    public bool ApplyExplicitDashboardData(
-        string? usedFlow,
-        string? availFlow,
-        string? balance,
-        string? protection,
-        long? expectedAccountGeneration = null,
-        DateTime? observedAt = null)
+    public bool ApplyExplicitDashboardData(string? usedFlow, string? availFlow, string? balance, string? protection)
     {
-        var accountGeneration = expectedAccountGeneration ?? AccountSessionManager.Generation;
-        var sampleTime = observedAt ?? CourseCalendarHelper.BeijingNow;
-        bool flowSampleIsCurrentMonth = IsFlowSampleInCurrentMonth(sampleTime);
-        var sampleMonth = CourseCalendarHelper.ToBeijingTime(sampleTime);
-        int sampleMonthKey = sampleMonth.Year * 100 + sampleMonth.Month;
-        var actualUsedFlow = CampusNetworkData.ActualTrafficFlow(usedFlow) ?? usedFlow;
-        var actualAvailableFlow = CampusNetworkData.ActualTrafficFlow(availFlow) ?? availFlow;
+        // 与 ApplyParsedDashboardHTML 同口径：计费计数器 ×2 得到实际流量
+        var actualUsed = CampusNetworkData.ActualTrafficFlow(usedFlow) ?? usedFlow;
+        var actualAvail = CampusNetworkData.ActualTrafficFlow(availFlow) ?? availFlow;
+
+        // 暖色/抓包路径拿到的也可能是跨月之前抓的页面，同样要按月归属
+        var now = CourseCalendarHelper.BeijingNow;
+        EnsureFlowMonthCurrent(now, "显式数据");
+
         bool hasRealData = false;
-        if (!TryUpdateForAccount(accountGeneration, () =>
+        if (!string.IsNullOrWhiteSpace(actualUsed) && actualUsed != "-- M")
         {
-            if (flowSampleIsCurrentMonth && !string.IsNullOrWhiteSpace(actualUsedFlow) && actualUsedFlow != "-- M")
-            {
-                LatestData.UsedFlow = actualUsedFlow;
-                _lastPortalFlowMonthKey = sampleMonthKey;
-                hasRealData = true;
-            }
-            if (flowSampleIsCurrentMonth && !string.IsNullOrWhiteSpace(actualAvailableFlow) && actualAvailableFlow != "-- M")
-            {
-                LatestData.AvailableFlow = actualAvailableFlow;
-                _lastPortalFlowMonthKey = sampleMonthKey;
-                hasRealData = true;
-            }
-            if (!string.IsNullOrWhiteSpace(balance) && balance != "-- 元")
-            {
-                LatestData.Balance = balance;
-                hasRealData = true;
-            }
-            if (!string.IsNullOrWhiteSpace(protection) && protection != "--")
-            {
-                LatestData.FlowProtection = protection;
-            }
+            LatestData.UsedFlow = actualUsed;
+            hasRealData = true;
+        }
+        if (!string.IsNullOrWhiteSpace(actualAvail) && actualAvail != "-- M")
+        {
+            LatestData.AvailableFlow = actualAvail;
+            hasRealData = true;
+        }
+        if (!string.IsNullOrWhiteSpace(balance) && balance != "-- 元")
+        {
+            LatestData.Balance = balance;
+            hasRealData = true;
+        }
+        if (!string.IsNullOrWhiteSpace(protection) && protection != "--")
+        {
+            LatestData.FlowProtection = protection;
+        }
 
-            if (!hasRealData) return;
-
-            LatestData.IsLoggedIn = true;
-            LatestData.LastUpdated = DateTime.Now;
-            LatestData.ErrorMessage = null;
-
-            if (flowSampleIsCurrentMonth && !string.IsNullOrEmpty(actualUsedFlow))
-            {
-                var m = Regex.Match(actualUsedFlow, @"[0-9]+(?:\.[0-9]+)?");
-                if (m.Success && double.TryParse(m.Value, NumberStyles.Any, CultureInfo.InvariantCulture, out double flowVal))
-                {
-                    if (actualUsedFlow.Contains("G", StringComparison.OrdinalIgnoreCase)) flowVal *= 1024.0;
-                    CampusHistoryManager.Shared.RecordFlow(
-                        flowVal,
-                        CampusNetworkData.ParseBalanceRMB(LatestData.Balance),
-                        sampleTime);
-                }
-            }
-        })) return false;
         if (!hasRealData) return false;
 
+        LatestData.IsLoggedIn = true;
+        LatestData.LastUpdated = now;
+        LatestData.ErrorMessage = null;
         AppEvents.RaiseNetworkDataUpdated();
 
-        // 提取在线设备
-        Task.Run(async () => { try { await FetchOnlineDevicesAsync(accountGeneration); } catch { } });
-        return true;
-    }
+        if (!string.IsNullOrEmpty(actualUsed))
+        {
+            var m = Regex.Match(actualUsed, @"[0-9]+(?:\.[0-9]+)?");
+            if (m.Success && double.TryParse(m.Value, NumberStyles.Any, CultureInfo.InvariantCulture, out double flowVal))
+            {
+                if (actualUsed.Contains("G", StringComparison.OrdinalIgnoreCase)) flowVal *= 1024.0;
+                SafeRecordFlow(flowVal);
+            }
+        }
 
-    private static bool IsFlowSampleInCurrentMonth(DateTime observedAt)
-    {
-        var sampleDate = CourseCalendarHelper.DateString(observedAt);
-        var currentDate = CourseCalendarHelper.DateString(CourseCalendarHelper.BeijingNow);
-        return sampleDate.StartsWith(currentDate[..7], StringComparison.Ordinal);
+        // 提取在线设备
+        Task.Run(async () => { try { await FetchOnlineDevicesAsync(); } catch { } });
+        return true;
     }
 
     public static CampusNetworkData? ParseDashboardHTML(string html)
@@ -2477,11 +2216,11 @@ public sealed class CampusNetworkClient
         {
             return new CampusNetworkData
             {
-                UsedFlow = CampusNetworkData.ActualTrafficFlow(usedFlow) ?? usedFlow ?? "-- M",
-                AvailableFlow = CampusNetworkData.ActualTrafficFlow(availFlow) ?? availFlow ?? "-- M",
+                UsedFlow = usedFlow ?? "-- M",
+                AvailableFlow = availFlow ?? "-- M",
                 FlowProtection = protection ?? "--",
                 Balance = balance ?? "-- 元",
-                LastUpdated = DateTime.Now
+                LastUpdated = CourseCalendarHelper.BeijingNow
             };
         }
 
@@ -2508,7 +2247,24 @@ public sealed class UpdateChecker
 {
     public static UpdateChecker Shared { get; } = new();
 
-    public string CurrentVersion => "2.1.0";
+    public string CurrentVersion
+    {
+        get
+        {
+            // 从程序集读取，避免 csproj 版本号与代码常量两处漂移
+            var asm = typeof(UpdateChecker).Assembly;
+            var info = asm.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(info))
+            {
+                var plus = info.IndexOf('+');   // 去掉 "2.4.0+<git sha>" 的构建后缀
+                var value = plus > 0 ? info[..plus] : info;
+                value = SemanticVersion.Normalize(value);
+                if (!string.IsNullOrWhiteSpace(value)) return value;
+            }
+            var v = asm.GetName().Version;
+            return v == null ? "0.0.0" : $"{v.Major}.{v.Minor}.{v.Build}";
+        }
+    }
 
     private readonly HttpClient _client = new() { Timeout = TimeSpan.FromSeconds(10) };
 
@@ -2519,53 +2275,268 @@ public sealed class UpdateChecker
 
     public GitHubReleaseInfo? AvailableUpdate { get; private set; }
 
+    // 与 macOS 端 UpdateChecker.repoOwner / repoName 保持一致（即 git remote 的 Junpgle/HFUTCampusNet）
+    private const string RepoOwner = "Junpgle";
+    private const string RepoName = "HFUTCampusNet";
+
     public void CheckForUpdates(bool manual, Action<GitHubReleaseInfo?, string?> callback)
     {
         Task.Run(async () =>
         {
-            try
-            {
-                var url = "https://api.github.com/repos/junpgle/HFUT-Campus-Net-Monitor/releases/latest";
-                var json = await _client.GetStringAsync(url);
-                using var doc = JsonDocument.Parse(json);
-                var tag = doc.RootElement.GetProperty("tag_name").GetString()?.TrimStart('v') ?? "";
-                var body = doc.RootElement.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
-                var htmlUrl = doc.RootElement.TryGetProperty("html_url", out var h) ? h.GetString() ?? "" : "";
-                var name = doc.RootElement.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+            // 与 macOS 端 UpdateChecker.checkForUpdates 一致：
+            // 1) 先查 /releases/latest；2) 404 时回退到 /releases 列表取第一条；
+            // 3) 其它非 200 状态给出 HTTP 码提示；4) 网络异常给出连接提示。
+            var latestUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
+            var (status, body) = await GetJsonAsync(latestUrl);
 
-                if (IsNewerVersion(tag, CurrentVersion))
-                {
-                    var release = new GitHubReleaseInfo
-                    {
-                        TagName = tag,
-                        Version = tag,
-                        Name = name,
-                        Body = body,
-                        HtmlUrl = htmlUrl
-                    };
-                    AvailableUpdate = release;
-                    callback(release, null);
-                }
-                else
-                {
-                    AvailableUpdate = null;
-                    callback(null, manual ? "当前已是最新版本" : null);
-                }
-            }
-            catch (Exception ex)
+            if (status == 404)
             {
-                callback(null, ex.Message);
+                await CheckReleasesListFallbackAsync(manual, callback);
+                return;
             }
+
+            if (status != 200)
+            {
+                AvailableUpdate = null;
+                callback(null, $"获取版本信息失败 (HTTP {status})，请稍后再试。");
+                return;
+            }
+
+            using var doc = JsonDocument.Parse(body);
+            var release = ParseRelease(doc.RootElement);
+            if (release == null)
+            {
+                AvailableUpdate = null;
+                callback(null, $"GitHub API 响应异常 (HTTP {status})");
+                return;
+            }
+
+            HandleReleaseResult(release, manual, callback);
         });
+    }
+
+    private async Task CheckReleasesListFallbackAsync(bool manual, Action<GitHubReleaseInfo?, string?> callback)
+    {
+        var listUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases?per_page=5";
+        var (status, body) = await GetJsonAsync(listUrl);
+
+        if (status != 200 || string.IsNullOrWhiteSpace(body))
+        {
+            // 仓库尚未发布任何 Release（含仅 Pre-release 的情形），视为当前已是最新
+            AvailableUpdate = null;
+            callback(null, null);  // 已是最新：由调用方按 manual 决定是否提示
+            return;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+            {
+                AvailableUpdate = null;
+                callback(null, null);  // 已是最新：由调用方按 manual 决定是否提示
+                return;
+            }
+
+            var release = ParseRelease(doc.RootElement[0]);
+            if (release == null)
+            {
+                AvailableUpdate = null;
+                callback(null, null);  // 已是最新：由调用方按 manual 决定是否提示
+                return;
+            }
+
+            HandleReleaseResult(release, manual, callback);
+        }
+        catch (JsonException)
+        {
+            AvailableUpdate = null;
+            callback(null, null);  // 已是最新：由调用方按 manual 决定是否提示
+        }
+    }
+
+    private async Task<(int Status, string Body)> GetJsonAsync(string url)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
+            using var resp = await _client.SendAsync(req);
+            var text = await resp.Content.ReadAsStringAsync();
+            return ((int)resp.StatusCode, text);
+        }
+        catch (Exception ex)
+        {
+            return (0, ex.Message);
+        }
+    }
+
+    private static GitHubReleaseInfo? ParseRelease(JsonElement obj)
+    {
+        if (obj.ValueKind != JsonValueKind.Object) return null;
+        var tag = obj.TryGetProperty("tag_name", out var t) ? t.GetString()?.TrimStart('v', 'V') ?? "" : "";
+        if (string.IsNullOrWhiteSpace(tag)) return null;
+        return new GitHubReleaseInfo
+        {
+            TagName = tag,
+            Version = tag,
+            Name = obj.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "",
+            Body = obj.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "",
+            HtmlUrl = obj.TryGetProperty("html_url", out var h) ? h.GetString() ?? "" : ""
+        };
+    }
+
+    private void HandleReleaseResult(GitHubReleaseInfo release, bool manual, Action<GitHubReleaseInfo?, string?> callback)
+    {
+        if (IsNewerVersion(release.Version, CurrentVersion))
+        {
+            AvailableUpdate = release;
+            callback(release, null);
+        }
+        else
+        {
+            AvailableUpdate = null;
+            callback(null, null);  // 已是最新：由调用方按 manual 决定是否提示
+        }
     }
 
     private static bool IsNewerVersion(string latest, string current)
     {
-        if (System.Version.TryParse(latest, out var vLatest) && System.Version.TryParse(current, out var vCur))
+        return SemanticVersion.Compare(latest, current) > 0;
+    }
+
+    /// <summary>
+    /// 语义化版本（SemVer 2.0）解析与比较，与 macOS UpdateChecker.isVersion(_:newerThan:) 等价。
+    /// 支持预发布标签（beta / rc / alpha）排序：正式版 &gt; 预发布版，预发布标识符按 SemVer 规则逐段比较。
+    /// 核心号非三段数字时回退到 System.Version 再回退到序数比较。
+    /// </summary>
+    internal readonly struct SemanticVersion
+    {
+        private readonly int[] _components;
+        private readonly string[] _prerelease;
+
+        private SemanticVersion(int[] components, string[] prerelease)
         {
-            return vLatest > vCur;
+            _components = components;
+            _prerelease = prerelease;
         }
-        return string.CompareOrdinal(latest, current) > 0;
+
+        public static string Normalize(string? raw)
+        {
+            var s = (raw ?? string.Empty).Trim();
+            while (s.Length > 0 && (s[0] == 'v' || s[0] == 'V')) s = s[1..];
+            return s.Trim();
+        }
+
+        public static string NormalizeVersion(string raw) => Normalize(raw);
+
+        /// <summary>返回 &gt;0 表示 a 更新，&lt;0 表示 b 更新，0 表示相等。</summary>
+        public static int Compare(string? a, string? b)
+        {
+            var pa = TryParse(a, out var va);
+            var pb = TryParse(b, out var vb);
+
+            if (!pa || !pb) return LegacyCompare(a ?? string.Empty, b ?? string.Empty);
+
+            var len = Math.Min(va._components.Length, vb._components.Length);
+            for (int i = 0; i < len; i++)
+            {
+                var diff = va._components[i].CompareTo(vb._components[i]);
+                if (diff != 0) return diff;
+            }
+
+            var aPre = va._prerelease;
+            var bPre = vb._prerelease;
+            if (aPre.Length == 0 && bPre.Length == 0) return 0;
+            // 有预发布标签的一方优先级更低
+            if (aPre.Length == 0) return 1;
+            if (bPre.Length == 0) return -1;
+
+            var plen = Math.Min(aPre.Length, bPre.Length);
+            for (int i = 0; i < plen; i++)
+            {
+                var diff = CompareIdentifier(aPre[i], bPre[i]);
+                if (diff != 0) return diff;
+            }
+            return aPre.Length.CompareTo(bPre.Length);
+        }
+
+        private static int CompareIdentifier(string a, string b)
+        {
+            if (a == b) return 0;
+            var aNum = IsAllDigits(a);
+            var bNum = IsAllDigits(b);
+            if (aNum && bNum)
+            {
+                if (a.Length != b.Length) return a.Length.CompareTo(b.Length);
+                return string.CompareOrdinal(a, b);
+            }
+            // 数字标识符优先级低于字母标识符
+            if (aNum != bNum) return aNum ? -1 : 1;
+            return string.CompareOrdinal(a, b);
+        }
+
+        private static int LegacyCompare(string a, string b)
+        {
+            if (System.Version.TryParse(Normalize(a), out var va) && System.Version.TryParse(Normalize(b), out var vb))
+            {
+                return va.CompareTo(vb);
+            }
+            return string.CompareOrdinal(a, b);
+        }
+
+        private static bool TryParse(string? raw, out SemanticVersion version)
+        {
+            version = default;
+            var normalized = Normalize(raw);
+            if (normalized.Length == 0) return false;
+
+            // 去掉构建元数据 +xxx
+            var plus = normalized.IndexOf('+');
+            var core = plus >= 0 ? normalized[..plus] : normalized;
+
+            string prereleasePart = string.Empty;
+            var dash = core.IndexOf('-');
+            if (dash >= 0)
+            {
+                prereleasePart = core[(dash + 1)..];
+                core = core[..dash];
+            }
+
+            var parts = core.Split('.');
+            if (parts.Length != 3) return false;
+
+            var components = new int[3];
+            for (int i = 0; i < 3; i++)
+            {
+                var p = parts[i];
+                if (p.Length == 0 || !IsAllDigits(p)) return false;
+                // SemVer 不允许数字段带前导零
+                if (p.Length > 1 && p[0] == '0') return false;
+                if (!int.TryParse(p, NumberStyles.None, CultureInfo.InvariantCulture, out components[i])) return false;
+            }
+
+            string[] prerelease = Array.Empty<string>();
+            if (prereleasePart.Length > 0)
+            {
+                var ids = prereleasePart.Split('.');
+                if (ids.Length == 0 || ids.Any(id => id.Length == 0)) return false;
+                prerelease = ids;
+            }
+
+            version = new SemanticVersion(components, prerelease);
+            return true;
+        }
+
+        private static bool IsAllDigits(string value)
+        {
+            if (value.Length == 0) return false;
+            foreach (var c in value)
+            {
+                if (c < '0' || c > '9') return false;
+            }
+            return true;
+        }
     }
 }
 

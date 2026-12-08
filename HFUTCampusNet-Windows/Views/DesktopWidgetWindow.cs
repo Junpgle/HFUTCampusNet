@@ -1128,9 +1128,8 @@ public sealed class DesktopWidgetWindow : Window
         }
 
         var todayLessons = schedule.TodayLessons(now);
-        string weekStr = schedule.CurrentWeek(now) is int currentWeek
-            ? $"第 {currentWeek} 周"
-            : "非教学周/假期";
+        int currentWeek = schedule.CurrentWeek(now) ?? 1;
+        string weekStr = $"第 {currentWeek} 周";
 
         var ongoing = schedule.CurrentLesson(now);
         var next = schedule.NextLesson(now);
@@ -1201,21 +1200,13 @@ public sealed class DesktopWidgetWindow : Window
         var schedule = CourseScheduleService.Shared.CurrentSchedule;
         if (schedule == null || schedule.Lessons.Count == 0)
         {
-            CourseScheduleWindow.Shared.ShowWindow(syncIfMissing: false);
-            var accountGeneration = AccountSessionManager.Generation;
+            CourseScheduleWindow.Shared.ShowWindow();
             CourseScheduleService.Shared.SyncSchedule((sched, err) =>
             {
-                if (!AccountSessionManager.IsGenerationCurrent(accountGeneration) ||
-                    sched != null || string.IsNullOrEmpty(err))
+                if (sched == null && !string.IsNullOrEmpty(err))
                 {
-                    return;
+                    CourseLoginWebWindow.Shared.ShowLoginWindow();
                 }
-
-                AppEvents.InvokeOnUI(() =>
-                {
-                    if (AccountSessionManager.IsGenerationCurrent(accountGeneration))
-                        CourseLoginWebWindow.Shared.ShowLoginWindow();
-                });
             });
             return;
         }

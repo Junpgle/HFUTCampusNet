@@ -199,7 +199,9 @@ public class CourseScheduleWindow : Window
             FontSize = 11.5,
             Foreground = new SolidColorBrush(Color.FromRgb(115, 126, 145)),
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 12, 0)
+            Margin = new Thickness(0, 0, 12, 0),
+            MaxWidth = 430,
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
         rightControls.Children.Add(_statusLabel);
 
@@ -269,7 +271,7 @@ public class CourseScheduleWindow : Window
         ThemeManager.Shared.ApplyComboBoxTheme(_weekCombo);
     }
 
-    public void ShowWindow(bool syncIfMissing = true)
+    public void ShowWindow()
     {
         ApplyTheme();
         if (!IsVisible)
@@ -289,7 +291,7 @@ public class CourseScheduleWindow : Window
         ReloadInterface(autoPositionWeek: !_hasAutoPositionedWeek);
         UpdatePendingSurveyBadge();
 
-        if (syncIfMissing && CourseScheduleService.Shared.CurrentSchedule == null)
+        if (CourseScheduleService.Shared.CurrentSchedule == null)
         {
             TriggerSync(false);
         }
@@ -377,19 +379,18 @@ public class CourseScheduleWindow : Window
             }
 
             int maxWeek = Math.Max(20, schedule?.MaxWeek ?? 20);
-            int? currentCalculatedWeek = schedule?.CurrentWeek();
-            _todayBtn.IsEnabled = currentCalculatedWeek.HasValue;
+            int currentCalculatedWeek = schedule?.CalculatedCurrentWeek() ?? 1;
 
             if (autoPositionWeek || _selectedWeek < 1 || _selectedWeek > maxWeek)
             {
-                _selectedWeek = Math.Clamp(currentCalculatedWeek ?? 1, 1, maxWeek);
+                _selectedWeek = Math.Clamp(currentCalculatedWeek, 1, maxWeek);
                 _hasAutoPositionedWeek = true;
             }
 
             _weekCombo.Items.Clear();
             for (int w = 1; w <= maxWeek; w++)
             {
-                string suffix = (currentCalculatedWeek == w) ? " (本周)" : "";
+                string suffix = (w == currentCalculatedWeek) ? " (本周)" : "";
                 _weekCombo.Items.Add($"第 {w} 周{suffix}");
             }
             _weekCombo.SelectedIndex = Math.Clamp(_selectedWeek - 1, 0, _weekCombo.Items.Count - 1);
@@ -400,11 +401,20 @@ public class CourseScheduleWindow : Window
             if (schedule != null)
             {
                 string syncTimeStr = schedule.LastSyncTime?.ToString("MM-dd HH:mm") ?? "--";
-                _statusLabel.Text = $"{schedule.CurrentSemesterName} · 共 {schedule.Items.Count} 门课 · 更新于 {syncTimeStr}";
+                // 与 macOS 端一致：学期状态附带校区名、校历进度与距假期天数
+                var milestone = SemesterMilestoneInfo.Calculate(schedule: schedule);
+                _statusLabel.Text = $"{milestone.CampusName} · 进度 {milestone.ProgressPercentage:F0}% (距{milestone.VacationName} {milestone.DaysUntilVacation}天) · {schedule.Items.Count}门课 · {syncTimeStr}";
+
+                string examWeekText = !string.IsNullOrWhiteSpace(milestone.ExamWeekStartDateString)
+                    ? $"考试周 {milestone.ExamWeekStartDateString} 至 {milestone.ExamWeekEndDateString ?? milestone.ExamWeekStartDateString}"
+                    : $"距考试周约 {milestone.DaysUntilExamWeek} 天";
+                _statusLabel.ToolTip = $"{milestone.CampusName}校历：{milestone.StartDateString} ~ {milestone.EndDateString}" +
+                                       $"（第 {milestone.CurrentWeek}/{milestone.TotalWeeks} 周 · {examWeekText}）";
             }
             else
             {
                 _statusLabel.Text = "暂无本地课表缓存，请点击右上角「同步课表」";
+                _statusLabel.ToolTip = null;
             }
         }
         finally
@@ -468,12 +478,11 @@ public class CourseScheduleWindow : Window
         tableGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(timelineHeight) });
 
         var weekDates = GetDatesForWeek(schedule, _selectedWeek);
-        var now = CourseCalendarHelper.BeijingNow;
-        var today = now.Date;
-        int currentWeekday = CourseCalendarHelper.Weekday(now);
-        int currentMinutes = now.Hour * 60 + now.Minute;
-        int? currentCalculatedWeek = schedule.CurrentWeek();
-        bool isViewingCurrentWeek = currentCalculatedWeek.HasValue && _selectedWeek == currentCalculatedWeek.Value;
+        var today = CourseCalendarHelper.BeijingToday;
+        int currentWeekday = TodayIsoWeekday();
+        int currentMinutes = CourseCalendarHelper.BeijingNow.Hour * 60 + CourseCalendarHelper.BeijingNow.Minute;
+        int currentCalculatedWeek = schedule.CalculatedCurrentWeek();
+        bool isViewingCurrentWeek = (_selectedWeek == currentCalculatedWeek);
 
         // 左上角时间表头
         var cornerBorder = new Border
@@ -1019,39 +1028,21 @@ public class CourseScheduleWindow : Window
             var currentId = CourseScheduleService.Shared.CurrentSchedule?.CurrentSemesterId;
             if (semId == currentId) return;
 
-            var previousSemesterId = currentId ?? SettingsManager.Shared.CourseSemesterId;
-            var previousSemesterManuallySelected = SettingsManager.Shared.CourseSemesterIdManuallySelected;
-            var accountGeneration = AccountSessionManager.Generation;
             _statusLabel.Text = "正在切换学期并拉取课表...";
             _syncBtn.IsEnabled = false;
-            _semesterCombo.IsEnabled = false;
             CourseScheduleService.Shared.SwitchSemester(semId, (data, err) =>
             {
                 AppEvents.InvokeOnUI(() =>
                 {
                     _syncBtn.IsEnabled = true;
-                    if (!AccountSessionManager.IsGenerationCurrent(accountGeneration))
-                    {
-                        ReloadInterface(autoPositionWeek: false);
-                        return;
-                    }
-
-                    var currentSchedule = CourseScheduleService.Shared.CurrentSchedule;
-                    if (data != null || currentSchedule?.CurrentSemesterId == semId)
+                    if (data != null)
                     {
                         _hasAutoPositionedWeek = false;
                         ReloadInterface(autoPositionWeek: true);
                     }
                     else
                     {
-                        if (SettingsManager.Shared.CourseSemesterId == semId)
-                        {
-                            SettingsManager.Shared.CourseSemesterId = previousSemesterId;
-                            SettingsManager.Shared.CourseSemesterIdManuallySelected = previousSemesterManuallySelected;
-                            SettingsManager.Shared.Save();
-                        }
-                        ReloadInterface(autoPositionWeek: false);
-                        _statusLabel.Text = $"切换学期失败：{err ?? "未知错误"}，已恢复原学期课表";
+                        _statusLabel.Text = $"切换学期失败：{err ?? "未知错误"}";
                     }
                 });
             });
@@ -1090,8 +1081,7 @@ public class CourseScheduleWindow : Window
     private void OnBackToCurrentWeekClicked(object sender, RoutedEventArgs e)
     {
         var schedule = CourseScheduleService.Shared.CurrentSchedule;
-        if (schedule?.CurrentWeek() is not int currentWeek) return;
-        _selectedWeek = currentWeek;
+        _selectedWeek = schedule?.CalculatedCurrentWeek() ?? 1;
         ReloadInterface(autoPositionWeek: false);
     }
 
@@ -1157,6 +1147,12 @@ public class CourseScheduleWindow : Window
             }
         }
         return result;
+    }
+
+    private static int TodayIsoWeekday()
+    {
+        int dow = (int)CourseCalendarHelper.BeijingToday.DayOfWeek;
+        return dow == 0 ? 7 : dow;
     }
 
     private static (Color Bg, Color Border, Color Title, Color Sub) GetPaletteForCourse(string courseName)
@@ -1246,7 +1242,6 @@ public class ClassroomScheduleWindow : Window
     private int _selectedWeek = 1;
     private int _buildingLoadGeneration;
     private int _roomLoadGeneration;
-    private int _classroomScheduleQueryGeneration;
     private List<EmptyClassroomRoomItem> _availableRooms = new();
     private ClassroomSemesterScheduleData? _currentScheduleData;
 
@@ -1448,7 +1443,6 @@ public class ClassroomScheduleWindow : Window
 
     private void PopulateBuildingsForSelectedCampus()
     {
-        InvalidateClassroomScheduleQuery();
         var campus = GetSelectedCampus();
         var generation = ++_buildingLoadGeneration;
 
@@ -1513,7 +1507,6 @@ public class ClassroomScheduleWindow : Window
 
     private void LoadRoomsForSelectedBuilding()
     {
-        InvalidateClassroomScheduleQuery();
         if (_buildingCombo.SelectedItem is not ComboBoxItem bItem || bItem.Tag is not StudyBuildingOption building)
             return;
 
@@ -1594,12 +1587,8 @@ public class ClassroomScheduleWindow : Window
 
     private void QuerySelectedClassroomSchedule()
     {
-        var requestGeneration = InvalidateClassroomScheduleQuery();
         if (_roomCombo.SelectedItem is not ComboBoxItem rItem || rItem.Tag is not EmptyClassroomRoomItem room)
-        {
-            _statusLabel.Text = "请选择教室查询整周排课";
             return;
-        }
 
         int semesterCode = 244;
         if (_semesterCombo.SelectedItem is ComboBoxItem sItem && sItem.Tag is int code)
@@ -1614,7 +1603,6 @@ public class ClassroomScheduleWindow : Window
         {
             AppEvents.InvokeOnUI(() =>
             {
-                if (requestGeneration != _classroomScheduleQueryGeneration) return;
                 _queryBtn.IsEnabled = true;
                 if (data != null)
                 {
@@ -1627,15 +1615,6 @@ public class ClassroomScheduleWindow : Window
                 }
             });
         });
-    }
-
-    private int InvalidateClassroomScheduleQuery()
-    {
-        _classroomScheduleQueryGeneration++;
-        _currentScheduleData = null;
-        _queryBtn.IsEnabled = true;
-        _timetableContainer.Children.Clear();
-        return _classroomScheduleQueryGeneration;
     }
 
     private void SyncWeekComboAndRender()

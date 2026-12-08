@@ -1,5 +1,7 @@
 using System;
 using System.Diagnostics;
+using System.IO;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
@@ -143,18 +145,45 @@ public static class Program
         app.DispatcherUnhandledException += (s, e) =>
         {
             Debug.WriteLine($"[WPF Dispatcher Error]: {e.Exception}");
+            LogCrash("WPF Dispatcher", e.Exception);
             e.Handled = true; // Prevent crash on minor UI dispatcher exceptions
         };
 
         AppDomain.CurrentDomain.UnhandledException += (s, e) =>
         {
             Debug.WriteLine($"[AppDomain Unhandled Exception]: {e.ExceptionObject}");
+            LogCrash("AppDomain", e.ExceptionObject as Exception);
         };
 
         TaskScheduler.UnobservedTaskException += (s, e) =>
         {
             Debug.WriteLine($"[TaskScheduler Unobserved Task Exception]: {e.Exception}");
+            LogCrash("UnobservedTask", e.Exception);
             e.SetObserved(); // Prevent app crashing from background task network exceptions
         };
+    }
+
+    /// <summary>
+    /// 把未处理异常落盘。Release 下 Debug.WriteLine 看不到，
+    /// 之前出现过“进程悄悄消失但事件日志无记录”的情况，必须有文件可查。
+    /// </summary>
+    private static void LogCrash(string source, Exception? ex)
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HFUTCampusNet");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "crash.log");
+            var fi = new FileInfo(path);
+            if (fi.Exists && fi.Length > 512 * 1024)
+            {
+                File.WriteAllText(path, string.Empty);
+            }
+            File.AppendAllText(path,
+                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {source}{Environment.NewLine}{ex}{Environment.NewLine}{Environment.NewLine}",
+                Encoding.UTF8);
+        }
+        catch { }
     }
 }

@@ -1,0 +1,718 @@
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
+
+namespace HFUTCampusNet;
+
+/// <summary>
+/// 读者借阅数据管理服务（对齐 macOS 端 LibraryBorrowManager，支持 CAS SSO 自动免密登录与借阅记录同步）
+/// </summary>
+public sealed class LibraryBorrowManager
+{
+    public static LibraryBorrowManager Shared { get; } = new();
+
+    private readonly string _storageFile;
+    private readonly object _lock = new();
+    private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true, WriteIndented = true };
+
+    public List<CampusBorrowedBook> Books { get; private set; } = new();
+    public bool IsSyncing { get; private set; }
+    public int TotalBorrowStatsCount { get; private set; }
+    public int TotalBookshelfStatsCount { get; private set; }
+    public DateTime? LastSyncTime { get; private set; }
+
+    public event Action? OnDataChanged;
+
+    private LibraryBorrowManager()
+    {
+        var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HFUTCampusNet");
+        Directory.CreateDirectory(appData);
+        _storageFile = Path.Combine(appData, "borrow_records_v3.json");
+        LoadFromStorage();
+    }
+
+    public List<CampusBorrowedBook> CurrentLoans
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return Books.Where(b => !b.IsReturned)
+                    .OrderBy(b => b.DaysRemaining ?? 999)
+                    .ToList();
+            }
+        }
+    }
+
+    public List<CampusBorrowedBook> HistoryLoans
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return Books.Where(b => b.IsReturned)
+                    .OrderByDescending(b => !string.IsNullOrEmpty(b.RealReturnDate) ? b.RealReturnDate : b.BorrowDate)
+                    .ToList();
+            }
+        }
+    }
+
+    public List<CampusBorrowedBook> OverdueLoans => CurrentLoans.Where(b => (b.DaysRemaining ?? 0) < 0).ToList();
+    public List<CampusBorrowedBook> DueSoonLoans => CurrentLoans.Where(b => b.DaysRemaining.HasValue && b.DaysRemaining.Value >= 0 && b.DaysRemaining.Value <= 7).ToList();
+    public CampusBorrowedBook? NearestDueBook => CurrentLoans.FirstOrDefault();
+
+    public string StatusSummaryText
+    {
+        get
+        {
+            if (!LastSyncTime.HasValue) return "尚未从校内同步";
+            return $"同步于 {LastSyncTime.Value:MM-dd HH:mm}";
+        }
+    }
+
+    public async Task<(bool Success, string Message)> SyncWithRemoteAsync(bool forceSSO = false)
+    {
+        if (IsSyncing) return (true, "正在同步中");
+        IsSyncing = true;
+
+        try
+        {
+            var existingToken = SettingsManager.Shared.LibraryToken?.Trim();
+            if (!forceSSO && !string.IsNullOrWhiteSpace(existingToken))
+            {
+                var (ok, books, _) = await FetchReaderRecordAsync(existingToken);
+                if (ok && books != null)
+                {
+                    UpdateBooks(books);
+                    _ = FetchLibraryStatsAsync(existingToken);
+                    return (true, $"成功同步 {books.Count} 条借阅记录");
+                }
+            }
+
+            // 无 Token 或 Token 过期，通过 CAS TGC 单点登录获取新 Token
+            var (ssoOk, newToken, ssoMsg) = await LoginViaCasTgcAsync();
+            if (!ssoOk || string.IsNullOrEmpty(newToken))
+            {
+                return (false, ssoMsg ?? "统一身份认证登录图书馆未返回凭证，请先在一键登录中完成认证");
+            }
+
+            SettingsManager.Shared.LibraryToken = newToken;
+            SettingsManager.Shared.Save();
+
+            var (fetchOk, newBooks, fetchMsg) = await FetchReaderRecordAsync(newToken);
+            if (fetchOk && newBooks != null)
+            {
+                UpdateBooks(newBooks);
+                _ = FetchLibraryStatsAsync(newToken);
+                return (true, $"成功同步 {newBooks.Count} 条借阅记录");
+            }
+
+            return (false, fetchMsg ?? "借阅记录拉取失败");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+        finally
+        {
+            IsSyncing = false;
+        }
+    }
+
+    private void UpdateBooks(List<CampusBorrowedBook> newBooks)
+    {
+        lock (_lock)
+        {
+            Books = newBooks;
+            LastSyncTime = CourseCalendarHelper.BeijingNow;
+            SaveToStorage();
+        }
+        AppEvents.InvokeOnUI(() =>
+        {
+            OnDataChanged?.Invoke();
+            AppEvents.RaiseLibraryDataUpdated();
+        });
+    }
+
+    private async Task<(bool Success, string? Token, string? Message)> LoginViaCasTgcAsync()
+    {
+        var tgc = SettingsManager.Shared.CasTgcCookie?.Trim();
+        if (string.IsNullOrWhiteSpace(tgc))
+        {
+            return (false, null, "尚未登录统一身份认证 (CAS)，请先在一键登录中完成认证");
+        }
+
+        try
+        {
+            var cookieContainer = new CookieContainer();
+            cookieContainer.Add(new Uri("https://cas.hfut.edu.cn"), new Cookie("CASTGC", tgc, "/", "cas.hfut.edu.cn"));
+            cookieContainer.Add(new Uri("https://cas.hfut.edu.cn"), new Cookie("TGC", tgc, "/cas", "cas.hfut.edu.cn"));
+
+            var handler = new HttpClientHandler
+            {
+                CookieContainer = cookieContainer,
+                AllowAutoRedirect = false,
+                ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
+            };
+
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+
+            var ssoUrl = "https://cas.hfut.edu.cn/cas/login?service=https%3A%2F%2Flib.hfut.edu.cn%2Fsvc%2Fsso%2Flogin%2Fcallback%2Fportal%2Fhfut";
+            var currentUrl = ssoUrl;
+            string? capturedToken = null;
+
+            for (int hop = 0; hop < 6; hop++)
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+                using var resp = await client.SendAsync(req);
+
+                // 检查响应头是否有 Set-Cookie: Authorization=ey...
+                if (resp.Headers.TryGetValues("Set-Cookie", out var cookies))
+                {
+                    foreach (var c in cookies)
+                    {
+                        if (c.Contains("Authorization="))
+                        {
+                            var parts = c.Split(';');
+                            foreach (var p in parts)
+                            {
+                                var kv = p.Trim();
+                                if (kv.StartsWith("Authorization=", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    var val = kv.Substring("Authorization=".Length).Trim();
+                                    if (val.StartsWith("ey", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        capturedToken = val;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(capturedToken)) break;
+
+                if (resp.StatusCode == HttpStatusCode.Redirect || resp.StatusCode == HttpStatusCode.MovedPermanently || resp.StatusCode == HttpStatusCode.Found)
+                {
+                    var location = resp.Headers.Location;
+                    if (location == null) break;
+                    currentUrl = location.IsAbsoluteUri ? location.AbsoluteUri : new Uri(new Uri(currentUrl), location).AbsoluteUri;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(capturedToken))
+            {
+                return (true, capturedToken, null);
+            }
+
+            return (false, null, "统一身份认证登录图书馆未返回凭证，可能登录状态已过期");
+        }
+        catch (Exception ex)
+        {
+            return (false, null, ex.Message);
+        }
+    }
+
+    private async Task<(bool Success, List<CampusBorrowedBook>? Books, string? Message)> FetchReaderRecordAsync(string token)
+    {
+        try
+        {
+            var handler = new HttpClientHandler
+            {
+                ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
+            };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+            var authHeader = token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? token : $"Bearer {token}";
+            client.DefaultRequestHeaders.TryAddWithoutValidation("authorization", authHeader);
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+
+            var url = "https://lib.hfut.edu.cn/svc/circulate/readerRecord?page=1&status=&limit=100";
+            var resp = await client.GetAsync(url);
+            if (resp.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                return (false, null, "借阅凭证已失效");
+            }
+
+            var text = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("code", out var codeProp) && codeProp.GetString() != "0")
+            {
+                var msg = root.TryGetProperty("message", out var mProp) ? mProp.GetString() : "请求失败";
+                return (false, null, msg);
+            }
+
+            if (!root.TryGetProperty("data", out var dataProp) || !dataProp.TryGetProperty("list", out var listProp) || listProp.ValueKind != JsonValueKind.Array)
+            {
+                return (false, null, "无借阅数据字段");
+            }
+
+            var books = new List<CampusBorrowedBook>();
+            foreach (var item in listProp.EnumerateArray())
+            {
+                JsonElement? detailElem = null;
+                if (item.TryGetProperty("libraryDetail", out var ld) && ld.TryGetProperty("detail", out var dt))
+                {
+                    detailElem = dt;
+                }
+
+                string GetStr(JsonElement elem, string prop) => elem.TryGetProperty(prop, out var p) ? p.GetString() ?? "" : "";
+
+                var itemId = GetStr(item, "id");
+                if (string.IsNullOrEmpty(itemId)) itemId = Guid.NewGuid().ToString();
+
+                var title = detailElem.HasValue ? GetStr(detailElem.Value, "title") : "";
+                if (string.IsNullOrEmpty(title)) title = GetStr(item, "title");
+                if (string.IsNullOrEmpty(title)) title = "未知书名";
+
+                var author = detailElem.HasValue ? GetStr(detailElem.Value, "authors") : "";
+                if (string.IsNullOrEmpty(author) && detailElem.HasValue) author = GetStr(detailElem.Value, "author");
+
+                var publisher = detailElem.HasValue ? GetStr(detailElem.Value, "publishers") : "";
+                var year = detailElem.HasValue ? GetStr(detailElem.Value, "cbrq") : "";
+                var isbn = detailElem.HasValue ? GetStr(detailElem.Value, "isbn") : "";
+                var callNo = GetStr(item, "callNo");
+                if (string.IsNullOrEmpty(callNo) && detailElem.HasValue) callNo = GetStr(detailElem.Value, "classno");
+                var barcode = GetStr(item, "barCode");
+                var location = GetStr(item, "location");
+                if (string.IsNullOrEmpty(location) && item.TryGetProperty("libraryDetail", out var ldLoc) && ldLoc.TryGetProperty("locationLibrary", out var locLib))
+                {
+                    location = locLib.GetString() ?? "";
+                }
+                if (string.IsNullOrEmpty(location)) location = "合工大图书馆";
+                var borrowDate = GetStr(item, "createdTime");
+                var dueDate = GetStr(item, "returnTime");
+                var realReturnDate = item.TryGetProperty("realReturnTime", out var rrt) ? rrt.GetString() : null;
+                var statusRaw = GetStr(item, "status");
+                if (string.IsNullOrEmpty(statusRaw)) statusRaw = "0";
+
+                books.Add(new CampusBorrowedBook
+                {
+                    Id = itemId,
+                    Title = title,
+                    Author = author,
+                    Publisher = publisher,
+                    Year = year,
+                    Isbn = isbn,
+                    CallNumber = callNo,
+                    Barcode = barcode,
+                    Location = location,
+                    BorrowDate = borrowDate,
+                    DueDate = dueDate,
+                    StatusRaw = statusRaw,
+                    RealReturnDate = realReturnDate
+                });
+            }
+
+            return (true, books, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, null, ex.Message);
+        }
+    }
+
+    public async Task FetchLibraryStatsAsync(string token)
+    {
+        try
+        {
+            var handler = new HttpClientHandler { ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
+            var authHeader = token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? token : $"Bearer {token}";
+            client.DefaultRequestHeaders.TryAddWithoutValidation("authorization", authHeader);
+
+            var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            var resp = await client.PostAsync("https://lib.hfut.edu.cn/svc/circulate/myLibCall/listMyLibStatis", content);
+            if (!resp.IsSuccessStatusCode) return;
+
+            var text = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in dataArr.EnumerateArray())
+                {
+                    var code = item.TryGetProperty("code", out var c) ? c.GetString() : "";
+                    var count = item.TryGetProperty("count", out var ct) ? ct.GetInt32() : 0;
+                    if (code == "myborrow")
+                    {
+                        TotalBorrowStatsCount = count;
+                        SettingsManager.Shared.LibraryBorrowCount = count;
+                    }
+                    else if (code == "mybookshelf")
+                    {
+                        TotalBookshelfStatsCount = count;
+                    }
+                }
+                SettingsManager.Shared.Save();
+                AppEvents.InvokeOnUI(() => OnDataChanged?.Invoke());
+            }
+        }
+        catch { }
+    }
+
+    private void SaveToStorage()
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(Books, JsonOptions);
+            AtomicFile.WriteAllText(_storageFile, json, Encoding.UTF8);
+            AccountScope.Stamp(_storageFile);
+        }
+        catch { }
+    }
+
+    private void LoadFromStorage()
+    {
+        try
+        {
+            // 归属校验：切号后不得展示上一账号的借阅记录
+            if (AccountScope.IsOwnedByCurrentAccount(_storageFile))
+            {
+                var json = File.ReadAllText(_storageFile, Encoding.UTF8);
+                var items = JsonSerializer.Deserialize<List<CampusBorrowedBook>>(json, JsonOptions);
+                if (items != null)
+                {
+                    // 与 macOS 端一致：清理历史遗留的虚构种子数据
+                    items.RemoveAll(b => b.Id.StartsWith("seed-", StringComparison.OrdinalIgnoreCase));
+                    Books = items;
+                    var fi = new FileInfo(_storageFile);
+                    LastSyncTime = fi.LastWriteTime;
+                }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 清空本地借阅缓存（切换学号账号时调用，避免上一账号的借阅数据残留）。
+    /// </summary>
+    public void ClearAllRecords()
+    {
+        lock (_lock)
+        {
+            Books = new List<CampusBorrowedBook>();
+            TotalBorrowStatsCount = 0;
+            TotalBookshelfStatsCount = 0;
+            LastSyncTime = null;
+            AccountScope.Clear(_storageFile);
+        }
+        SettingsManager.Shared.LibraryBorrowCount = 0;
+        AppEvents.InvokeOnUI(() =>
+        {
+            OnDataChanged?.Invoke();
+            AppEvents.RaiseLibraryDataUpdated();
+        });
+    }
+}
+
+/// <summary>
+/// 校内图书检索服务（调用合工大 OPAC 原生 API，返回结构化图书与馆藏物理分布）
+/// </summary>
+public sealed class LibrarySearchService
+{
+    public static LibrarySearchService Shared { get; } = new();
+
+    private readonly HttpClient _httpClient;
+    private readonly object _generationLock = new();
+    private int _requestGeneration;
+
+    private LibrarySearchService()
+    {
+        var handler = new HttpClientHandler
+        {
+            ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
+        };
+        _httpClient = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+    }
+
+    /// <summary>无原始行数据时的基础文献字段（与 macOS 端 rawRow 缺失时的兜底结构一致）。</summary>
+    private static Dictionary<string, object?> FallbackLiteraturePayload(CampusBookItem item) => new()
+    {
+        ["id"] = item.Id,
+        ["title"] = item.Title,
+        ["authors"] = item.Authors,
+        ["publishers"] = item.Publishers,
+        ["isbn"] = item.Isbn,
+        ["classNo"] = item.ClassNo
+    };
+
+    public async Task<(List<CampusBookItem> Items, string? ErrorMessage)> SearchAsync(string keyword, int page = 1, int size = 20)
+    {
+        int generation = BeginRequestGeneration();
+        var (items, err) = await SearchCoreAsync(keyword, page, size);
+        if (!IsCurrentGeneration(generation))
+        {
+            // 检索在途期间已切号：丢弃结果，避免展示上一账号的检索结果
+            return (new List<CampusBookItem>(), null);
+        }
+        return (items, err);
+    }
+
+    /// <summary>
+    /// 账号切换时调用：让在途的检索请求结果失效
+    /// </summary>
+    public void CancelPendingRequests()
+    {
+        lock (_generationLock)
+        {
+            _requestGeneration++;
+        }
+    }
+
+    private int BeginRequestGeneration()
+    {
+        lock (_generationLock)
+        {
+            return _requestGeneration;
+        }
+    }
+
+    private bool IsCurrentGeneration(int generation)
+    {
+        lock (_generationLock)
+        {
+            return generation == _requestGeneration;
+        }
+    }
+
+    private async Task<(List<CampusBookItem> Items, string? ErrorMessage)> SearchCoreAsync(string keyword, int page, int size)
+    {
+        var cleanKw = keyword?.Trim() ?? "";
+        if (string.IsNullOrWhiteSpace(cleanKw))
+        {
+            return (new List<CampusBookItem>(), null);
+        }
+
+        try
+        {
+            var url = "https://lib.hfut.edu.cn/svc/circulate/collectionSearch/getCollectionSearch";
+            var bodyObj = new
+            {
+                page,
+                size,
+                sort = "-11",
+                key = cleanKw,
+                stats = true,
+                unitId = "hfut"
+            };
+
+            var jsonContent = JsonSerializer.Serialize(bodyObj);
+            using var req = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(jsonContent, Encoding.UTF8, "application/json")
+            };
+            req.Headers.TryAddWithoutValidation("Accept", "application/json");
+
+            using var resp = await _httpClient.SendAsync(req);
+            var text = await resp.Content.ReadAsStringAsync();
+
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("data", out var dataElem) ||
+                !dataElem.TryGetProperty("data", out var innerDataElem) ||
+                !innerDataElem.TryGetProperty("rows", out var rowsElem) ||
+                rowsElem.ValueKind != JsonValueKind.Array)
+            {
+                return (new List<CampusBookItem>(), null);
+            }
+
+            var items = new List<CampusBookItem>();
+            foreach (var row in rowsElem.EnumerateArray())
+            {
+                var rawTitle = row.TryGetProperty("title", out var tProp) ? tProp.GetString() ?? "" : "";
+                rawTitle = rawTitle.Replace("<span class='keywords'>", "").Replace("</span>", "").Trim();
+                if (string.IsNullOrWhiteSpace(rawTitle)) continue;
+
+                var authors = row.TryGetProperty("authors", out var aProp) ? aProp.GetString() ?? "" : "";
+                var publishers = row.TryGetProperty("publishers", out var pProp) ? pProp.GetString() ?? "" : "";
+                var isbn = row.TryGetProperty("isbn", out var iProp) ? iProp.GetString() ?? "" : "";
+                var classNo = row.TryGetProperty("classNo", out var cProp) ? cProp.GetString() ?? "" : "";
+                var id = row.TryGetProperty("id", out var idProp) ? idProp.GetString() ?? Guid.NewGuid().ToString() : Guid.NewGuid().ToString();
+
+                string year = "";
+                if (row.TryGetProperty("year", out var yProp))
+                {
+                    year = yProp.ValueKind == JsonValueKind.Number ? yProp.GetInt32().ToString() : yProp.GetString() ?? "";
+                }
+
+                var holdings = new List<CampusBookHolding>();
+                if (row.TryGetProperty("gc", out var gcElem) && gcElem.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var g in gcElem.EnumerateArray())
+                    {
+                        var campus = g.TryGetProperty("c1", out var c1) ? c1.GetString() ?? "合肥校区" : "合肥校区";
+                        var loc = g.TryGetProperty("c2", out var c2) ? c2.GetString() ?? "" : "";
+                        var call = g.TryGetProperty("in", out var cIn) ? cIn.GetString() ?? classNo : classNo;
+                        var status = g.TryGetProperty("js", out var js) ? js.GetString() ?? "在馆" : "在馆";
+                        var barcode = g.TryGetProperty("po", out var po) ? po.GetString() ?? "" : "";
+
+                        holdings.Add(new CampusBookHolding
+                        {
+                            Campus = campus,
+                            Location = loc,
+                            CallNumber = call,
+                            Status = status,
+                            Barcode = barcode
+                        });
+                    }
+                }
+
+                items.Add(new CampusBookItem
+                {
+                    Id = id,
+                    Title = rawTitle,
+                    Authors = authors,
+                    Publishers = publishers,
+                    Year = year,
+                    Isbn = isbn,
+                    ClassNo = classNo,
+                    Holdings = holdings,
+                    // RawRow 需在 JsonDocument 释放前 Clone，供后续收藏/加书架回传原始字段
+                    RawRow = row.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone())
+                });
+            }
+
+            return (items, null);
+        }
+        catch (Exception ex)
+        {
+            return (new List<CampusBookItem>(), ex.Message);
+        }
+    }
+
+    public async Task<(bool Success, string Message)> CollectBookAsync(CampusBookItem item)
+    {
+        var token = SettingsManager.Shared.LibraryToken;
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return (false, "尚未完成统一身份认证，请先点击「同步借阅」");
+        }
+
+        try
+        {
+            var url = "https://lib.hfut.edu.cn/svc/circulate/myCollect/insertMyCollect";
+            // 与 macOS 端一致：优先回传 OPAC 原始行数据，缺失时退化为基础字段
+            object literature = item.RawRow != null && item.RawRow.Count > 0
+                ? item.RawRow
+                : FallbackLiteraturePayload(item);
+            var payload = new Dictionary<string, object?> { ["literature"] = literature };
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, url);
+            var authHeader = token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? token : $"Bearer {token}";
+            req.Headers.TryAddWithoutValidation("authorization", authHeader);
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+            using var resp = await _httpClient.SendAsync(req);
+            var text = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(text);
+            bool success = doc.RootElement.TryGetProperty("success", out var s) && s.GetBoolean();
+            if (success)
+            {
+                return (true, $"已将《{item.Title}》加入您的个人收藏！");
+            }
+            var msg = doc.RootElement.TryGetProperty("message", out var m) ? m.GetString() : "收藏失败";
+            return (false, msg ?? "收藏失败");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    public async Task<(bool Success, string Message)> AddBookToShelfAsync(CampusBookItem item)
+    {
+        var token = SettingsManager.Shared.LibraryToken;
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return (false, "尚未完成统一身份认证，请先点击「同步借阅」");
+        }
+
+        try
+        {
+            var url = "https://lib.hfut.edu.cn/svc/circulate/readerBook/insert";
+            var user = string.IsNullOrEmpty(SettingsManager.Shared.PortalUsername) ? "2024218441" : SettingsManager.Shared.PortalUsername;
+            object book = item.RawRow != null && item.RawRow.Count > 0
+                ? item.RawRow
+                : FallbackLiteraturePayload(item);
+            var payload = new Dictionary<string, object?>
+            {
+                ["book"] = book,
+                ["sourceType"] = "1",
+                ["tenantId"] = "hfut",
+                ["tenantName"] = "合肥工业大学",
+                ["userId"] = user,
+                ["userName"] = SettingsManager.Shared.LibraryUserName ?? "合工大读者"
+            };
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, url);
+            var authHeader = token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? token : $"Bearer {token}";
+            req.Headers.TryAddWithoutValidation("authorization", authHeader);
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+            using var resp = await _httpClient.SendAsync(req);
+            var text = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(text);
+            var code = doc.RootElement.TryGetProperty("code", out var c) ? c.GetString() : "";
+            bool success = (doc.RootElement.TryGetProperty("success", out var s) && s.GetBoolean()) || code == "0";
+            if (success)
+            {
+                return (true, $"已将《{item.Title}》加入您的图书馆书架！");
+            }
+            var msg = doc.RootElement.TryGetProperty("message", out var m) ? m.GetString() : "加入书架失败";
+            return (false, msg ?? "加入书架失败");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    public async Task<(bool Success, string Message)> ReserveBookAsync(string barcode)
+    {
+        var token = SettingsManager.Shared.LibraryToken;
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return (false, "尚未完成统一身份认证，请先点击「同步借阅」");
+        }
+
+        try
+        {
+            var url = "https://lib.hfut.edu.cn/svc/circulate/readerBooking/insert";
+            var payload = new { barCode = barcode };
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, url);
+            var authHeader = token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? token : $"Bearer {token}";
+            req.Headers.TryAddWithoutValidation("authorization", authHeader);
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+            using var resp = await _httpClient.SendAsync(req);
+            var text = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(text);
+            var code = doc.RootElement.TryGetProperty("code", out var c) ? c.GetString() : "";
+            bool success = (doc.RootElement.TryGetProperty("success", out var s) && s.GetBoolean()) || code == "0";
+            if (success)
+            {
+                return (true, "图书预约申请已成功提交！到馆后将为您保留。");
+            }
+            var msg = doc.RootElement.TryGetProperty("message", out var m) ? m.GetString() : "当前图书暂不可预约（可能在架可直接外借或已被他人预约）";
+            return (false, msg ?? "当前图书暂不可预约");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+}
