@@ -83,9 +83,10 @@
 
 ### 方式一：直接下载开箱即用 (推荐)
 
-前往 [Releases 页面](../../releases) 下载最新的 `HFUTCampusNet-macOS.zip`：
-1. 解压后将 `HFUTCampusNet.app` 拖入 **「访达 -> 应用程序 (Applications)」**；
-2. 双击打开即可使用。
+前往 [Releases 页面](../../releases) 下载对应平台的压缩包：
+
+- **macOS**：下载 `HFUTCampusNet-macOS.zip`，解压后将 `HFUTCampusNet.app` 拖入 **「访达 -> 应用程序 (Applications)」**，再双击打开。
+- **Windows x64**：下载 `HFUTCampusNet-Windows-x64.zip`，解压后运行 `HFUTCampusNet.exe`。轻量版 `HFUTCampusNet-Lightweight.exe` 需要预先安装 .NET 8 Desktop Runtime。
 
 > 💡 **首次打开提示“未知开发者”或“无法验证”？**
 > 因为开源软件未购买苹果商业公证证书，首次打开只需操作一次：

@@ -253,7 +253,7 @@ public class SettingsWindow : Window
 
         _portalPasswordBox = CreateStyledPasswordBox();
         _portalPasswordBox.LostFocus += (_, _) => SaveSettings();
-        stack.Children.Add(CreateFormField("Portal 认证密码：", _portalPasswordBox, "校园网开户密码"));
+        stack.Children.Add(CreateFormField("Portal 认证密码：", _portalPasswordBox, "校园网开户密码；慧新易校授权可在此填写 6 位数字校园卡密码"));
 
         _autoLoginCheck = CreateStyledCheckBox("网络离线或断开时自动登录校园网 (Auto-Login)");
         _autoLoginCheck.Margin = new Thickness(0, 4, 0, 10);
@@ -264,7 +264,7 @@ public class SettingsWindow : Window
 
         _casPasswordBox = CreateStyledPasswordBox();
         _casPasswordBox.LostFocus += (_, _) => SaveSettings();
-        stack.Children.Add(CreateFormField("CAS 统一认证密码：", _casPasswordBox, "用于一卡通、宿舍电费、教务课表及成绩查询"));
+        stack.Children.Add(CreateFormField("CAS 统一认证密码：", _casPasswordBox, "用于 CAS 登录；慧新易校安全键盘授权会从已保存密码中识别 6 位数字校园卡密码"));
 
         var ssoRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 12) };
         var ssoBtn = CreateSecondaryButton("🔐 统一身份认证网页快速登录...", () =>
@@ -318,7 +318,7 @@ public class SettingsWindow : Window
         var bindHuixinBtn = CreateSecondaryButton("⚡ 一键绑定慧新生活 (电费/一卡通)", () =>
         {
             SaveSettings();
-            _cookieStatusBlock.Text = "⏳ 正在通过保存的学号与密码请求慧新生活授权 Token...";
+            _cookieStatusBlock.Text = "⏳ 正在获取慧新易校安全键盘，并使用已保存的 6 位数字校园卡密码授权...";
             ElectricityService.Shared.ObtainHuiXinToken((token, err) =>
             {
                 AppEvents.InvokeOnUI(() =>
@@ -335,7 +335,7 @@ public class SettingsWindow : Window
                     else
                     {
                         UpdateCookieStatusLabel();
-                        MessageBox.Show(this, $"慧新生活授权失败：{err ?? "请核对学号与密码"}", "授权提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        MessageBox.Show(this, $"慧新易校授权失败：{err ?? "请核对学号与 6 位数字校园卡密码"}", "授权提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                     }
                 });
             });

@@ -1195,17 +1195,16 @@ public sealed class CampusCardTransaction
             if (IsRefund) return "退款退费";
             if (IsRecharge) return "圈存充值";
 
-            var m = CleanMerchantName;
-            if (m.Contains("电") || TxType.Contains("电")) return "电费水控";
-            if (m.Contains("浴") || m.Contains("水") || m.Contains("淋浴") || m.Contains("开水")) return "洗浴饮水";
-            if (m.Contains("超市") || m.Contains("商贸") || m.Contains("百货") || m.Contains("便利") || m.Contains("店")) return "超市购物";
-            if (m.Contains("医") || m.Contains("门诊")) return "校医院医疗";
-
+            // macOS 同步策略：普通支出以刷卡时段归类三餐，不再按商户名覆盖餐段。
             var h = HourOfDay;
-            if (h >= 5 && h <= 9) return "早餐 · 食堂";
-            if (h >= 10 && h <= 14) return "午餐 · 食堂";
-            if (h >= 16 && h <= 20) return "晚餐 · 食堂";
-            return "加餐 · 餐饮";
+            if (TimeString.Length >= 13 && int.TryParse(TimeString.Substring(11, 2), out _))
+            {
+                if (h >= 5 && h <= 9) return "早餐 · 餐饮";
+                if (h >= 10 && h <= 14) return "午餐 · 餐饮";
+                if (h >= 16 && h <= 20) return "晚餐 · 餐饮";
+                return "加餐 · 餐饮";
+            }
+            return "餐饮消费";
         }
     }
 

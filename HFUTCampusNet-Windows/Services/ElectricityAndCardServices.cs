@@ -29,6 +29,17 @@ public sealed class ElectricityService
         WriteIndented = true
     };
 
+    private sealed class HuiXinSecureKeyboard
+    {
+        public string? Uuid { get; set; }
+        public string? NumberKeyboard { get; set; }
+    }
+
+    private sealed class HuiXinSecureKeyboardResponse
+    {
+        public HuiXinSecureKeyboard? Data { get; set; }
+    }
+
     private ElectricityService()
     {
         var appData = Path.Combine(
@@ -237,9 +248,7 @@ public sealed class ElectricityService
         });
     }
 
-    /// <summary>
-    /// 静默调用慧新易校 OAuth 登录获取 Token（支持依次尝试校园网密码与信息门户密码，并正确编码特殊字符）
-    /// </summary>
+    /// <summary>新版慧新易校通过服务端安全键盘接收 6 位校园卡密码。</summary>
     public async Task<(string? Token, string? ErrorMessage)> ObtainHuiXinTokenAsync()
     {
         var username = (SettingsManager.Shared.PortalUsername ?? string.Empty).Trim();
@@ -247,19 +256,27 @@ public sealed class ElectricityService
         var casPwd = (SettingsManager.Shared.CasPassword ?? string.Empty).Trim();
 
         var candidates = new List<string>();
-        if (!string.IsNullOrEmpty(portalPwd))
+        if (IsHuiXinCardPassword(portalPwd))
             candidates.Add(portalPwd);
-        if (!string.IsNullOrEmpty(casPwd) && !candidates.Contains(casPwd))
+        if (IsHuiXinCardPassword(casPwd) && !candidates.Contains(casPwd))
             candidates.Add(casPwd);
 
-        if (string.IsNullOrEmpty(username) || candidates.Count == 0)
-        {
-            return (null, "尚未配置学号或密码，请在设置中保存学号与密码，或通过「统一身份认证同步」登录");
-        }
+        if (string.IsNullOrEmpty(username))
+            return (null, "尚未配置慧新易校学号");
+        if (candidates.Count == 0)
+            return (null, "慧新易校已改为安全键盘登录，需要 6 位数字的校园卡密码；请在设置中填写该密码");
 
-        string? lastError = null;
-        foreach (var password in candidates)
+        for (int index = 0; index < candidates.Count; index++)
         {
+            var password = candidates[index];
+            var (keyboard, keyboardError) = await FetchHuiXinSecureKeyboardAsync();
+            if (keyboard == null)
+                return (null, keyboardError);
+
+            var mappedPassword = MapHuiXinCardPassword(password, keyboard);
+            if (mappedPassword == null)
+                return (null, "慧新易校安全键盘数据无效");
+
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Post, "http://121.251.19.62/berserker-auth/oauth/token");
@@ -268,33 +285,164 @@ public sealed class ElectricityService
                 req.Headers.TryAddWithoutValidation(
                     "Authorization",
                     $"Basic {basicAuthorization}");
-                var body = $"username={EncodeFormField(username)}&password={EncodeFormField(password)}&grant_type=password&logintype=sno";
+                var body = $"username={EncodeFormField(username)}&password={EncodeFormField(mappedPassword)}&grant_type=password&logintype=snoNew";
                 req.Content = new StringContent(body, Encoding.UTF8, "application/x-www-form-urlencoded");
 
                 using var resp = await _httpClient.SendAsync(req);
-                var respBytes = await resp.Content.ReadAsByteArrayAsync();
-                var respText = Encoding.UTF8.GetString(respBytes);
+                var respText = await resp.Content.ReadAsStringAsync();
 
-                using var doc = JsonDocument.Parse(respText);
-                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                    doc.RootElement.TryGetProperty("access_token", out var tokenElem) &&
-                    tokenElem.ValueKind == JsonValueKind.String)
+                if (resp.IsSuccessStatusCode)
                 {
-                    var accessToken = tokenElem.GetString();
+                    string? accessToken = null;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(respText);
+                        if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                            doc.RootElement.TryGetProperty("access_token", out var tokenElem) &&
+                            tokenElem.ValueKind == JsonValueKind.String)
+                        {
+                            accessToken = tokenElem.GetString();
+                        }
+                    }
+                    catch (JsonException) { }
+
                     if (!string.IsNullOrWhiteSpace(accessToken))
                     {
-                        SettingsManager.Shared.HuixinAuthToken = accessToken;
-                        return (accessToken, null);
+                        var normalizedToken = NormalizeSynjonesAuthHeader(accessToken);
+                        SettingsManager.Shared.HuixinAuthToken = normalizedToken;
+                        return (normalizedToken, null);
                     }
+
+                    return (null, "慧新易校授权失败，请核对学号与 6 位数字校园卡密码");
                 }
+
+                var (errorCode, serverMessage) = ReadHuiXinOAuthError(respText);
+                if (!string.IsNullOrEmpty(serverMessage))
+                {
+                    serverMessage = serverMessage
+                        .Replace(username, "[账号]", StringComparison.Ordinal)
+                        .Replace(password, "[密码]", StringComparison.Ordinal);
+                    if (serverMessage.Length > 120)
+                        serverMessage = serverMessage[..120];
+                }
+
+                var errorMessage = FormatHuiXinOAuthError((int)resp.StatusCode, errorCode, serverMessage);
+                if (index + 1 < candidates.Count &&
+                    (string.IsNullOrEmpty(errorCode) || errorCode == "invalid_grant"))
+                {
+                    continue;
+                }
+                return (null, errorMessage);
             }
             catch (Exception ex)
             {
-                lastError = ex.Message;
+                return (null, ex.Message);
             }
         }
 
-        return (null, lastError ?? "慧新易校授权失败，请核对学号与密码");
+        return (null, "慧新易校授权失败，请核对学号与 6 位数字校园卡密码");
+    }
+
+    public static string NormalizeSynjonesAuthHeader(string token)
+    {
+        var trimmed = (token ?? string.Empty).Trim();
+        return trimmed.StartsWith("bearer ", StringComparison.OrdinalIgnoreCase)
+            ? trimmed[7..].Trim()
+            : trimmed;
+    }
+
+    private static bool IsHuiXinCardPassword(string password)
+    {
+        return password.Length == 6 && password.All(c => c >= '0' && c <= '9');
+    }
+
+    private async Task<(HuiXinSecureKeyboard? Keyboard, string? ErrorMessage)> FetchHuiXinSecureKeyboardAsync()
+    {
+        try
+        {
+            using var response = await _httpClient.GetAsync("http://121.251.19.62/berserker-secure/keyboard?order=0");
+            var responseText = await response.Content.ReadAsStringAsync();
+            if (!response.IsSuccessStatusCode)
+                return (null, $"获取慧新易校安全键盘失败 (HTTP {(int)response.StatusCode})");
+
+            var parsed = JsonSerializer.Deserialize<HuiXinSecureKeyboardResponse>(responseText, JsonOptions);
+            if (parsed?.Data == null ||
+                string.IsNullOrWhiteSpace(parsed.Data.Uuid) ||
+                string.IsNullOrEmpty(parsed.Data.NumberKeyboard) ||
+                new StringInfo(parsed.Data.NumberKeyboard).LengthInTextElements < 10)
+            {
+                return (null, "慧新易校安全键盘响应无效");
+            }
+
+            return (parsed.Data, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"获取慧新易校安全键盘失败：{ex.Message}");
+        }
+    }
+
+    private static string? MapHuiXinCardPassword(string password, HuiXinSecureKeyboard keyboard)
+    {
+        if (!IsHuiXinCardPassword(password) || string.IsNullOrWhiteSpace(keyboard.Uuid) ||
+            string.IsNullOrEmpty(keyboard.NumberKeyboard))
+        {
+            return null;
+        }
+
+        var keys = new List<string>();
+        var enumerator = StringInfo.GetTextElementEnumerator(keyboard.NumberKeyboard);
+        while (enumerator.MoveNext())
+            keys.Add(enumerator.GetTextElement());
+        if (keys.Count < 10)
+            return null;
+
+        var mapped = string.Concat(password.Select(digit => keys[digit - '0']));
+        return mapped + "$1$" + keyboard.Uuid;
+    }
+
+    private static (string? ErrorCode, string? ServerMessage) ReadHuiXinOAuthError(string responseText)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(responseText);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return (null, null);
+
+            var root = doc.RootElement;
+            string? errorCode = root.TryGetProperty("error", out var errorElem) && errorElem.ValueKind == JsonValueKind.String
+                ? errorElem.GetString()
+                : null;
+            foreach (var key in new[] { "error_description", "message", "msg" })
+            {
+                if (root.TryGetProperty(key, out var messageElem) && messageElem.ValueKind == JsonValueKind.String)
+                {
+                    var message = messageElem.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(message))
+                        return (errorCode, message);
+                }
+            }
+            return (errorCode, null);
+        }
+        catch (JsonException)
+        {
+            return (null, null);
+        }
+    }
+
+    private static string FormatHuiXinOAuthError(int statusCode, string? errorCode, string? serverMessage)
+    {
+        var detail = string.IsNullOrWhiteSpace(serverMessage) ? string.Empty : $"：{serverMessage}";
+        return errorCode switch
+        {
+            "invalid_grant" => $"慧新易校拒绝了学号或校园卡密码 (invalid_grant){detail}",
+            "invalid_client" => $"慧新易校拒绝了应用认证 (invalid_client)，授权配置可能已变更{detail}",
+            "unauthorized_client" => $"慧新易校不允许当前应用使用此授权方式 (unauthorized_client){detail}",
+            "unsupported_grant_type" => $"慧新易校不再接受当前密码授权方式 (unsupported_grant_type){detail}",
+            "invalid_request" => $"慧新易校拒绝了授权请求参数 (invalid_request){detail}",
+            not null => $"慧新易校授权请求失败 (HTTP {statusCode}, {errorCode}){detail}",
+            _ => $"慧新易校授权请求失败 (HTTP {statusCode}){detail}"
+        };
     }
 
     private async Task<(ElectricityData? Data, string? ErrorMessage, bool IsRoomConfigError)> ExecuteFeeQueryAsync(string token)
@@ -305,15 +453,13 @@ public sealed class ElectricityService
         var room = SettingsManager.Shared.DormRoom ?? string.Empty;
         var endNumber = SettingsManager.Shared.DormEndNumber ?? "11";
 
-        var authHeader = token.StartsWith("bearer ", StringComparison.OrdinalIgnoreCase)
-            ? token
-            : $"bearer {token}";
+        var authHeader = NormalizeSynjonesAuthHeader(token);
 
         var formParams = new Dictionary<string, string>();
         bool isXuancheng = campus.Contains("宣城") || campus.Equals("xuancheng", StringComparison.OrdinalIgnoreCase);
         if (isXuancheng)
         {
-            formParams["feeitemid"] = "261";
+            formParams["feeitemid"] = "414";
             formParams["type"] = "IEC";
             var cleanBuilding = new string(building.Where(char.IsDigit).ToArray());
             var cleanRoom = new string(room.Where(char.IsDigit).ToArray());
@@ -337,7 +483,7 @@ public sealed class ElectricityService
         }
         else
         {
-            formParams["feeitemid"] = "1";
+            formParams["feeitemid"] = "408";
             formParams["type"] = "IEC";
             formParams["campus"] = "1sh";
             formParams["level"] = "1";
@@ -351,7 +497,6 @@ public sealed class ElectricityService
         {
             using var req = new HttpRequestMessage(HttpMethod.Post, "http://121.251.19.62/charge/feeitem/getThirdData");
             req.Headers.TryAddWithoutValidation("synjones-auth", authHeader);
-            req.Headers.TryAddWithoutValidation("Authorization", authHeader);
             req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15");
             req.Content = new StringContent(bodyString, Encoding.UTF8, "application/x-www-form-urlencoded");
 
@@ -376,7 +521,7 @@ public sealed class ElectricityService
             if (root.TryGetProperty("code", out var codeElem) &&
                 codeElem.ValueKind == JsonValueKind.Number &&
                 codeElem.TryGetInt32(out int jsonCode) &&
-                jsonCode == 401)
+                (jsonCode == 401 || jsonCode == 403))
             {
                 SettingsManager.Shared.HuixinAuthToken = null;
                 return (null, "登录凭据已过期", false);
@@ -386,10 +531,10 @@ public sealed class ElectricityService
                 ? msgElem.GetString()
                 : null;
 
-            if (!root.TryGetProperty("map", out var mapElem) ||
-                mapElem.ValueKind != JsonValueKind.Object ||
-                !mapElem.TryGetProperty("showData", out var showDataElem) ||
-                showDataElem.ValueKind != JsonValueKind.Object)
+            if (statusCode < 200 || statusCode >= 300)
+                return (null, defaultMsg ?? $"电费服务请求失败 (HTTP {statusCode})", false);
+
+            if (!TryGetFeeShowData(root, out var showDataElem))
             {
                 return (null, defaultMsg ?? "未能获取到电费详情，请核对楼栋与寝室号配置", true);
             }
@@ -524,7 +669,7 @@ public sealed class ElectricityService
     }
 
     /// <summary>
-    /// 离线/校外模式下通过慧新易校查询校园网流量与余额 (feeitemid=281)
+    /// 离线/校外模式下通过慧新易校查询校园网流量与余额 (feeitemid=417)
     /// </summary>
     public async Task<(string? Flow, string? Balance)> FetchSchoolNetInfoFromHuiXinAsync()
     {
@@ -544,13 +689,11 @@ public sealed class ElectricityService
     {
         try
         {
-            var authHeader = token.StartsWith("bearer ", StringComparison.OrdinalIgnoreCase)
-                ? token
-                : $"bearer {token}";
+            var authHeader = NormalizeSynjonesAuthHeader(token);
 
             using var req = new HttpRequestMessage(HttpMethod.Post, "http://121.251.19.62/charge/feeitem/getThirdData");
             req.Headers.TryAddWithoutValidation("synjones-auth", authHeader);
-            req.Content = new StringContent("feeitemid=281&type=IEC&level=0", Encoding.UTF8, "application/x-www-form-urlencoded");
+            req.Content = new StringContent("feeitemid=417&type=IEC&level=0", Encoding.UTF8, "application/x-www-form-urlencoded");
 
             using var resp = await _httpClient.SendAsync(req);
             int httpStatus = (int)resp.StatusCode;
@@ -573,7 +716,7 @@ public sealed class ElectricityService
 
             using (doc)
             {
-                if (httpStatus == 401 || httpStatus == 403 || jsonCode == 401)
+                if (httpStatus == 401 || httpStatus == 403 || jsonCode == 401 || jsonCode == 403)
                 {
                     SettingsManager.Shared.HuixinAuthToken = null;
                     if (allowRetry)
@@ -585,12 +728,12 @@ public sealed class ElectricityService
                     return (null, null);
                 }
 
+                if (httpStatus < 200 || httpStatus >= 300)
+                    return (null, null);
+
                 if (doc == null ||
                     doc.RootElement.ValueKind != JsonValueKind.Object ||
-                    !doc.RootElement.TryGetProperty("map", out var mapElem) ||
-                    mapElem.ValueKind != JsonValueKind.Object ||
-                    !mapElem.TryGetProperty("showData", out var showDataElem) ||
-                    showDataElem.ValueKind != JsonValueKind.Object)
+                    !TryGetFeeShowData(doc.RootElement, out var showDataElem))
                 {
                     return (null, null);
                 }
@@ -644,6 +787,31 @@ public sealed class ElectricityService
         if (showData.TryGetProperty(key, out var elem))
             return JsonElementToString(elem);
         return null;
+    }
+
+    private static bool TryGetFeeShowData(JsonElement root, out JsonElement showData)
+    {
+        showData = default;
+        if (root.ValueKind != JsonValueKind.Object)
+            return false;
+
+        if (root.TryGetProperty("map", out var map) &&
+            map.ValueKind == JsonValueKind.Object &&
+            map.TryGetProperty("showData", out showData) &&
+            showData.ValueKind == JsonValueKind.Object)
+        {
+            return true;
+        }
+
+        if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
+        {
+            if (data.TryGetProperty("showData", out showData) && showData.ValueKind == JsonValueKind.Object)
+                return true;
+            showData = data;
+            return true;
+        }
+
+        return false;
     }
 
     internal static string JsonElementToString(JsonElement elem)
@@ -831,15 +999,12 @@ public sealed class CampusCardService
     private async Task<(CampusCardData? Data, string? ErrorMessage)> ExecuteCardQueryAsync(string token, bool allowRetry)
     {
         int generation = BeginRequestGeneration();
-        var authHeader = token.StartsWith("bearer ", StringComparison.OrdinalIgnoreCase)
-            ? token
-            : $"bearer {token}";
+        var authHeader = ElectricityService.NormalizeSynjonesAuthHeader(token);
 
         try
         {
             using var cardReq = new HttpRequestMessage(HttpMethod.Get, "http://121.251.19.62/berserker-app/ykt/tsm/queryCard");
             cardReq.Headers.TryAddWithoutValidation("synjones-auth", authHeader);
-            cardReq.Headers.TryAddWithoutValidation("Authorization", authHeader);
             cardReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15");
 
             using var resp = await _httpClient.SendAsync(cardReq);
@@ -863,7 +1028,7 @@ public sealed class CampusCardService
 
             using (doc)
             {
-                if (httpStatus == 401 || httpStatus == 403 || jsonCode == 401)
+                if (httpStatus == 401 || httpStatus == 403 || jsonCode == 401 || jsonCode == 403)
                 {
                     SettingsManager.Shared.HuixinAuthToken = null;
                     if (allowRetry)
@@ -967,7 +1132,6 @@ public sealed class CampusCardService
             var url = $"http://121.251.19.62/berserker-search/search/personal/turnover?current={page}&size={size}";
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.TryAddWithoutValidation("synjones-auth", authHeader);
-            req.Headers.TryAddWithoutValidation("Authorization", authHeader);
             req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15");
 
             using var resp = await _httpClient.SendAsync(req);
