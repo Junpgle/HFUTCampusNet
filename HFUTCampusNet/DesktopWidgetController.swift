@@ -206,8 +206,8 @@ public class DesktopWidgetController: NSWindowController, NetworkSpeedMonitorDel
             let glassView = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
             glassView.cornerRadius = 24
             glassView.style = .regular
-            if #available(macOS 27.0, *) {
-                glassView.effectIsInteractive = true
+            if glassView.responds(to: NSSelectorFromString("setEffectIsInteractive:")) {
+                glassView.setValue(true, forKey: "effectIsInteractive")
             }
             let contentHost = HoverTrackingContentView(frame: NSRect(x: 0, y: 0, width: width, height: height))
             contentHost.autoresizingMask = [.width, .height]

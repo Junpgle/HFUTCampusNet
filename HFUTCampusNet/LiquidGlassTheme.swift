@@ -85,8 +85,8 @@ public final class LiquidGlassSurfaceView: NSView {
             glass.cornerRadius = cornerRadius
             glass.tintColor = tintColor
             glass.style = isClear ? .clear : .regular
-            if #available(macOS 27.0, *) {
-                glass.effectIsInteractive = isInteractive
+            if glass.responds(to: NSSelectorFromString("setEffectIsInteractive:")) {
+                glass.setValue(isInteractive, forKey: "effectIsInteractive")
             }
         } else if let vfx = fallbackVisualEffectView {
             vfx.layer?.cornerRadius = cornerRadius
