@@ -894,10 +894,6 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         submenu.addItem(refreshAcademicItem)
     }
 
-    @objc private func openAIAssistantAction() {
-        CampusAIAssistantWindowController.shared.showAssistant()
-    }
-
     @objc private func openGradeWindowAction() {
         AcademicWindowController.shared.showWindow(mode: 0)
     }

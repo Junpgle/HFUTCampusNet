@@ -38,7 +38,7 @@ public class UpdateChecker {
         if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !ver.isEmpty {
             return ver
         }
-        return "2.4.2"
+        return "3.0.0"
     }
 
     /// 检查 GitHub Releases 最新版本

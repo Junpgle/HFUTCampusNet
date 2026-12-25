@@ -36,8 +36,6 @@ public struct CampusSettingsView: View {
     @State private var autoCheckUpdate: Bool = true
     @State private var showCredits: Bool = false
 
-    @State private var aiAgentId: String = CampusAIEndpoint.defaultAgentID
-    @State private var aiModelId: String = CampusAIEndpoint.defaultModelID
     @State private var isLoaded: Bool = false
 
     private let campusOptions = ["宣城校区", "合肥翡翠湖校区", "合肥屯溪路校区"]
@@ -60,7 +58,6 @@ public struct CampusSettingsView: View {
                 courseCard
                 dormCard
                 campusCardBudgetCard
-                aiConfigCard
                 appearanceAndRefreshCard
                 powerAndUpdateCard
                 aboutCard
@@ -428,37 +425,6 @@ public struct CampusSettingsView: View {
         .contentCardSurface(cornerRadius: 16)
     }
 
-    private var aiConfigCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("校园 AI 配置", systemImage: "sparkles")
-                    .font(.system(size: 14, weight: .semibold))
-                Spacer()
-                Button("应用配置") {
-                    saveAIFields()
-                    store.showToast("已保存校园 AI 配置")
-                }
-                .liquidGlassButton(prominent: false)
-                .controlSize(.small)
-            }
-
-            Divider().opacity(0.35)
-
-            formRow("智能体 ID") {
-                TextField(CampusAIEndpoint.defaultAgentID, text: $aiAgentId)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, design: .monospaced))
-            }
-            formRow("模型 ID") {
-                TextField(CampusAIEndpoint.defaultModelID, text: $aiModelId)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, design: .monospaced))
-            }
-        }
-        .padding(18)
-        .contentCardSurface(cornerRadius: 16)
-    }
-
     private var appearanceAndRefreshCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("状态栏、桌面小组件与刷新", systemImage: "menubar.rectangle")
@@ -636,10 +602,6 @@ public struct CampusSettingsView: View {
         powerSaverApplyOnAC = s.powerSaverApplyOnAC
         hideSpeedOnBattery = s.hideSpeedOnBattery
         autoCheckUpdate = s.autoCheckUpdate
-
-        let defaults = UserDefaults.standard
-        aiAgentId = defaults.string(forKey: "campus_ai_agent_id") ?? CampusAIEndpoint.defaultAgentID
-        aiModelId = defaults.string(forKey: "campus_ai_model_id") ?? CampusAIEndpoint.defaultModelID
     }
 
     private func saveAccountFields() {
@@ -678,14 +640,6 @@ public struct CampusSettingsView: View {
         if let t = Double(cardLowThreshold.trimmingCharacters(in: .whitespacesAndNewlines)), t >= 0 {
             s.campusCardLowWarningThreshold = t
         }
-    }
-
-    private func saveAIFields() {
-        let defaults = UserDefaults.standard
-        let trimmedAgent = aiAgentId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedModel = aiModelId.trimmingCharacters(in: .whitespacesAndNewlines)
-        defaults.set(trimmedAgent.isEmpty ? CampusAIEndpoint.defaultAgentID : trimmedAgent, forKey: "campus_ai_agent_id")
-        defaults.set(trimmedModel.isEmpty ? CampusAIEndpoint.defaultModelID : trimmedModel, forKey: "campus_ai_model_id")
     }
 
     private func checkGatewayStatus() {

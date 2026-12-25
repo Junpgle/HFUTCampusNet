@@ -278,16 +278,6 @@ public struct CampusDashboardView: View {
                 ) {
                     store.openStudentPortrait()
                 }
-
-                BentoCardButton(
-                    title: "校园 AI 助手",
-                    symbol: "sparkles",
-                    accent: .pink,
-                    value: "AI 对话",
-                    detail: "合工大校内智能助手 · Beta"
-                ) {
-                    store.openAIAssistant()
-                }
             }
         }
     }

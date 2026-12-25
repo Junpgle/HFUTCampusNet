@@ -30,8 +30,8 @@ APP_RELEASE_TAG="${APP_RELEASE_TAG#V}"
 if [[ "$APP_RELEASE_TAG" =~ ^([0-9]+\.[0-9]+\.[0-9]+)([-+][0-9A-Za-z.-]+)?$ ]]; then
     APP_MARKETING_VERSION="${BASH_REMATCH[1]}"
 else
-    APP_RELEASE_TAG="2.4.2"
-    APP_MARKETING_VERSION="2.4.2"
+    APP_RELEASE_TAG="3.0.0"
+    APP_MARKETING_VERSION="3.0.0"
 fi
 
 mkdir -p "$MACOS_DIR"
@@ -75,14 +75,9 @@ SOURCES=(
     "HFUTCampusNet/DesktopWidgetController.swift"
     "HFUTCampusNet/LoginWebViewController.swift"
     "HFUTCampusNet/SettingsWindowController.swift"
-    "HFUTCampusNet/CampusAIFlowSupport.swift"
-    "HFUTCampusNet/CampusAIAttachmentSupport.swift"
-    "HFUTCampusNet/CampusAIViewSupport.swift"
     "HFUTCampusNet/CampusAICasLoginSupport.swift"
     "HFUTCampusNet/CampusAICasLoginPanel.swift"
     "HFUTCampusNet/HFUTCASLoginCoordinator.swift"
-    "HFUTCampusNet/CampusAIHistoryPopoverViewController.swift"
-    "HFUTCampusNet/CampusAIAssistantWindowController.swift"
     "HFUTCampusNet/LiquidGlassTheme.swift"
     "HFUTCampusNet/LiquidGlassSwiftUI.swift"
     "HFUTCampusNet/CampusAppStore.swift"
@@ -93,7 +88,6 @@ SOURCES=(
     "HFUTCampusNet/CampusAcademicView.swift"
     "HFUTCampusNet/CampusEmptyClassroomView.swift"
     "HFUTCampusNet/CampusLibraryView.swift"
-    "HFUTCampusNet/CampusAIAssistantView.swift"
     "HFUTCampusNet/CampusSettingsView.swift"
     "HFUTCampusNet/CampusOnboardingView.swift"
     "HFUTCampusNet/CampusMainWindowController.swift"

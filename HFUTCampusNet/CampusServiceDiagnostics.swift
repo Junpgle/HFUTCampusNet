@@ -13,7 +13,6 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
     case oneForm
     case ehallPortrait
     case library
-    case campusAI
 
     public var id: String { rawValue }
 
@@ -28,7 +27,6 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
         case .oneForm: return "一表通排名服务"
         case .ehallPortrait: return "EHALL 综合画像"
         case .library: return "图书馆与 OPAC"
-        case .campusAI: return "校园 AI 助手"
         }
     }
 
@@ -43,7 +41,6 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
         case .oneForm: return URL(string: "https://oneform.hfut.edu.cn/")!
         case .ehallPortrait: return URL(string: "https://ehall.hfut.edu.cn/")!
         case .library: return URL(string: "https://lib.hfut.edu.cn/")!
-        case .campusAI: return URL(string: "https://aipt.hfut.edu.cn/")!
         }
     }
 
@@ -66,7 +63,6 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
         case .oneForm: return "chart.bar.doc.horizontal"
         case .ehallPortrait: return "person.text.rectangle.fill"
         case .library: return "books.vertical.fill"
-        case .campusAI: return "sparkles"
         }
     }
 
@@ -81,7 +77,6 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
         case .oneForm: return .mint
         case .ehallPortrait: return .teal
         case .library: return .brown
-        case .campusAI: return .pink
         }
     }
 
@@ -109,8 +104,6 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
             return [.jwglApp, .eamsCourse, .casSSO]
         case .library:
             return [.library, .casSSO]
-        case .aiAssistant:
-            return [.campusAI, .casSSO]
         }
     }
 }
@@ -651,20 +644,6 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
                     summary: hasToken ? "图书馆服务可达，借阅凭证已就绪" : "图书馆服务可达（馆藏可检索），借阅需先统一认证",
                     checkedAt: now,
                     quickFix: hasToken ? .none : .openUnifiedSSO
-                )
-            }
-
-        case .campusAI:
-            if (200...499).contains(statusCode) {
-                let hasAuth = !(s.casTgcCookie ?? "").isEmpty || !s.casPassword.isEmpty
-                return CampusDiagnosticItemResult(
-                    id: service,
-                    status: hasAuth ? .healthy : .warning,
-                    latencyMs: latencyMs,
-                    httpStatusCode: statusCode,
-                    summary: hasAuth ? "校园 AI 服务可达，登录凭证已就绪" : "校园 AI 服务可达，尚未配置 CAS 密码或登录会话",
-                    checkedAt: now,
-                    quickFix: hasAuth ? .none : .openUnifiedSSO
                 )
             }
 

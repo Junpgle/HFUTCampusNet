@@ -24,7 +24,7 @@ public enum OnboardingStep: Int, CaseIterable, Hashable {
 
     public var subtitle: String {
         switch self {
-        case .welcome: return "一站式管理校园网、课表、成绩、电费、空教室与校园 AI"
+        case .welcome: return "一站式管理校园网、课表、成绩、电费、空教室与图书馆"
         case .campusNetwork: return "填写学号与校园网密码，连入校园网时自动登录网关"
         case .casAuth: return "用于同步课程表、成绩单、排考、一卡通与综合画像"
         case .dormElectricity: return "绑定宿舍房间后可实时监测电费余额，并自动匹配空教室校区"

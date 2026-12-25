@@ -11,7 +11,6 @@ public enum CampusMainSection: Int, CaseIterable, Identifiable, Hashable {
     case academic
     case emptyClassroom
     case library
-    case aiAssistant
     case settings
 
     public var id: Int { rawValue }
@@ -25,7 +24,6 @@ public enum CampusMainSection: Int, CaseIterable, Identifiable, Hashable {
         case .academic: return "教务学业"
         case .emptyClassroom: return "空教室"
         case .library: return "图书馆"
-        case .aiAssistant: return "校园 AI"
         case .settings: return "偏好设置"
         }
     }
@@ -39,7 +37,6 @@ public enum CampusMainSection: Int, CaseIterable, Identifiable, Hashable {
         case .academic: return "成绩单 · 排考校历 · 培养方案 · 教材评教"
         case .emptyClassroom: return "自习室空闲查询与推荐"
         case .library: return "借阅管理与馆藏检索"
-        case .aiAssistant: return "合工大校园 AI 对话助手（Beta）"
         case .settings: return "账号配置 · 省电策略 · 应用更新"
         }
     }
@@ -53,7 +50,6 @@ public enum CampusMainSection: Int, CaseIterable, Identifiable, Hashable {
         case .academic: return "graduationcap"
         case .emptyClassroom: return "building.2"
         case .library: return "books.vertical"
-        case .aiAssistant: return "sparkles"
         case .settings: return "gearshape"
         }
     }
@@ -178,9 +174,6 @@ private struct CampusMainShellView: View {
                     sidebarRow(.emptyClassroom)
                     sidebarRow(.library)
                 }
-                Section("智能工具") {
-                    sidebarRow(.aiAssistant)
-                }
                 Section("系统") {
                     sidebarRow(.settings)
                 }
@@ -207,8 +200,6 @@ private struct CampusMainShellView: View {
                         CampusEmptyClassroomView(store: store)
                     case .library:
                         CampusLibraryView(store: store)
-                    case .aiAssistant:
-                        CampusAIAssistantView(store: store)
                     case .settings:
                         CampusSettingsView(store: store)
                     }
@@ -273,7 +264,7 @@ private struct CampusMainShellView: View {
             Label("诊断连接", systemImage: "stethoscope")
         }
         .keyboardShortcut("d", modifiers: [.command, .shift])
-        .help(allServices ? "诊断全部 10 项校园服务连接 (⇧⌘D)" : "诊断当前服务连接状态 (⇧⌘D)")
+        .help(allServices ? "诊断全部校园服务连接 (⇧⌘D)" : "诊断当前服务连接状态 (⇧⌘D)")
     }
 
     @ViewBuilder
@@ -561,42 +552,6 @@ private struct CampusMainShellView: View {
                 .disabled(!store.librarySearchHasQuery || store.libraryIsSearching)
             }
 
-        case .aiAssistant:
-            diagnosticsToolbarButton()
-
-            if !store.aiIsDisplayingLogin {
-                Button {
-                    store.aiShowHistoryToken &+= 1
-                } label: {
-                    Label("历史会话", systemImage: "clock.arrow.circlepath")
-                }
-                .disabled(store.aiIsSending)
-                .help("查看 AI 历史会话")
-
-                Button {
-                    CampusAIAssistantWindowController.shared.triggerNewSession()
-                } label: {
-                    Label("新建会话", systemImage: "square.and.pencil")
-                }
-                .keyboardShortcut("n", modifiers: .command)
-                .disabled(store.aiIsSending)
-                .help("新建 AI 对话 (⌘N)")
-
-                Button {
-                    CampusAIAssistantWindowController.shared.triggerShowPortal()
-                } label: {
-                    Label("信息门户", systemImage: "safari")
-                }
-                .help("打开信息门户 / 登录页")
-            } else {
-                Button {
-                    CampusAIAssistantWindowController.shared.triggerShowChat()
-                } label: {
-                    Label("返回聊天", systemImage: "bubble.left.and.bubble.right")
-                }
-                .help("返回 AI 聊天界面")
-            }
-
         case .settings:
             toolbarButton(
                 title: "刷新状态",
@@ -753,7 +708,6 @@ private struct CampusMainShellView: View {
             case .academic: return "5"
             case .emptyClassroom: return "6"
             case .library: return "7"
-            case .aiAssistant: return "8"
             case .settings: return ","
             }
         }()
@@ -877,15 +831,6 @@ public final class CampusMainWindowController: NSWindowController, NSWindowDeleg
             CampusAppStore.shared.openLibrary()
         } else {
             LibraryWindowController.shared.prepareLibraryView()
-        }
-        bringWindowToFront()
-    }
-
-    public func showAIAssistant() {
-        if #available(macOS 13.0, *) {
-            CampusAppStore.shared.openAIAssistant()
-        } else {
-            CampusAIAssistantWindowController.shared.prepareAssistant()
         }
         bringWindowToFront()
     }

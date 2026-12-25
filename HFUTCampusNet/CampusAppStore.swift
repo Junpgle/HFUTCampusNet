@@ -52,9 +52,6 @@ public final class CampusAppStore: ObservableObject {
     @Published public var librarySearchRefreshToken: Int = 0
     @Published public var librarySearchHasQuery: Bool = false
     @Published public var libraryIsSearching: Bool = false
-    @Published public var aiIsDisplayingLogin: Bool = false
-    @Published public var aiIsSending: Bool = false
-    @Published public var aiShowHistoryToken: Int = 0
     @Published public var kickingDeviceSessionIds: Set<String> = []
     @Published public var showDiagnosticsSheet: Bool = false
     @Published public var diagnosticsFocusServices: [CampusDiagnosticServiceID] = CampusDiagnosticServiceID.allCases
@@ -532,8 +529,8 @@ public final class CampusAppStore: ObservableObject {
             switch section {
             case .academic:
                 AcademicService.shared.markAllGradesAsRead()
-            case .dashboard, .historyStats, .studentPortrait, .courseSchedule, .emptyClassroom, .library, .aiAssistant, .settings:
-                break // 全部 9 个模块已统一为原生 SwiftUI Liquid Glass 视图
+            case .dashboard, .historyStats, .studentPortrait, .courseSchedule, .emptyClassroom, .library, .settings:
+                break // 全部 8 个模块已统一为原生 SwiftUI Liquid Glass 视图
             }
         }
     }
@@ -620,10 +617,6 @@ public final class CampusAppStore: ObservableObject {
 
     public func openLibrary() {
         selectedSection = .library
-    }
-
-    public func openAIAssistant() {
-        selectedSection = .aiAssistant
     }
 
     public func openSettings() {
