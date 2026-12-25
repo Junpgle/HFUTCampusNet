@@ -25,6 +25,8 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
     private int _lastTab = -1;
     private bool _showAllRecords;
     private bool _devicesExpanded;
+    private bool _animateNextRender = true;
+    private readonly Dictionary<int, string> _lastChartSignatures = new();
 
     public CampusUsageStatsView()
     {
@@ -41,25 +43,43 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
 
     public void RefreshView()
     {
+        bool isTabSwitch = _lastTab != -1 && _lastTab != _store.UsageTab;
         if (_lastTab != _store.UsageTab)
         {
             _lastTab = _store.UsageTab;
             _showAllRecords = false;
+            _animateNextRender = true;
         }
+
+        bool shouldAnimate = _animateNextRender;
+        _animateNextRender = false;
 
         _contentStack.Children.Clear();
         UIElement section = _store.UsageTab switch
         {
-            0 => BuildNetworkSection(),
-            1 => BuildElectricitySection(),
-            _ => BuildCampusCardSection()
+            0 => BuildNetworkSection(shouldAnimate),
+            1 => BuildElectricitySection(shouldAnimate),
+            _ => BuildCampusCardSection(shouldAnimate)
         };
         _contentStack.Children.Add(section);
+        if (isTabSwitch) CampusMotion.ApplyPageTransition(_contentStack, yOffset: 6);
+    }
+
+    private bool CheckChartRedraw(int tab, IReadOnlyList<LiquidGlassBarDatum> data)
+    {
+        string sig = string.Join("|", data.Select(d => $"{d.Label}:{d.Value:F2}"));
+        if (_lastChartSignatures.TryGetValue(tab, out var prev))
+        {
+            _lastChartSignatures[tab] = sig;
+            return prev != sig;
+        }
+        _lastChartSignatures[tab] = sig;
+        return false;
     }
 
     // MARK: - Tab 0: 校园网
 
-    private UIElement BuildNetworkSection()
+    private UIElement BuildNetworkSection(bool animate)
     {
         var root = new StackPanel();
         double todayMB = Math.Max(0, _store.TodayFlowMB);
@@ -71,6 +91,7 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
             ("本月已用", FormatMB(monthMB), ThemeManager.Shared.ColorIndigo),
             ("账户余额", _store.NetworkData.Balance, ThemeManager.Shared.ColorGreen));
         kpiRow.Margin = new Thickness(0, 0, 0, 14);
+        if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
         root.Children.Add(kpiRow);
 
         var progStack = new StackPanel();
@@ -113,6 +134,7 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
         progStack.Children.Add(metaRow);
         var progCard = LiquidGlassUI.CreateGlassCard(progStack, cornerRadius: 18, padding: new Thickness(18));
         progCard.Margin = new Thickness(0, 0, 0, 14);
+        if (animate) CampusMotion.ApplyStaggeredAppear(progCard, 1);
         root.Children.Add(progCard);
 
         // 在线终端列表（可折叠）
@@ -208,13 +230,14 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
             return new LiquidGlassBarDatum(shortDate, rec.DailyDeltaMB, label);
         }).ToList();
 
-        var chart = LiquidGlassUI.CreateBarChartCard("近 10 日流量趋势", chartData, ThemeManager.Shared.ColorBlue);
+        var chart = LiquidGlassUI.CreateBarChartCard("近 10 日流量趋势", chartData, ThemeManager.Shared.ColorBlue, CheckChartRedraw(0, chartData));
         chart.Margin = new Thickness(0, 0, 0, 14);
+        if (animate) CampusMotion.ApplyStaggeredAppear(chart, 2);
         root.Children.Add(chart);
 
         // 明细列表
         int limit = _showAllRecords ? records.Count : Math.Min(records.Count, 15);
-        root.Children.Add(BuildRecordSection("每日流量明细", records.Count, limit,
+        var recordSection = BuildRecordSection("每日流量明细", records.Count, limit,
             records.Take(limit).Select(rec =>
             {
                 var row = new DockPanel();
@@ -251,14 +274,16 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
                     VerticalAlignment = VerticalAlignment.Center
                 });
                 return LiquidGlassUI.CreateContentCard(row, cornerRadius: 12, padding: new Thickness(16, 10, 16, 10));
-            }).ToList()));
+            }).ToList());
+        if (animate) CampusMotion.ApplyStaggeredAppear(recordSection, 3);
+        root.Children.Add(recordSection);
 
         return root;
     }
 
     // MARK: - Tab 1: 宿舍电费
 
-    private UIElement BuildElectricitySection()
+    private UIElement BuildElectricitySection(bool animate)
     {
         var root = new StackPanel();
         var records = CampusHistoryManager.Shared.GetPastDaysElectricityRecords(30)
@@ -272,6 +297,7 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
             ("剩余电量", elec?.DisplayPower ?? "--", ThemeManager.Shared.ColorBlue),
             ("近 7 日均耗", avgCost > 0 ? $"{avgCost:F2} 元/天" : "--", ThemeManager.Shared.ColorTeal));
         kpiRow.Margin = new Thickness(0, 0, 0, 14);
+        if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
         root.Children.Add(kpiRow);
 
         if (elec?.BalanceRMB is double bal)
@@ -283,6 +309,7 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
                 elec.IsLowBalance ? ThemeManager.Shared.ColorRed : ThemeManager.Shared.ColorOrange);
             var barCard = LiquidGlassUI.CreateGlassCard(bar, cornerRadius: 18, padding: new Thickness(18));
             barCard.Margin = new Thickness(0, 0, 0, 14);
+            if (animate) CampusMotion.ApplyStaggeredAppear(barCard, 1);
             root.Children.Add(barCard);
         }
 
@@ -291,12 +318,13 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
             string shortDate = rec.DateString.Length >= 5 ? rec.DateString[^5..] : rec.DateString;
             return new LiquidGlassBarDatum(shortDate, Math.Max(0, rec.DailyCostRMB), $"{rec.DailyCostRMB:F1}元");
         }).ToList();
-        var chart = LiquidGlassUI.CreateBarChartCard("近 10 日电费消耗", chartData, ThemeManager.Shared.ColorOrange);
+        var chart = LiquidGlassUI.CreateBarChartCard("近 10 日电费消耗", chartData, ThemeManager.Shared.ColorOrange, CheckChartRedraw(1, chartData));
         chart.Margin = new Thickness(0, 0, 0, 14);
+        if (animate) CampusMotion.ApplyStaggeredAppear(chart, 2);
         root.Children.Add(chart);
 
         int limit = _showAllRecords ? records.Count : Math.Min(records.Count, 15);
-        root.Children.Add(BuildRecordSection("每日用电记录", records.Count, limit,
+        var recordSection = BuildRecordSection("每日用电记录", records.Count, limit,
             records.Take(limit).Select(rec =>
             {
                 var row = new DockPanel();
@@ -333,14 +361,16 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
                     VerticalAlignment = VerticalAlignment.Center
                 });
                 return LiquidGlassUI.CreateContentCard(row, cornerRadius: 12, padding: new Thickness(16, 10, 16, 10));
-            }).ToList()));
+            }).ToList());
+        if (animate) CampusMotion.ApplyStaggeredAppear(recordSection, 3);
+        root.Children.Add(recordSection);
 
         return root;
     }
 
     // MARK: - Tab 2: 校园一卡通
 
-    private UIElement BuildCampusCardSection()
+    private UIElement BuildCampusCardSection(bool animate)
     {
         var root = new StackPanel();
         var card = _store.CampusCardData;
@@ -356,6 +386,7 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
             ("今日消费", $"{todayExpense:F2} 元", ThemeManager.Shared.ColorOrange),
             ("本月支出", $"{monthExpense:F2} 元", ThemeManager.Shared.ColorTeal));
         kpiRow.Margin = new Thickness(0, 0, 0, 14);
+        if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
         root.Children.Add(kpiRow);
 
         var budgetStack = new StackPanel();
@@ -380,6 +411,7 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
 
         var budgetCard = LiquidGlassUI.CreateGlassCard(budgetStack, cornerRadius: 18, padding: new Thickness(18));
         budgetCard.Margin = new Thickness(0, 0, 0, 14);
+        if (animate) CampusMotion.ApplyStaggeredAppear(budgetCard, 1);
         root.Children.Add(budgetCard);
 
         var monthlyTotals = tx.Where(t => t.IsExpense)
@@ -393,12 +425,13 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
                 return new LiquidGlassBarDatum(lbl, sum, $"{sum:F0}元");
             }).ToList();
 
-        var chart = LiquidGlassUI.CreateBarChartCard("月度消费趋势", monthlyTotals, ThemeManager.Shared.ColorTeal);
+        var chart = LiquidGlassUI.CreateBarChartCard("月度消费趋势", monthlyTotals, ThemeManager.Shared.ColorTeal, CheckChartRedraw(2, monthlyTotals));
         chart.Margin = new Thickness(0, 0, 0, 14);
+        if (animate) CampusMotion.ApplyStaggeredAppear(chart, 2);
         root.Children.Add(chart);
 
         int limit = _showAllRecords ? tx.Count : Math.Min(tx.Count, 20);
-        root.Children.Add(BuildRecordSection("交易流水", tx.Count, limit,
+        var recordSection = BuildRecordSection("交易流水", tx.Count, limit,
             tx.Take(limit).Select(item =>
             {
                 var row = new DockPanel();
@@ -440,7 +473,9 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
                 });
                 row.Children.Add(info);
                 return LiquidGlassUI.CreateContentCard(row, cornerRadius: 12, padding: new Thickness(16, 10, 16, 10));
-            }).ToList()));
+            }).ToList());
+        if (animate) CampusMotion.ApplyStaggeredAppear(recordSection, 3);
+        root.Children.Add(recordSection);
 
         return root;
     }

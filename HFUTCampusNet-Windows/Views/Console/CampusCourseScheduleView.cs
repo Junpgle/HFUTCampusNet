@@ -42,6 +42,7 @@ public sealed class CampusCourseScheduleView : System.Windows.Controls.UserContr
     private readonly Border _footerBar = new();
     private readonly Canvas _timelineCanvas = new();
     private readonly DispatcherTimer _clockTimer;
+    private int _lastRenderedWeek = -1;
 
     public CampusCourseScheduleView()
     {
@@ -115,7 +116,13 @@ public sealed class CampusCourseScheduleView : System.Windows.Controls.UserContr
             };
         }
 
+        bool weekChanged = _lastRenderedWeek != -1 && _lastRenderedWeek != _store.CourseWeek;
+        _lastRenderedWeek = _store.CourseWeek;
         RenderTimelineGrid();
+        if (weekChanged)
+        {
+            CampusMotion.ApplyScaleFadeTransition(_timelineCanvas, fromScale: 0.99);
+        }
     }
 
     private void RenderWeekdayHeader()

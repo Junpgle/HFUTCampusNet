@@ -24,8 +24,11 @@ public sealed class CampusDashboardView : System.Windows.Controls.UserControl
     };
     private readonly Grid _bentoGrid = new();
     private int _currentBentoColumns = 4;
+    private ContentControl? _casStatusHost;
     private TextBlock? _portalStatusText;
-    private Ellipse? _portalStatusDot;
+    private CampusPulsingStatusDot? _portalStatusDot;
+    private bool _animateNextRender = true;
+    private bool _hasRenderedOnce;
 
     public CampusDashboardView()
     {
@@ -47,35 +50,48 @@ public sealed class CampusDashboardView : System.Windows.Controls.UserControl
 
         Content = scroll;
         _store.SpeedChanged += () => AppEvents.InvokeOnUI(UpdatePortalSpeedTextOnly);
+        _store.AuthStateChanged += () => AppEvents.InvokeOnUI(UpdateAuthPillsOnly);
         ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(RefreshView);
         RefreshView();
     }
 
     public void OnActivated()
     {
-        _store.SyncAllSnapshots();
+        _store.SyncAllSnapshots(CampusStoreChangeArea.None);
         if (_store.CasLoginState.Kind == CampusAuthCheckKind.Unknown
             || !_store.LastAuthCheckTime.HasValue
             || (CourseCalendarHelper.BeijingNow - _store.LastAuthCheckTime.Value).TotalSeconds > 60)
         {
             _ = _store.CheckLoginValidityAsync(showToastOnFinish: false);
         }
+        // 已渲染过时仅就地刷新状态胶囊，不再整页重建或打断动画
+        if (_hasRenderedOnce)
+        {
+            UpdateAuthPillsOnly();
+            return;
+        }
+        _animateNextRender = true;
         RefreshView();
     }
 
     public void RefreshView()
     {
+        bool shouldAnimate = _animateNextRender;
+        _animateNextRender = false;
+        _hasRenderedOnce = true;
         _contentStack.Children.Clear();
 
         var hero = BuildHeroSection();
         hero.Margin = new Thickness(0, 0, 0, 18);
+        if (shouldAnimate) CampusMotion.ApplyStaggeredAppear(hero, 0);
         _contentStack.Children.Add(hero);
 
         var overviewRow = BuildTodayOverviewRow();
         overviewRow.Margin = new Thickness(0, 0, 0, 18);
+        if (shouldAnimate) CampusMotion.ApplyStaggeredAppear(overviewRow, 1);
         _contentStack.Children.Add(overviewRow);
 
-        RebuildBentoLayout();
+        RebuildBentoLayout(shouldAnimate);
         _contentStack.Children.Add(_bentoGrid);
     }
 
@@ -127,9 +143,12 @@ public sealed class CampusDashboardView : System.Windows.Controls.UserControl
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Top
         };
-        var casPill = BuildCasStatusPill();
-        casPill.Margin = new Thickness(0, 0, 8, 0);
-        pills.Children.Add(casPill);
+        _casStatusHost = new ContentControl
+        {
+            Content = BuildCasStatusPill(),
+            Margin = new Thickness(0, 0, 8, 0)
+        };
+        pills.Children.Add(_casStatusHost);
         pills.Children.Add(BuildPortalStatusPill());
         DockPanel.SetDock(pills, Dock.Right);
         topRow.Children.Add(pills);
@@ -254,13 +273,12 @@ public sealed class CampusDashboardView : System.Windows.Controls.UserControl
         }, initialRadius: 12);
 
         var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        _portalStatusDot = new Ellipse
+        _portalStatusDot = new CampusPulsingStatusDot(
+            dotColor,
+            isPulsing: online && !_store.IsSpeedMonitorSleeping,
+            size: 8.0)
         {
-            Width = 7.5,
-            Height = 7.5,
-            Fill = LiquidGlassUI.FrozenBrush(dotColor),
-            Margin = new Thickness(0, 0, 7, 0),
-            VerticalAlignment = VerticalAlignment.Center
+            Margin = new Thickness(0, 0, 7, 0)
         };
         row.Children.Add(_portalStatusDot);
         _portalStatusText = new TextBlock
@@ -276,12 +294,19 @@ public sealed class CampusDashboardView : System.Windows.Controls.UserControl
         return pill;
     }
 
+    private void UpdateAuthPillsOnly()
+    {
+        if (_casStatusHost != null)
+            _casStatusHost.Content = BuildCasStatusPill();
+        UpdatePortalSpeedTextOnly();
+    }
+
     private void UpdatePortalSpeedTextOnly()
     {
         if (_portalStatusText == null || _portalStatusDot == null) return;
         var online = _store.IsPortalOnline;
         var dotColor = online ? ThemeManager.Shared.ColorGreen : ThemeManager.Shared.ColorOrange;
-        _portalStatusDot.Fill = LiquidGlassUI.FrozenBrush(dotColor);
+        _portalStatusDot.Update(dotColor, isPulsing: online && !_store.IsSpeedMonitorSleeping);
         _portalStatusText.Text = _store.IsSpeedMonitorSleeping
             ? (online ? "已在线" : "未认证")
             : $"{(online ? "已在线" : "未认证")} · {_store.SpeedCompact}";
@@ -425,7 +450,26 @@ public sealed class CampusDashboardView : System.Windows.Controls.UserControl
 
                 if (ongoing)
                 {
-                    var badge = LiquidGlassUI.CreatePillBadge("进行中", ThemeManager.Shared.ColorBlue, fontSize: 10.5);
+                    var liveRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    liveRow.Children.Add(new CampusPulsingStatusDot(ThemeManager.Shared.ColorBlue, isPulsing: true, size: 5.5)
+                    {
+                        Margin = new Thickness(0, 0, 5, 0)
+                    });
+                    liveRow.Children.Add(new TextBlock
+                    {
+                        Text = "进行中",
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = LiquidGlassUI.FrozenBrush(ThemeManager.Shared.ColorBlue),
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    var badge = LiquidGlassUI.ApplyCapsuleRadius(new Border
+                    {
+                        Padding = new Thickness(7, 2, 7, 2),
+                        Background = LiquidGlassUI.FrozenBrush(LiquidGlassUI.WithAlpha(ThemeManager.Shared.ColorBlue, 36)),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Child = liveRow
+                    }, initialRadius: 9);
                     DockPanel.SetDock(badge, Dock.Right);
                     row.Children.Add(badge);
                 }
@@ -457,7 +501,7 @@ public sealed class CampusDashboardView : System.Windows.Controls.UserControl
 
     // MARK: - 8 张 Bento 液态玻璃卡片
 
-    private void RebuildBentoLayout()
+    private void RebuildBentoLayout(bool animate = false)
     {
         _bentoGrid.Children.Clear();
         _bentoGrid.ColumnDefinitions.Clear();
@@ -478,6 +522,8 @@ public sealed class CampusDashboardView : System.Windows.Controls.UserControl
             int c = i % cols;
             var card = tiles[i];
             card.Margin = new Thickness(c == 0 ? 0 : 7, r == 0 ? 0 : 7, c == cols - 1 ? 0 : 7, r == rows - 1 ? 0 : 7);
+            if (animate)
+                CampusMotion.ApplyStaggeredAppear(card, Math.Min(7, i + 2), yOffset: 10);
             Grid.SetRow(card, r);
             Grid.SetColumn(card, c);
             _bentoGrid.Children.Add(card);
@@ -718,6 +764,7 @@ public sealed class CampusDashboardView : System.Windows.Controls.UserControl
 
         var card = LiquidGlassUI.CreateGlassCard(stack, cornerRadius: 20, padding: new Thickness(16), interactive: true);
         card.MinHeight = 126;
+        CampusMotion.ApplyHoverLift(card, scale: 1.012, yOffset: -2.0, accent: accent);
         card.MouseLeftButtonUp += (_, _) => onClick();
         return card;
     }

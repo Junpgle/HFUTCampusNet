@@ -245,14 +245,11 @@ public sealed class CampusOnboardingWindow : Window
 
         RenderFooter();
 
-        if (animate && _pageHost.RenderTransform is TranslateTransform tt)
+        if (animate && !CampusMotion.ReduceMotion && _pageHost.RenderTransform is TranslateTransform tt)
         {
-            _pageHost.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)));
-            tt.BeginAnimation(TranslateTransform.XProperty,
-                new DoubleAnimation(_direction >= 0 ? 28 : -28, 0, TimeSpan.FromMilliseconds(240))
-                {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-                });
+            var dur = new Duration(TimeSpan.FromMilliseconds(220));
+            CampusMotion.AnimateDouble(_pageHost, OpacityProperty, 0.0, 1.0, dur, TimeSpan.Zero, CampusMotion.SnappyEase, v => _pageHost.Opacity = v);
+            CampusMotion.AnimateDouble(tt, TranslateTransform.XProperty, _direction >= 0 ? 28.0 : -28.0, 0.0, new Duration(TimeSpan.FromMilliseconds(240)), TimeSpan.Zero, CampusMotion.SnappyEase, v => tt.X = v);
         }
     }
 

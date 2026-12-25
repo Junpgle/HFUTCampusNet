@@ -172,6 +172,7 @@ public sealed class CampusAppStore
     public event Action? StateChanged;
     public event Action<CampusStoreChangeArea>? StateAreaChanged;
     public event Action? SpeedChanged;
+    public event Action? AuthStateChanged;
     public event Action<CampusMainSection>? NavigationRequested;
     public event Action<string?, bool>? ToastChanged;
     public event Action? DiagnosticsRequested;
@@ -257,7 +258,10 @@ public sealed class CampusAppStore
         UpcomingExamBadgeCount = AcademicSnapshot?.Exams.Count(e => !e.IsFinished()) ?? 0;
         IsSpeedMonitorSleeping = SettingsManager.Shared.ShouldHideSpeedNow || !NetworkSpeedMonitor.Shared.IsStarted;
 
-        RaiseStateChanged(area);
+        if (area != CampusStoreChangeArea.None)
+        {
+            RaiseStateChanged(area);
+        }
     }
 
     public void UpdateNetworkData(CampusNetworkData data)
@@ -710,7 +714,11 @@ public sealed class CampusAppStore
         CasLoginState = CampusAuthCheckState.Checking;
         PortalLoginState = CampusAuthCheckState.Checking;
         SelfServiceLoginState = CampusAuthCheckState.Checking;
-        AppEvents.InvokeOnUI(() => RaiseStateChanged(CampusStoreChangeArea.Dashboard | CampusStoreChangeArea.Settings | CampusStoreChangeArea.Toolbar));
+        AppEvents.InvokeOnUI(() =>
+        {
+            AuthStateChanged?.Invoke();
+            RaiseStateChanged(CampusStoreChangeArea.Settings | CampusStoreChangeArea.Toolbar);
+        });
 
         var casTask = CampusDiagnosticsRunner.Shared.VerifyCasLoginAsync();
         var portalTask = PortalAuthService.Shared.CheckStatusAsync();
@@ -748,7 +756,8 @@ public sealed class CampusAppStore
                     $"CAS：{CasLoginState.ShortLabel} · 网关：{PortalLoginState.ShortLabel} · 自服务：{SelfServiceLoginState.ShortLabel}",
                     isError: !allOk);
             }
-            RaiseStateChanged(CampusStoreChangeArea.Dashboard | CampusStoreChangeArea.Settings | CampusStoreChangeArea.Toolbar);
+            AuthStateChanged?.Invoke();
+            RaiseStateChanged(CampusStoreChangeArea.Settings | CampusStoreChangeArea.Toolbar);
         });
     }
 

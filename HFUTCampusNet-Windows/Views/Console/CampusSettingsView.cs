@@ -107,7 +107,9 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
 
     private void AddCard(Border card)
     {
+        int idx = _contentStack.Children.Count;
         card.Margin = new Thickness(0, 0, 0, 16);
+        CampusMotion.ApplyStaggeredAppear(card, idx, yOffset: 8);
         _contentStack.Children.Add(card);
     }
 

@@ -41,6 +41,7 @@ public sealed class CampusMainWindow : Window
     };
 
     private CampusMainSection _lastRenderedSection = (CampusMainSection)(-1);
+    private int _toastAnimGen;
 
     private CampusMainWindow()
     {
@@ -230,6 +231,7 @@ public sealed class CampusMainWindow : Window
     {
         Title = $"HFUT 校园网助手 · {section.Title()}";
         bool sectionChanged = _lastRenderedSection != section;
+        bool wasCached = _viewCache.ContainsKey(section);
         _lastRenderedSection = section;
 
         var view = GetOrCreateView(section);
@@ -240,6 +242,9 @@ public sealed class CampusMainWindow : Window
 
         if (sectionChanged)
         {
+            // 首次创建视图时由其内部交错入场动画呈现，切回已缓存视图仅做轻淡入，杜绝双重位移叠加
+            if (wasCached)
+                CampusMotion.ApplyFadeTransition(_moduleHost, fromOpacity: 0.72, durationMs: 180);
             CallOnActivated(view);
         }
         else
@@ -397,8 +402,10 @@ public sealed class CampusMainWindow : Window
 
         if (!selected)
         {
-            border.MouseEnter += (_, _) => border.Background = ThemeManager.Shared.PillBackground;
-            border.MouseLeave += (_, _) => border.Background = Brushes.Transparent;
+            var hoverColor = (ThemeManager.Shared.PillBackground as SolidColorBrush)?.Color
+                ?? Color.FromArgb(24, 128, 128, 128);
+            border.MouseEnter += (_, _) => CampusMotion.AnimateBackgroundColor(border, hoverColor, 140);
+            border.MouseLeave += (_, _) => CampusMotion.AnimateBackgroundColor(border, Colors.Transparent, 140);
         }
         border.MouseLeftButtonUp += (_, _) => _store.Navigate(section);
         return border;
@@ -713,15 +720,52 @@ public sealed class CampusMainWindow : Window
 
     private void RenderToast(string? message, bool isError)
     {
+        int gen = ++_toastAnimGen;
+        var (_, translate) = CampusMotion.EnsureMotionTransforms(_toastContainer);
+
         if (string.IsNullOrWhiteSpace(message))
         {
-            _toastContainer.Visibility = Visibility.Collapsed;
-            _toastContainer.Child = null;
+            if (_toastContainer.Visibility != Visibility.Visible) return;
+            if (CampusMotion.ReduceMotion)
+            {
+                _toastContainer.Visibility = Visibility.Collapsed;
+                _toastContainer.Child = null;
+                return;
+            }
+
+            var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(0.0, TimeSpan.FromMilliseconds(180))
+            {
+                EasingFunction = CampusMotion.SnappyEase
+            };
+            var slideOut = new System.Windows.Media.Animation.DoubleAnimation(12.0, TimeSpan.FromMilliseconds(180))
+            {
+                EasingFunction = CampusMotion.SnappyEase
+            };
+            fadeOut.Completed += (_, _) =>
+            {
+                if (gen != _toastAnimGen) return;
+                _toastContainer.Visibility = Visibility.Collapsed;
+                _toastContainer.Child = null;
+            };
+            _toastContainer.BeginAnimation(OpacityProperty, fadeOut);
+            translate.BeginAnimation(TranslateTransform.YProperty, slideOut);
             return;
         }
 
         _toastContainer.Child = LiquidGlassUI.CreateToastPill(message, isError);
         _toastContainer.Visibility = Visibility.Visible;
+
+        if (CampusMotion.ReduceMotion)
+        {
+            _toastContainer.BeginAnimation(OpacityProperty, null);
+            translate.BeginAnimation(TranslateTransform.YProperty, null);
+            _toastContainer.Opacity = 1.0;
+            translate.Y = 0.0;
+            return;
+        }
+
+        CampusMotion.AnimateDouble(_toastContainer, OpacityProperty, 0.0, 1.0, new Duration(TimeSpan.FromMilliseconds(260)), TimeSpan.Zero, CampusMotion.SnappyEase, v => _toastContainer.Opacity = v);
+        CampusMotion.AnimateDouble(translate, TranslateTransform.YProperty, 18.0, 0.0, new Duration(TimeSpan.FromMilliseconds(300)), TimeSpan.Zero, CampusMotion.SpringEase, v => translate.Y = v);
     }
 
     private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)

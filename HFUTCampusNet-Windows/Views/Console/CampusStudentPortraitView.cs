@@ -24,6 +24,8 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
     private bool _showAllFrequency;
     private bool _showAllVirtueScores;
     private bool _showYearAverages;
+    private int _lastDomain = -1;
+    private bool _animateNextRender = true;
 
     public CampusStudentPortraitView()
     {
@@ -40,6 +42,15 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
 
     public void RefreshView()
     {
+        bool isDomainSwitch = _lastDomain != -1 && _lastDomain != _store.PortraitDomain;
+        if (_lastDomain != _store.PortraitDomain)
+        {
+            _lastDomain = _store.PortraitDomain;
+            _animateNextRender = true;
+        }
+        bool shouldAnimate = _animateNextRender;
+        _animateNextRender = false;
+
         _contentStack.Children.Clear();
         var d = _store.PortraitData;
         if (d == null)
@@ -54,9 +65,9 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
 
         UIElement flow = _store.PortraitDomain switch
         {
-            0 => BuildDiningFlow(d),
-            1 => BuildAcademicFlow(d),
-            _ => BuildQualityFlow(d)
+            0 => BuildDiningFlow(d, shouldAnimate),
+            1 => BuildAcademicFlow(d, shouldAnimate),
+            _ => BuildQualityFlow(d, shouldAnimate)
         };
         _contentStack.Children.Add(flow);
 
@@ -67,19 +78,22 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
             Foreground = ThemeManager.Shared.TextMuted,
             Margin = new Thickness(2, 10, 0, 0)
         });
+        if (isDomainSwitch) CampusMotion.ApplyPageTransition(_contentStack, yOffset: 6);
     }
 
     // MARK: - Domain 0: 餐饮消费
 
-    private UIElement BuildDiningFlow(StudentPortraitEatData d)
+    private UIElement BuildDiningFlow(StudentPortraitEatData d, bool animate)
     {
         var root = new StackPanel();
         int totalSwipes = d.FrequencyMine.Sum(f => f.Count);
 
-        AddWithSpacing(root, BuildKpiRow(
+        var kpiRow = BuildKpiRow(
             ("月均消费", $"{d.Average.PersonalMonthRMB:F0} 元", ThemeManager.Shared.ColorOrange),
             ("日均消费", $"{d.Average.PersonalDayRMB:F1} 元", ThemeManager.Shared.ColorBlue),
-            ("累计刷卡", $"{totalSwipes} 次", ThemeManager.Shared.ColorTeal)), 16);
+            ("累计刷卡", $"{totalSwipes} 次", ThemeManager.Shared.ColorTeal));
+        if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
+        AddWithSpacing(root, kpiRow, 16);
 
         if (!string.IsNullOrEmpty(d.OneDay.PersonalFirstTime) || !string.IsNullOrEmpty(d.OneDay.PersonalFirstPlace))
         {
@@ -110,6 +124,7 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
             ThemeManager.Shared.ColorOrange), 10);
         AddWithSpacing(placeBlock, BuildDetailCards(
             places.Select(p => (p.Place, "本人消费", $"{p.AmountRMB:F2} 元", ThemeManager.Shared.ColorOrange)).ToList()), 18);
+        if (animate) CampusMotion.ApplyStaggeredAppear(placeBlock, 1);
         root.Children.Add(placeBlock);
 
         // 就餐频次
@@ -123,6 +138,7 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
             ThemeManager.Shared.ColorTeal), 10);
         AddWithSpacing(freqBlock, BuildDetailCards(
             freq.Select(f => (f.Place, "就餐频次", $"{f.Count} 次", ThemeManager.Shared.ColorTeal)).ToList()), 18);
+        if (animate) CampusMotion.ApplyStaggeredAppear(freqBlock, 2);
         root.Children.Add(freqBlock);
 
         // 学年趋势
@@ -160,6 +176,7 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
                 exp.Collapsed += (_, _) => _showYearAverages = false;
                 annualBlock.Children.Add(LiquidGlassUI.CreateGlassCard(exp, cornerRadius: 14, padding: new Thickness(14)));
             }
+            if (animate) CampusMotion.ApplyStaggeredAppear(annualBlock, 3);
             root.Children.Add(annualBlock);
         }
 
@@ -168,17 +185,19 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
 
     // MARK: - Domain 1: 学业成就
 
-    private UIElement BuildAcademicFlow(StudentPortraitEatData d)
+    private UIElement BuildAcademicFlow(StudentPortraitEatData d, bool animate)
     {
         var root = new StackPanel();
         var points = d.GpaHistory ?? new List<StudentPortraitGPAPoint>();
         var stats = d.CourseTypeStats ?? new List<StudentPortraitCourseTypeStat>();
         var awards = d.AwardList ?? new List<StudentPortraitAwardItem>();
 
-        AddWithSpacing(root, BuildKpiRow(
+        var kpiRow = BuildKpiRow(
             ("最新绩点", points.Count > 0 ? $"{points[^1].Gpa:F2}" : "--", ThemeManager.Shared.ColorPurple),
             ("累计学分", d.CompletedCredits.HasValue ? $"{d.CompletedCredits.Value:F1} 分" : "--", ThemeManager.Shared.ColorBlue),
-            ("累计获奖", $"{d.AwardSummary?.TotalCount ?? 0} 项", ThemeManager.Shared.ColorOrange)), 16);
+            ("累计获奖", $"{d.AwardSummary?.TotalCount ?? 0} 项", ThemeManager.Shared.ColorOrange));
+        if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
+        AddWithSpacing(root, kpiRow, 16);
 
         if (points.Count > 0)
         {
@@ -192,11 +211,13 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
                 points.AsEnumerable().Reverse()
                     .Select(p => (p.Semester, $"全校均绩 {p.AverageGPA:F2} · 学分 {p.Credits:F1}", $"{p.Gpa:F2}", ThemeManager.Shared.ColorPurple))
                     .ToList()), 18);
+            if (animate) CampusMotion.ApplyStaggeredAppear(gpaBlock, 1);
             root.Children.Add(gpaBlock);
         }
 
         if (stats.Count > 0)
         {
+            var statsBlock = new StackPanel();
             var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
             if (d.CourseExtremes != null)
             {
@@ -211,18 +232,21 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
                 header.Children.Add(ext);
             }
             header.Children.Add(BuildSectionTitle("课程类别成绩"));
-            root.Children.Add(header);
+            statsBlock.Children.Add(header);
 
-            AddWithSpacing(root, LiquidGlassUI.CreateBarChartCard(
+            AddWithSpacing(statsBlock, LiquidGlassUI.CreateBarChartCard(
                 "各类课程平均分",
                 stats.Select(s => new LiquidGlassBarDatum(ShortLabel(s.CategoryName), s.AverageScore, $"{s.AverageScore:F1}")).ToList(),
                 ThemeManager.Shared.ColorBlue), 10);
-            AddWithSpacing(root, BuildDetailCards(
+            AddWithSpacing(statsBlock, BuildDetailCards(
                 stats.Select(s => (s.CategoryName, $"最高 {s.HighestCourse} · {s.HighestScore:F0} 分", $"均 {s.AverageScore:F1}", ThemeManager.Shared.ColorBlue)).ToList()), 18);
+            if (animate) CampusMotion.ApplyStaggeredAppear(statsBlock, 2);
+            root.Children.Add(statsBlock);
         }
 
         if (awards.Count > 0)
         {
+            var awardBlock = new StackPanel();
             var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
             var money = new TextBlock
             {
@@ -234,10 +258,12 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
             DockPanel.SetDock(money, Dock.Right);
             header.Children.Add(money);
             header.Children.Add(BuildSectionTitle("荣誉表彰"));
-            root.Children.Add(header);
+            awardBlock.Children.Add(header);
 
-            root.Children.Add(BuildDetailCards(
+            awardBlock.Children.Add(BuildDetailCards(
                 awards.Select(a => (a.Name, $"奖金 {a.TotalMoney:F0} 元", $"{a.Count} 项", ThemeManager.Shared.ColorOrange)).ToList()));
+            if (animate) CampusMotion.ApplyStaggeredAppear(awardBlock, 3);
+            root.Children.Add(awardBlock);
         }
 
         return root;
@@ -245,7 +271,7 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
 
     // MARK: - Domain 2: 综合素养
 
-    private UIElement BuildQualityFlow(StudentPortraitEatData d)
+    private UIElement BuildQualityFlow(StudentPortraitEatData d, bool animate)
     {
         var root = new StackPanel();
         var orgs = d.VolunteerWelfare ?? new List<StudentPortraitVirtueWelfare>();
@@ -257,10 +283,12 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
               + d.SecondClass.SkillsProjectStars + d.SecondClass.IdeologicalStars
             : null;
 
-        AddWithSpacing(root, BuildKpiRow(
+        var kpiRow = BuildKpiRow(
             ("志愿工时", d.VolunteerCompare != null ? $"{d.VolunteerCompare.MyTotalHours:F1} 小时" : "--", ThemeManager.Shared.ColorGreen),
             ("最新体测", tests.Count > 0 ? $"{tests[^1].MyScore:F1} 分" : "--", ThemeManager.Shared.ColorBlue),
-            ("第二课堂", scStars.HasValue ? $"{scStars.Value} 星" : "--", ThemeManager.Shared.ColorIndigo)), 16);
+            ("第二课堂", scStars.HasValue ? $"{scStars.Value} 星" : "--", ThemeManager.Shared.ColorIndigo));
+        if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
+        AddWithSpacing(root, kpiRow, 16);
 
         if (orgs.Count > 0 || (d.VirtueScores?.Count ?? 0) > 0)
         {
@@ -294,6 +322,7 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
                 exp.Collapsed += (_, _) => _showAllVirtueScores = false;
                 volBlock.Children.Add(LiquidGlassUI.CreateGlassCard(exp, cornerRadius: 14, padding: new Thickness(14)));
             }
+            if (animate) CampusMotion.ApplyStaggeredAppear(volBlock, 1);
             AddWithSpacing(root, volBlock, 18);
         }
 
@@ -309,11 +338,13 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
                 tests.AsEnumerable().Reverse()
                     .Select(t => ($"{t.Year} 学年", $"全校均值 {t.AvgScore:F1} 分", $"{t.MyScore:F1} 分", ThemeManager.Shared.ColorBlue))
                     .ToList()), 18);
+            if (animate) CampusMotion.ApplyStaggeredAppear(healthBlock, 2);
             root.Children.Add(healthBlock);
         }
 
         if (d.SecondClass is { } sc)
         {
+            var scBlock = new StackPanel();
             var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
             var lv = new TextBlock
             {
@@ -325,7 +356,7 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
             DockPanel.SetDock(lv, Dock.Right);
             header.Children.Add(lv);
             header.Children.Add(BuildSectionTitle("第二课堂"));
-            root.Children.Add(header);
+            scBlock.Children.Add(header);
 
             var data = new List<LiquidGlassBarDatum>
             {
@@ -338,7 +369,9 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
                 new("技能项目", sc.SkillsProjectStars, $"{sc.SkillsProjectStars}★"),
                 new("思政学习", sc.IdeologicalStars, $"{sc.IdeologicalStars}★")
             };
-            AddWithSpacing(root, LiquidGlassUI.CreateBarChartCard("八维星级分布", data, ThemeManager.Shared.ColorIndigo), 18);
+            AddWithSpacing(scBlock, LiquidGlassUI.CreateBarChartCard("八维星级分布", data, ThemeManager.Shared.ColorIndigo), 18);
+            if (animate) CampusMotion.ApplyStaggeredAppear(scBlock, 3);
+            root.Children.Add(scBlock);
         }
 
         if (ranges.Count > 0 || d.LibraryStudyTime != null)
@@ -361,6 +394,7 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
                 libBlock.Children.Add(BuildDetailCards(
                     ranges.Select(r => (r.Range, "全校分布", $"{r.StudentCount} 人", ThemeManager.Shared.ColorBrown)).ToList()));
             }
+            if (animate) CampusMotion.ApplyStaggeredAppear(libBlock, 4);
             root.Children.Add(libBlock);
         }
 

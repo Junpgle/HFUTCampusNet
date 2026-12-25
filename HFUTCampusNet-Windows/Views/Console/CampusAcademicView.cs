@@ -110,6 +110,8 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
             return;
         }
 
+        bool isTabSwitch = _lastTab != -1 && _lastTab != _store.AcademicTab;
+        bool shouldStagger = _lastTab != _store.AcademicTab;
         _lastTab = _store.AcademicTab;
         _termComboBox = null;
         _surveySectionPanel = null;
@@ -119,12 +121,13 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
 
         UIElement section = _store.AcademicTab switch
         {
-            0 => BuildGradesSection(),
+            0 => BuildGradesSection(shouldStagger),
             1 => BuildExamsAndCalendarSection(),
             2 => BuildProgramSection(),
             _ => BuildTextbooksAndSurveysSection()
         };
         _contentStack.Children.Add(section);
+        if (isTabSwitch) CampusMotion.ApplyPageTransition(_contentStack, yOffset: 6);
     }
 
     private void SyncExpandedDefaults()
@@ -141,7 +144,7 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
 
     // MARK: - Tab 0: 成绩与 GPA
 
-    private UIElement BuildGradesSection()
+    private UIElement BuildGradesSection(bool animate)
     {
         var root = new StackPanel();
         var snap = _store.AcademicSnapshot;
@@ -198,6 +201,7 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
             ("加权均分", scoreVal.HasValue ? $"{scoreVal.Value:F1} 分" : "--", ThemeManager.Shared.ColorBlue),
             ("已获学分 / 门数", $"{totalCredits:F1} 分 · {displayedGrades.Count} 门", ThemeManager.Shared.ColorGreen));
         kpiRow.Margin = new Thickness(0, 0, 0, 14);
+        if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
         root.Children.Add(kpiRow);
 
         // 历年专业排名自适应卡片（1:1 复刻 commit dba4e18）
@@ -205,23 +209,29 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
         {
             var rankCard = BuildYearGpaRankCard(ranks, displayedGroup);
             rankCard.Margin = new Thickness(0, 0, 0, 14);
+            if (animate) CampusMotion.ApplyStaggeredAppear(rankCard, 1);
             root.Children.Add(rankCard);
         }
 
         if (displayedGrades.Count == 0)
         {
-            root.Children.Add(LiquidGlassUI.CreateEmptyHintCard(
+            var empty = LiquidGlassUI.CreateEmptyHintCard(
                 "\uE7BE",
-                "暂无成绩记录，请点击右上角云同步按钮拉取教务数据。"));
+                "暂无成绩记录，请点击右上角云同步按钮拉取教务数据。");
+            if (animate) CampusMotion.ApplyStaggeredAppear(empty, 2);
+            root.Children.Add(empty);
         }
         else
         {
+            var gradesList = new StackPanel();
             foreach (var grade in displayedGrades)
             {
                 var row = BuildGradeCardRow(grade, _selectedTermIndex >= termGroups.Count);
                 row.Margin = new Thickness(0, 0, 0, 9);
-                root.Children.Add(row);
+                gradesList.Children.Add(row);
             }
+            if (animate) CampusMotion.ApplyStaggeredAppear(gradesList, 2);
+            root.Children.Add(gradesList);
         }
 
         return root;
@@ -321,6 +331,7 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
                 card.BorderThickness = new Thickness(1.2);
             }
             card.Margin = new Thickness(colIdx == 0 ? 0 : 5, rowIdx == 0 ? 0 : 5, colIdx == cols - 1 ? 0 : 5, rowIdx == rows - 1 ? 0 : 5);
+            CampusMotion.ApplyHoverLift(card, scale: 1.015, yOffset: -1.5, accent: ThemeManager.Shared.ColorPurple, strokeTarget: card);
             Grid.SetRow(card, rowIdx);
             Grid.SetColumn(card, colIdx);
             grid.Children.Add(card);

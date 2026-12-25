@@ -59,7 +59,7 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
 
     public void OnActivated()
     {
-        _store.SyncAllSnapshots();
+        _store.SyncAllSnapshots(CampusStoreChangeArea.None);
         SyncSearchToolbarState();
         if (_store.CurrentLoans.Count == 0 && _store.HistoryLoans.Count == 0)
         {
@@ -84,6 +84,8 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
             return;
         }
 
+        bool isTabSwitch = _lastTab != -1 && _lastTab != _store.LibraryTab;
+        bool shouldStagger = _lastTab != _store.LibraryTab;
         _lastTab = _store.LibraryTab;
         _searchResultsPanel = null;
         _searchChipRow = null;
@@ -91,12 +93,13 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
         _searchInputBox = null;
         _contentStack.Children.Clear();
 
-        _contentStack.Children.Add(_store.LibraryTab == 0 ? BuildBorrowSection() : BuildSearchSection());
+        _contentStack.Children.Add(_store.LibraryTab == 0 ? BuildBorrowSection(shouldStagger) : BuildSearchSection());
+        if (isTabSwitch) CampusMotion.ApplyPageTransition(_contentStack, yOffset: 6);
     }
 
     // MARK: - Tab 0: 我的借阅
 
-    private UIElement BuildBorrowSection()
+    private UIElement BuildBorrowSection(bool animate)
     {
         var root = new StackPanel();
         var current = _store.CurrentLoans;
@@ -120,6 +123,7 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
             Grid.SetColumn(c, i);
             kpiRow.Children.Add(c);
         }
+        if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
         root.Children.Add(kpiRow);
 
         root.Children.Add(new TextBlock
@@ -135,16 +139,20 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
         {
             var empty = LiquidGlassUI.CreateEmptyHintCard("\uE8F1", "当前没有在借图书");
             empty.Margin = new Thickness(0, 0, 0, 14);
+            if (animate) CampusMotion.ApplyStaggeredAppear(empty, 1);
             root.Children.Add(empty);
         }
         else
         {
+            var listPanel = new StackPanel();
             foreach (var book in current)
             {
                 var card = BuildBorrowCardRow(book);
                 card.Margin = new Thickness(0, 0, 0, 9);
-                root.Children.Add(card);
+                listPanel.Children.Add(card);
             }
+            if (animate) CampusMotion.ApplyStaggeredAppear(listPanel, 1);
+            root.Children.Add(listPanel);
         }
 
         if (history.Count > 0)

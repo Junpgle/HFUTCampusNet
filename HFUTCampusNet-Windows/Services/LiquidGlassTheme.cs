@@ -103,6 +103,19 @@ public static class LiquidGlassUI
         return border;
     }
 
+    private sealed class GlassCardTag
+    {
+        public Border Surface { get; init; } = null!;
+    }
+
+    /// <summary>
+    /// 获取 CreateGlassCard 创建的底层独立阴影/描边表面 Border，供动效系统高亮描边。
+    /// </summary>
+    public static Border? TryGetGlassCardSurface(Border card)
+    {
+        return (card.Tag as GlassCardTag)?.Surface;
+    }
+
     /// <summary>
     /// 创建 Liquid Glass 主卡片（用于 Hero、KPI、工具容器、推荐栏）。
     /// 将阴影分离到底层独立 Border，避免子树文字被软件栅格化而失去 ClearType 清晰度。
@@ -150,7 +163,8 @@ public static class LiquidGlassUI
         {
             Child = root,
             Background = Brushes.Transparent,
-            SnapsToDevicePixels = true
+            SnapsToDevicePixels = true,
+            Tag = new GlassCardTag { Surface = bgSurface }
         };
 
         if (interactive)
@@ -559,9 +573,9 @@ public static class LiquidGlassUI
     }
 
     /// <summary>
-    /// 极简液态玻璃柱状图卡片（无噪点网格线、圆角渐变柱、顶部数值、底部标签）。
+    /// 极简液态玻璃柱状图卡片（1:1 复刻 macOS LiquidGlassBarChartCard 交错生长、数值渐显与悬停高亮动效）。
     /// </summary>
-    public static Border CreateBarChartCard(string title, IReadOnlyList<LiquidGlassBarDatum> data, Color accentColor)
+    public static Border CreateBarChartCard(string title, IReadOnlyList<LiquidGlassBarDatum> data, Color accentColor, bool isRedraw = false)
     {
         var stack = new StackPanel();
         stack.Children.Add(new TextBlock
@@ -594,28 +608,37 @@ public static class LiquidGlassUI
                 barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             }
 
-            var barBrush = new LinearGradientBrush
+            var normalBrush = new LinearGradientBrush
             {
                 StartPoint = new Point(0.5, 0),
                 EndPoint = new Point(0.5, 1)
             };
-            barBrush.GradientStops.Add(new GradientStop(accentColor, 0));
-            barBrush.GradientStops.Add(new GradientStop(WithAlpha(accentColor, 140), 1));
-            barBrush.Freeze();
+            normalBrush.GradientStops.Add(new GradientStop(WithAlpha(accentColor, 242), 0));
+            normalBrush.GradientStops.Add(new GradientStop(WithAlpha(accentColor, 128), 1));
+            normalBrush.Freeze();
+
+            var hoverBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0.5, 0),
+                EndPoint = new Point(0.5, 1)
+            };
+            hoverBrush.GradientStops.Add(new GradientStop(accentColor, 0));
+            hoverBrush.GradientStops.Add(new GradientStop(WithAlpha(accentColor, 184), 1));
+            hoverBrush.Freeze();
+
+            var accentBrush = FrozenBrush(accentColor);
+            var growDuration = isRedraw ? CampusMotion.BarRedrawDuration : CampusMotion.BarGrowDuration;
+            bool reduceMotion = CampusMotion.ReduceMotion;
 
             for (int i = 0; i < data.Count; i++)
             {
                 var item = data[i];
                 double ratio = Math.Clamp(item.Value / maxVal, 0.03, 1.0);
-                double barH = Math.Max(6, ratio * 114);
+                double targetH = Math.Max(6, ratio * 116);
+                double staggerMs = Math.Min(i, 12) * 32.0;
 
-                var col = new StackPanel
-                {
-                    VerticalAlignment = VerticalAlignment.Bottom,
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    Margin = new Thickness(4, 0, 4, 0)
-                };
-                col.Children.Add(new TextBlock
+                var valTranslate = new TranslateTransform(0, reduceMotion ? 0 : 6);
+                var valTb = new TextBlock
                 {
                     Text = item.ValueText,
                     FontSize = 10.5,
@@ -623,18 +646,39 @@ public static class LiquidGlassUI
                     Foreground = ThemeManager.Shared.TextSecondary,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     TextTrimming = TextTrimming.CharacterEllipsis,
-                    Margin = new Thickness(0, 0, 0, 5)
-                });
-                col.Children.Add(new Border
+                    Margin = new Thickness(0, 0, 0, 5),
+                    Opacity = reduceMotion ? 1.0 : 0.0,
+                    RenderTransform = valTranslate
+                };
+
+                var growScale = new ScaleTransform(1.0, reduceMotion ? 1.0 : 0.02);
+                var hoverScale = new ScaleTransform(1.0, 1.0);
+                var barTransforms = new TransformGroup();
+                barTransforms.Children.Add(growScale);
+                barTransforms.Children.Add(hoverScale);
+
+                var barShadow = new DropShadowEffect
                 {
-                    Height = barH,
-                    MaxWidth = 42,
+                    Color = accentColor,
+                    BlurRadius = 10,
+                    ShadowDepth = 2,
+                    Opacity = 0.0
+                };
+                // 固定最终 Height，仅对 GPU RenderTransform.ScaleY 做生长动画，零 Layout 重排零闪烁
+                var bar = new Border
+                {
+                    Height = targetH,
+                    MaxWidth = 38,
                     CornerRadius = new CornerRadius(6),
-                    Background = barBrush,
+                    Background = normalBrush,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
+                    RenderTransformOrigin = new Point(0.5, 1.0),
+                    RenderTransform = barTransforms,
+                    Effect = barShadow,
                     ToolTip = $"{item.Label}: {item.ValueText}"
-                });
-                col.Children.Add(new TextBlock
+                };
+
+                var labelTb = new TextBlock
                 {
                     Text = item.Label,
                     FontSize = 10.5,
@@ -642,7 +686,73 @@ public static class LiquidGlassUI
                     HorizontalAlignment = HorizontalAlignment.Center,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     Margin = new Thickness(0, 6, 0, 0)
-                });
+                };
+
+                var colInner = new StackPanel
+                {
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    HorizontalAlignment = HorizontalAlignment.Stretch
+                };
+                colInner.Children.Add(valTb);
+                colInner.Children.Add(bar);
+                colInner.Children.Add(labelTb);
+
+                var col = new Border
+                {
+                    Background = Brushes.Transparent,
+                    Padding = new Thickness(4, 0, 4, 0),
+                    Cursor = Cursors.Hand,
+                    Child = colInner
+                };
+
+                if (!reduceMotion)
+                {
+                    bool played = false;
+                    bar.Loaded += (_, _) =>
+                    {
+                        if (played) return;
+                        played = true;
+
+                        CampusMotion.AnimateDouble(
+                            growScale,
+                            ScaleTransform.ScaleYProperty,
+                            0.02,
+                            1.0,
+                            growDuration,
+                            TimeSpan.FromMilliseconds(staggerMs),
+                            CampusMotion.BarEase,
+                            v => growScale.ScaleY = v);
+
+                        var valDelay = TimeSpan.FromMilliseconds(140.0 + staggerMs);
+                        CampusMotion.AnimateDouble(valTb, UIElement.OpacityProperty, 0.0, 1.0, CampusMotion.SmoothDuration, valDelay, CampusMotion.SmoothEase, v => valTb.Opacity = v);
+                        CampusMotion.AnimateDouble(valTranslate, TranslateTransform.YProperty, 6.0, 0.0, CampusMotion.SmoothDuration, valDelay, CampusMotion.SmoothEase, v => valTranslate.Y = v);
+                    };
+                }
+
+                col.MouseEnter += (_, _) =>
+                {
+                    bar.Background = hoverBrush;
+                    valTb.Foreground = accentBrush;
+                    labelTb.Foreground = ThemeManager.Shared.TextPrimary;
+                    if (!CampusMotion.ReduceMotion)
+                    {
+                        hoverScale.BeginAnimation(ScaleTransform.ScaleXProperty, new System.Windows.Media.Animation.DoubleAnimation(1.06, CampusMotion.SnappyDuration) { EasingFunction = CampusMotion.SnappyEase });
+                        hoverScale.BeginAnimation(ScaleTransform.ScaleYProperty, new System.Windows.Media.Animation.DoubleAnimation(1.03, CampusMotion.SnappyDuration) { EasingFunction = CampusMotion.SnappyEase });
+                        barShadow.BeginAnimation(DropShadowEffect.OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(0.35, CampusMotion.SnappyDuration) { EasingFunction = CampusMotion.SnappyEase });
+                    }
+                };
+                col.MouseLeave += (_, _) =>
+                {
+                    bar.Background = normalBrush;
+                    valTb.Foreground = ThemeManager.Shared.TextSecondary;
+                    labelTb.Foreground = ThemeManager.Shared.TextMuted;
+                    if (!CampusMotion.ReduceMotion)
+                    {
+                        hoverScale.BeginAnimation(ScaleTransform.ScaleXProperty, new System.Windows.Media.Animation.DoubleAnimation(1.0, CampusMotion.SnappyDuration) { EasingFunction = CampusMotion.SnappyEase });
+                        hoverScale.BeginAnimation(ScaleTransform.ScaleYProperty, new System.Windows.Media.Animation.DoubleAnimation(1.0, CampusMotion.SnappyDuration) { EasingFunction = CampusMotion.SnappyEase });
+                        barShadow.BeginAnimation(DropShadowEffect.OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(0.0, CampusMotion.SnappyDuration) { EasingFunction = CampusMotion.SnappyEase });
+                    }
+                };
 
                 Grid.SetColumn(col, i);
                 barGrid.Children.Add(col);
@@ -673,7 +783,9 @@ public static class LiquidGlassUI
             Foreground = FrozenBrush(accentColor),
             TextTrimming = TextTrimming.CharacterEllipsis
         });
-        return CreateGlassCard(stack, cornerRadius: 16, padding: new Thickness(16));
+        var card = CreateGlassCard(stack, cornerRadius: 16, padding: new Thickness(16));
+        CampusMotion.ApplyHoverLift(card, scale: 1.015, yOffset: -1.5, accent: accentColor);
+        return card;
     }
 
     public static StackPanel CreateProgressRow(string title, string valueText, double ratio, Color tint, double barHeight = 8)
@@ -702,6 +814,16 @@ public static class LiquidGlassUI
         header.Children.Add(left);
         stack.Children.Add(header);
 
+        var fillGrad = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0.5),
+            EndPoint = new Point(1, 0.5)
+        };
+        fillGrad.GradientStops.Add(new GradientStop(WithAlpha(tint, 217), 0));
+        fillGrad.GradientStops.Add(new GradientStop(tint, 1));
+        fillGrad.Freeze();
+
+        var fillTranslate = new TranslateTransform(0.0, 0.0);
         var track = new Border
         {
             Height = barHeight,
@@ -709,25 +831,56 @@ public static class LiquidGlassUI
             Background = ThemeManager.Shared.PillBackground,
             ClipToBounds = true
         };
+        // 固定最终 Width，仅用 GPU TranslateTransform.X 在裁剪轨道内平滑滑出，零闪烁零布局重排
         var fill = new Border
         {
             Height = barHeight,
             CornerRadius = new CornerRadius(barHeight / 2.0),
-            Background = FrozenBrush(tint),
+            Background = fillGrad,
             HorizontalAlignment = HorizontalAlignment.Left,
-            Width = 0
+            Width = 0,
+            RenderTransform = fillTranslate
         };
         track.Child = fill;
+
+        bool hasAnimated = false;
         track.SizeChanged += (_, _) =>
         {
-            fill.Width = clamped > 0 ? Math.Max(barHeight, track.ActualWidth * clamped) : 0;
+            double targetW = clamped > 0 ? Math.Max(barHeight, track.ActualWidth * clamped) : 0;
+            fill.Width = targetW;
+
+            if (!hasAnimated && track.ActualWidth > 0)
+            {
+                hasAnimated = true;
+                if (CampusMotion.ReduceMotion || targetW <= 0)
+                {
+                    fillTranslate.X = 0.0;
+                }
+                else
+                {
+                    CampusMotion.AnimateDouble(
+                        fillTranslate,
+                        TranslateTransform.XProperty,
+                        -targetW,
+                        0.0,
+                        CampusMotion.GaugeDuration,
+                        TimeSpan.FromMilliseconds(80),
+                        CampusMotion.BarEase,
+                        v => fillTranslate.X = v);
+                }
+            }
+            else if (hasAnimated)
+            {
+                fillTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+                fillTranslate.X = 0.0;
+            }
         };
         stack.Children.Add(track);
         return stack;
     }
 
     /// <summary>
-    /// 现代 iOS/macOS 风格的滑动开关（Toggle Switch）。
+    /// 现代 iOS/macOS 风格的滑动开关（Toggle Switch），含平滑滑块位移动效与轨道渐变。
     /// </summary>
     public static CheckBox CreateToggleSwitch(bool isChecked, Action<bool> onChanged)
     {
@@ -738,14 +891,17 @@ public static class LiquidGlassUI
             VerticalAlignment = VerticalAlignment.Center
         };
 
+        var offColor = ThemeManager.Shared.IsDarkTheme
+            ? Color.FromRgb(72, 76, 90)
+            : Color.FromRgb(210, 214, 222);
+        var onColor = ThemeManager.Shared.ColorBlue;
+
         var tpl = new ControlTemplate(typeof(CheckBox));
         var track = new FrameworkElementFactory(typeof(Border), "Track");
         track.SetValue(FrameworkElement.WidthProperty, 36.0);
         track.SetValue(FrameworkElement.HeightProperty, 20.0);
         track.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
-        track.SetValue(Border.BackgroundProperty, ThemeManager.Shared.IsDarkTheme
-            ? FrozenBrush(Color.FromRgb(72, 76, 90))
-            : FrozenBrush(Color.FromRgb(210, 214, 222)));
+        track.SetValue(Border.BackgroundProperty, FrozenBrush(isChecked ? onColor : offColor));
         track.SetValue(Border.PaddingProperty, new Thickness(2));
 
         var thumb = new FrameworkElementFactory(typeof(Ellipse), "Thumb");
@@ -758,18 +914,56 @@ public static class LiquidGlassUI
         track.AppendChild(thumb);
         tpl.VisualTree = track;
 
-        var checkedTrigger = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
-        checkedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, FrozenBrush(ThemeManager.Shared.ColorBlue), "Track"));
-        checkedTrigger.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right, "Thumb"));
-        tpl.Triggers.Add(checkedTrigger);
-
         var disabledTrigger = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
         disabledTrigger.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45));
         tpl.Triggers.Add(disabledTrigger);
 
         cb.Template = tpl;
-        cb.Checked += (_, _) => onChanged(true);
-        cb.Unchecked += (_, _) => onChanged(false);
+
+        void UpdateVisual(bool animate)
+        {
+            if (cb.Template?.FindName("Track", cb) is not Border trackBorder
+                || cb.Template.FindName("Thumb", cb) is not Ellipse thumbEl)
+            {
+                return;
+            }
+
+            if (thumbEl.RenderTransform is not TranslateTransform tt)
+            {
+                tt = new TranslateTransform();
+                thumbEl.RenderTransform = tt;
+            }
+
+            bool state = cb.IsChecked == true;
+            double targetX = state ? 16.0 : 0.0;
+            Color targetBg = state ? onColor : offColor;
+
+            if (!animate || CampusMotion.ReduceMotion)
+            {
+                tt.BeginAnimation(TranslateTransform.XProperty, null);
+                tt.X = targetX;
+                trackBorder.Background = FrozenBrush(targetBg);
+                return;
+            }
+
+            tt.BeginAnimation(TranslateTransform.XProperty, new System.Windows.Media.Animation.DoubleAnimation(targetX, TimeSpan.FromMilliseconds(160))
+            {
+                EasingFunction = CampusMotion.SnappyEase
+            });
+            CampusMotion.AnimateBackgroundColor(trackBorder, targetBg, 160);
+        }
+
+        cb.Loaded += (_, _) => UpdateVisual(animate: false);
+        cb.Checked += (_, _) =>
+        {
+            onChanged(true);
+            UpdateVisual(animate: true);
+        };
+        cb.Unchecked += (_, _) =>
+        {
+            onChanged(false);
+            UpdateVisual(animate: true);
+        };
         return cb;
     }
 
