@@ -955,6 +955,8 @@ public sealed class SemesterMilestoneInfo
     public int DaysUntilVacation { get; set; }
     public string VacationName { get; set; } = "假期";
 
+    public int RemainingDays => DaysUntilVacation;
+    public string CurrentTeachingWeekText => $"第 {CurrentWeek} / {TotalWeeks} 周";
     public string StatusSummaryText => $"校历: 第 {CurrentWeek}/{TotalWeeks} 周 ({ProgressPercentage:F0}%) · 距期末周约 {DaysUntilExamWeek} 天";
 
     public static SemesterMilestoneInfo Calculate(int? semId = null, CourseScheduleData? schedule = null, string? campus = null, DateTime? date = null)
@@ -1100,18 +1102,34 @@ public sealed class AcademicDataSnapshot
         return Exams.Where(e => !e.IsFinished(dt)).OrderBy(e => e.ExamStartDate ?? DateTime.MaxValue).FirstOrDefault();
     }
 
+    public DateTime? LastSyncTime => LastGradesSyncTime ?? LastExamsSyncTime;
+    public List<SemesterGradeGroup> TermGroups => SemesterGroups;
+
     public List<SemesterGradeGroup> SemesterGroups
     {
         get
         {
-            return AllGrades.GroupBy(g => g.TermName)
+            var groups = AllGrades
+                .Where(g => !string.IsNullOrWhiteSpace(g.TermName))
+                .GroupBy(g => g.TermName)
                 .Select(grp => new SemesterGradeGroup
                 {
                     TermName = grp.Key,
-                    SemesterId = grp.FirstOrDefault()?.SemesterId,
+                    SemesterId = grp.Max(x => x.SemesterId),
                     Grades = grp.ToList()
                 })
+                .ToList();
+
+            var validTerms = groups
+                .Where(g => g.TermName.Contains("学年", StringComparison.Ordinal)
+                    || g.TermName.Contains("学期", StringComparison.Ordinal)
+                    || Regex.IsMatch(g.TermName, @"\d{4}-\d{4}"))
+                .ToList();
+
+            var source = validTerms.Count > 0 ? validTerms : groups;
+            return source
                 .OrderByDescending(g => g.SemesterId ?? 0)
+                .ThenByDescending(g => g.TermName, StringComparer.Ordinal)
                 .ToList();
         }
     }
@@ -1424,6 +1442,9 @@ public sealed class CampusBuildingOption
     public string BuildingName { get; set; } = string.Empty;
     public int BuildingId { get; set; }
 
+    public string CleanName => BuildingName.Replace("（宣城）", "").Replace("(宣)", "").Trim();
+    public bool IsPreferredStudyBuilding => Campus.PreferredStudyBuildingNames().Any(k => CleanName.Contains(k, StringComparison.Ordinal));
+
     public override string ToString() => BuildingName;
 }
 
@@ -1665,6 +1686,22 @@ public sealed record CampusDiningEstimate(
     }
 }
 
+public enum RoomFreeLevel
+{
+    AllDayFree = 0,
+    RestOfDayFree = 1,
+    PartiallyFree = 2,
+    SoonOccupied = 3,
+    Occupied = 4
+}
+
+public sealed class TomorrowStudyCandidate
+{
+    public ClassroomOccupationItem Room { get; set; } = new();
+    public string BadgeText { get; set; } = string.Empty;
+    public int Id => Room.RoomId;
+}
+
 public sealed class StudyRoomStatusInfo
 {
     public string SubLabel { get; set; } = "全天自习空闲";
@@ -1768,19 +1805,58 @@ public sealed class ClassroomOccupationItem
         if (string.IsNullOrWhiteSpace(nameZh))
             return (fallbackId, rawFloor is > 0 ? rawFloor.Value : 1, "", "");
 
-        var match = System.Text.RegularExpressions.Regex.Match(nameZh, @"(?:(?<prefix>.*?)\s*(?:[(（])?)?(?<num>\d{3,4})(?:[)）])?(?<suffix>[A-Za-z]?)");
-        if (match.Success && int.TryParse(match.Groups["num"].Value, out int rNum))
+        int endIdx = nameZh.Length;
+        // 跳过末尾空白
+        while (endIdx > 0 && char.IsWhiteSpace(nameZh[endIdx - 1]))
+            endIdx--;
+
+        // 若末尾有括号备注（如 "214 (临时)" / "214（临时）"），跳过括号部分及前置空格
+        if (endIdx > 0 && (nameZh[endIdx - 1] == ')' || nameZh[endIdx - 1] == '）'))
         {
-            int f = (rNum >= 100 && rNum <= 1999) ? (rNum / 100) : (rawFloor is > 0 ? rawFloor.Value : 1);
-            string p = match.Groups["prefix"].Value.Trim();
-            string s = match.Groups["num"].Value + match.Groups["suffix"].Value;
-            if (string.IsNullOrEmpty(p)) p = nameZh;
-            return (rNum, f, p, s);
+            char openChar = nameZh[endIdx - 1] == ')' ? '(' : '（';
+            int scan = endIdx - 2;
+            while (scan >= 0 && nameZh[scan] != openChar)
+                scan--;
+            if (scan >= 0)
+            {
+                endIdx = scan;
+                while (endIdx > 0 && char.IsWhiteSpace(nameZh[endIdx - 1]))
+                    endIdx--;
+            }
+        }
+
+        // 若末尾有单个 ASCII 字母后缀（如 101A），记录并回退一位
+        string letterSuffix = "";
+        if (endIdx > 0 && nameZh[endIdx - 1] < 128 && char.IsLetter(nameZh[endIdx - 1]))
+        {
+            letterSuffix = nameZh[endIdx - 1].ToString();
+            endIdx--;
+        }
+
+        // 从末尾向前收集连续数字
+        int digitEnd = endIdx;
+        while (endIdx > 0 && char.IsAsciiDigit(nameZh[endIdx - 1]))
+            endIdx--;
+
+        if (endIdx < digitEnd)
+        {
+            string digits = nameZh.Substring(endIdx, digitEnd - endIdx);
+            if (int.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out int rNum))
+            {
+                int f = (rNum >= 100 && rNum <= 1999) ? (rNum / 100) : (rawFloor is > 0 ? rawFloor.Value : 1);
+                string prefix = nameZh.Substring(0, endIdx).Trim();
+                if (string.IsNullOrEmpty(prefix)) prefix = nameZh;
+                string shortCode = digits + letterSuffix;
+                return (rNum, f, prefix, shortCode);
+            }
         }
 
         int inferred = rawFloor is > 0 ? rawFloor.Value : 1;
         return (fallbackId, inferred, nameZh, nameZh);
     }
+
+    public string ShortRoomCode => ExtractMetadata(RoomName, RoomId, _floor > 0 ? _floor : null).ShortCode;
+    public int? BuildingId => int.TryParse(BuildingCode, out var bid) && bid > 0 ? bid : null;
 
     public int Seats { get; set; }
     public int? SeatsForSection { get => Seats > 0 ? Seats : null; set => Seats = value ?? 0; }
@@ -1789,6 +1865,46 @@ public sealed class ClassroomOccupationItem
 
     public string SimplifiedRoomName => RoomName;
     public bool IsAllDayFree => Occupations.Count == 0;
+
+    public bool IsFree(int fromMin, int toMin)
+    {
+        foreach (var occ in Occupations)
+        {
+            int s = ParseMinute(occ.StartTimeString, 8 * 60);
+            int e = ParseMinute(occ.EndTimeString, 21 * 60);
+            if (s < toMin && e > fromMin) return false;
+        }
+        return true;
+    }
+
+    public bool IsRestOfDayFree(int nowMin)
+    {
+        int start = Math.Max(nowMin, 8 * 60);
+        return IsFree(start, 22 * 60);
+    }
+
+    public (string Text, RoomFreeLevel Level) StatusSummary(bool isToday, int nowMin)
+    {
+        if (IsAllDayFree)
+            return ("全天空闲 (08:00-22:00)", RoomFreeLevel.AllDayFree);
+        if (!isToday)
+            return ($"共 {Occupations.Count} 节排课/占用", RoomFreeLevel.PartiallyFree);
+
+        var cur = CurrentOccupation(nowMin);
+        if (cur != null)
+            return ($"当前{cur.CauseTitle}至 {cur.EndTimeString}", RoomFreeLevel.Occupied);
+
+        var next = NextOccupation(nowMin);
+        if (next == null)
+            return ("余下时段空闲至 22:00", RoomFreeLevel.RestOfDayFree);
+
+        int diff = Math.Max(0, ParseMinute(next.StartTimeString, 8 * 60) - nowMin);
+        if (diff <= 35)
+            return ($"{diff} 分钟后有{next.CauseTitle} ({next.StartTimeString})", RoomFreeLevel.SoonOccupied);
+
+        string durText = diff >= 60 ? $"约 {diff / 60}小时{diff % 60}分" : $"约 {diff} 分钟";
+        return ($"空闲至 {next.StartTimeString} ({durText})", RoomFreeLevel.PartiallyFree);
+    }
 
     public bool IsOccupiedAtPeriod(int period)
     {
@@ -1897,6 +2013,10 @@ public sealed class TomorrowStudyRecommendation
     public string TargetBuildingCode { get; set; } = string.Empty;
     public string TargetBuildingName { get; set; } = string.Empty;
     public string DateString { get; set; } = string.Empty;
+    public string? CurrentStudyRoomName { get; set; }
+    public bool IsCurrentRoomAllDayFreeTomorrow { get; set; }
+    public RoomOccupationSlot? CurrentRoomTomorrowFirstOccupation { get; set; }
+    public List<TomorrowStudyCandidate> Candidates { get; set; } = new();
 }
 
 public sealed class PeriodTimeSlot
@@ -2050,6 +2170,7 @@ public sealed class FlowDailyRecord
     public double DailyDeltaMB => DeltaMB;
     public string FormattedDailyDelta => DeltaMB >= 1024 ? $"{DeltaMB / 1024.0:F2} GB" : $"{DeltaMB:F0} MB";
     public double? BalanceRMB { get; set; }
+    public double PeakSpeedMBs { get; set; } = 0.0;
     public DateTime LastUpdated { get; set; } = CourseCalendarHelper.BeijingNow;
 }
 
@@ -2062,6 +2183,7 @@ public sealed class ElectricityDailyRecord
     public double? RemainingKWh { get; set; }
     public double CostRMB => Math.Max(0.0, StartBalanceRMB - LatestBalanceRMB);
     public double DailyCostRMB => CostRMB;
+    public double DailyUsedKWh => Math.Round(CostRMB / 0.58, 2);
     public string FormattedDailyCost => $"{CostRMB:F2} 元";
     public string FormattedDailyKWh => RemainingKWh.HasValue ? $"{RemainingKWh.Value:F1} 度" : "--";
     public DateTime LastUpdated { get; set; } = CourseCalendarHelper.BeijingNow;

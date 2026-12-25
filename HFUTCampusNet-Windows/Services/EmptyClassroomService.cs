@@ -45,6 +45,16 @@ public sealed class EmptyClassroomService
         return $"上次刷新 {LastSyncTime.Value:HH:mm}";
     }
 
+    public string FormattedShortLastSync(StudyCampus campus)
+    {
+        _ = campus;
+        if (!LastSyncTime.HasValue) return "未同步";
+        var diff = DateTime.Now - LastSyncTime.Value;
+        if (diff.TotalMinutes < 1) return $"上次刷新 {LastSyncTime.Value:HH:mm} (刚刚)";
+        if (diff.TotalHours < 1) return $"上次刷新 {LastSyncTime.Value:HH:mm} ({(int)diff.TotalMinutes}分钟前)";
+        return $"上次刷新 {LastSyncTime.Value:HH:mm}";
+    }
+
     public bool IsCampusSnapshotComplete(int campusId, string dateString) =>
         _campusSnapshotCompleteness.TryGetValue($"{campusId}|{dateString}", out var isComplete) && isComplete;
 
@@ -165,6 +175,13 @@ public sealed class EmptyClassroomService
         AppEvents.RaiseEmptyClassroomUpdated();
     }
 
+    public void ClearNextDayStudyRoom()
+    {
+        SettingsManager.Shared.NextDayStudyRoom = null;
+        SettingsManager.Shared.Save();
+        AppEvents.RaiseEmptyClassroomUpdated();
+    }
+
     public List<ClassroomOccupationItem> RecommendedTodayAllDayFreeRooms(int limit = 6)
     {
         var today = TodayDateString();
@@ -172,6 +189,74 @@ public sealed class EmptyClassroomService
             .Where(r => r.DateString == today && r.IsAllDayFree)
             .Take(limit)
             .ToList();
+    }
+
+    public List<ClassroomOccupationItem> RecommendedTodayAllDayFreeRooms(StudyCampus campus, int limit = 6)
+    {
+        var today = TodayDateString();
+        var preferred = campus.PreferredStudyBuildingNames();
+        return CachedRooms
+            .Where(r => r.DateString == today && r.CampusId == (int)campus && r.IsAllDayFree)
+            .Where(r => preferred.Length == 0 || preferred.Any(k => r.CleanBuildingName.Contains(k, StringComparison.Ordinal) || r.RoomName.Contains(k, StringComparison.Ordinal)))
+            .OrderBy(r => campus.BuildingSortRank(r.CleanBuildingName))
+            .ThenBy(r => r.InferredFloor)
+            .ThenBy(r => r.RoomName, StringComparer.Ordinal)
+            .Take(limit)
+            .ToList();
+    }
+
+    public (RoomOccupationSlot? Conflict, bool IsOngoing, int? MinsUntil, List<ClassroomNearbyRecommendation> Recs) NearbySwitchRecommendations(
+        ClassroomOccupationItem room, StudyCampus campus, int limit = 3)
+    {
+        var nowMin = CurrentMinutesOfDay();
+        var today = TodayDateString();
+        var curMeta = ClassroomOccupationItem.ExtractMetadata(room.RoomName, room.RoomId, room.Floor > 0 ? room.Floor : null);
+        var preferred = campus.PreferredStudyBuildingNames();
+
+        var recs = CachedRooms
+            .Where(r => r.CampusId == (int)campus
+                && r.DateString == today
+                && r.RoomId != room.RoomId
+                && (r.IsAllDayFree || r.IsFree(nowMin, 22 * 60)))
+            .Select(r =>
+            {
+                var meta = ClassroomOccupationItem.ExtractMetadata(r.RoomName, r.RoomId, r.Floor > 0 ? r.Floor : null);
+                bool sameBuilding = string.Equals(r.CleanBuildingName, room.CleanBuildingName, StringComparison.Ordinal);
+                int floorDiff = Math.Abs(meta.Floor - curMeta.Floor);
+                int numDiff = Math.Abs(meta.RoomNum - curMeta.RoomNum);
+                bool isPreferred = preferred.Any(k => r.CleanBuildingName.Contains(k, StringComparison.Ordinal));
+                int tier = sameBuilding ? (floorDiff == 0 ? 0 : 1) : (isPreferred ? 2 : 3);
+                string badge = sameBuilding
+                    ? (floorDiff == 0
+                        ? (numDiff <= 2 ? "同楼层 · 隔壁" : "同楼层")
+                        : $"{meta.Floor}F")
+                    : r.CleanBuildingName;
+                return (Room: r, Tier: tier, FloorDiff: floorDiff, NumDiff: numDiff, Badge: badge);
+            })
+            .OrderBy(x => x.Tier)
+            .ThenBy(x => x.FloorDiff)
+            .ThenBy(x => x.NumDiff)
+            .ThenBy(x => x.Room.RoomName, StringComparer.Ordinal)
+            .Take(limit)
+            .Select(x => new ClassroomNearbyRecommendation
+            {
+                Room = x.Room,
+                Proximity = new ClassroomProximity { BadgeText = x.Badge }
+            })
+            .ToList();
+
+        var occ = room.CurrentOccupation(nowMin);
+        if (occ != null)
+        {
+            return (occ, true, null, recs);
+        }
+        var next = room.NextOccupation(nowMin);
+        if (next != null)
+        {
+            var diff = room.MinutesUntilNextOccupation(nowMin);
+            return (next, false, diff, recs);
+        }
+        return (null, false, null, recs);
     }
 
     public (RoomOccupationSlot? Conflict, bool IsOngoing, int? MinsUntil, List<ClassroomNearbyRecommendation> Recs) NearbySwitchRecommendations(
@@ -234,7 +319,19 @@ public sealed class EmptyClassroomService
         return NearbySwitchRecommendations(room, startUnit, nowMin, limit);
     }
 
-    public StudyCampus CurrentPreferredCampus => StudyCampus.Xuancheng;
+    public StudyCampus CurrentPreferredCampus
+    {
+        get
+        {
+            var campus = SettingsManager.Shared.DormCampus ?? string.Empty;
+            if (campus.Contains("屯溪路", StringComparison.Ordinal)) return StudyCampus.Tunxilu;
+            if (campus.Contains("翡翠湖", StringComparison.Ordinal) || campus.Contains("合肥", StringComparison.Ordinal)) return StudyCampus.Feicuihu;
+            return StudyCampus.Xuancheng;
+        }
+    }
+
+    public List<ClassroomOccupationItem> CachedStudyRooms(StudyCampus campus) =>
+        CachedStudyRooms(campus, TodayDateString());
 
     public List<ClassroomOccupationItem> CachedStudyRooms(StudyCampus campus, string dateString)
     {
@@ -403,8 +500,102 @@ public sealed class EmptyClassroomService
             RecommendedRooms = rooms,
             TargetBuildingCode = rooms.FirstOrDefault()?.BuildingCode ?? string.Empty,
             TargetBuildingName = rooms.FirstOrDefault()?.BuildingName ?? string.Empty,
-            DateString = tomorrow
+            DateString = tomorrow,
+            Candidates = rooms.Select(r => new TomorrowStudyCandidate { Room = r, BadgeText = "明日全天无课" }).ToList()
         };
+    }
+
+    public TomorrowStudyRecommendation? BuildTomorrowRecommendation(StudyCampus campus, int limit = 5)
+    {
+        var today = TodayDateString();
+        var tomorrow = TomorrowDateString();
+        var tomorrowRooms = CachedRooms.Where(r => r.CampusId == (int)campus && r.DateString == tomorrow).ToList();
+        if (tomorrowRooms.Count == 0) return null;
+
+        var todayById = CachedRooms
+            .Where(r => r.CampusId == (int)campus && r.DateString == today)
+            .GroupBy(r => r.RoomId)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        var curRecord = SettingsManager.Shared.CurrentStudyRoom;
+        string? curName = null;
+        bool curFreeTomorrow = false;
+        RoomOccupationSlot? curFirstOcc = null;
+        int? curRoomId = null;
+
+        if (curRecord != null && curRecord.CampusId == (int)campus)
+        {
+            curName = curRecord.RoomName;
+            curRoomId = curRecord.RoomId;
+            var curTomorrow = tomorrowRooms.FirstOrDefault(r => r.RoomId == curRecord.RoomId);
+            if (curTomorrow != null)
+            {
+                curFreeTomorrow = curTomorrow.IsAllDayFree;
+                curFirstOcc = curTomorrow.Occupations
+                    .OrderBy(o => CurrentLessonMetrics.Minute(o.StartTimeString, 8 * 60))
+                    .FirstOrDefault();
+            }
+        }
+
+        var preferred = campus.PreferredStudyBuildingNames();
+        var ranked = tomorrowRooms
+            .Where(r => r.IsAllDayFree && r.RoomId != curRoomId)
+            .Where(r => preferred.Length == 0 || preferred.Any(k => r.CleanBuildingName.Contains(k, StringComparison.Ordinal) || r.RoomName.Contains(k, StringComparison.Ordinal)))
+            .Select(r =>
+            {
+                bool freeTonight = todayById.TryGetValue(r.RoomId, out var todayItem) && todayItem.IsFree(18 * 60, 22 * 60);
+                int buildingRank = campus.BuildingSortRank(r.CleanBuildingName);
+                return (Room: r, FreeTonight: freeTonight, Rank: buildingRank);
+            })
+            .OrderByDescending(x => x.FreeTonight)
+            .ThenBy(x => x.Rank)
+            .ThenBy(x => x.Room.InferredFloor)
+            .ThenBy(x => x.Room.RoomName, StringComparer.Ordinal)
+            .Take(limit)
+            .ToList();
+
+        var candidates = ranked.Select(x => new TomorrowStudyCandidate
+        {
+            Room = x.Room,
+            BadgeText = x.FreeTonight ? "今晚空闲 · 明日全天无课" : "明日全天无课"
+        }).ToList();
+
+        return new TomorrowStudyRecommendation
+        {
+            Reason = curFreeTomorrow ? "当前自习室明日继续全天无课" : "精选明日全天空闲自习室",
+            RecommendedRooms = candidates.Select(c => c.Room).ToList(),
+            TargetBuildingCode = candidates.FirstOrDefault()?.Room.BuildingCode ?? string.Empty,
+            TargetBuildingName = candidates.FirstOrDefault()?.Room.BuildingName ?? string.Empty,
+            DateString = tomorrow,
+            CurrentStudyRoomName = curName,
+            IsCurrentRoomAllDayFreeTomorrow = curFreeTomorrow,
+            CurrentRoomTomorrowFirstOccupation = curFirstOcc,
+            Candidates = candidates
+        };
+    }
+
+    public async Task<List<ClassroomOccupationItem>> FetchRoomsForDateAsync(StudyCampus campus, string dateStr, bool forceRefresh = false)
+    {
+        if (!forceRefresh)
+        {
+            var cached = CachedStudyRooms(campus, dateStr);
+            if (cached.Count > 0) return cached;
+        }
+
+        var fetched = await FetchCampusRoomsAsync((int)campus, dateStr, forceRefresh).ConfigureAwait(false);
+        if (fetched.Count > 0)
+        {
+            var others = CachedRooms
+                .Where(r => !(r.CampusId == (int)campus && r.DateString == dateStr))
+                .ToList();
+            others.AddRange(fetched);
+            CachedRooms = DedupeRooms(others);
+            LastSyncTime = CourseCalendarHelper.BeijingNow;
+            SaveCache();
+            AppEvents.RaiseEmptyClassroomUpdated();
+            return fetched;
+        }
+        return CachedStudyRooms(campus, dateStr);
     }
 
     // MARK: - RSA 加密与 UniApp 身份认证
@@ -1329,16 +1520,16 @@ public sealed class EmptyClassroomService
     }
 
     /// <summary>
-    /// 按教室 Id 去重，避免分页重叠或多次同步产生重复行
+    /// 按 (CampusId, DateString, RoomId) 去重，避免分页重叠产生重复行，同时保留同一教室不同日期的缓存。
     /// </summary>
     private static List<ClassroomOccupationItem> DedupeRooms(IEnumerable<ClassroomOccupationItem> rooms)
     {
-        var seen = new HashSet<int>();
+        var seen = new HashSet<(int CampusId, string DateString, int RoomId)>();
         var result = new List<ClassroomOccupationItem>();
         foreach (var room in rooms)
         {
             if (room == null) continue;
-            if (seen.Add(room.RoomId))
+            if (seen.Add((room.CampusId, room.DateString ?? string.Empty, room.RoomId)))
             {
                 result.Add(room);
             }

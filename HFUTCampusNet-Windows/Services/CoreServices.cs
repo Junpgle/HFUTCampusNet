@@ -35,6 +35,8 @@ public static class AppEvents
     public static event Action? AuthStatusUpdated;
     public static event Action? LibraryDataUpdated;
     public static event Action? StudentPortraitUpdated;
+    public static event Action? PowerModeConfigChanged;
+    public static event Action? PowerSourceChanged;
 
     public static void RaiseNetworkDataUpdated() => NetworkDataUpdated?.Invoke();
     public static void RaiseSpeedUpdated(string d, string u, string c) => SpeedUpdated?.Invoke(d, u, c);
@@ -48,6 +50,8 @@ public static class AppEvents
     public static void RaiseAuthStatusUpdated() => AuthStatusUpdated?.Invoke();
     public static void RaiseLibraryDataUpdated() => LibraryDataUpdated?.Invoke();
     public static void RaiseStudentPortraitUpdated() => StudentPortraitUpdated?.Invoke();
+    public static void RaisePowerModeConfigChanged() => PowerModeConfigChanged?.Invoke();
+    public static void RaisePowerSourceChanged() => PowerSourceChanged?.Invoke();
 
     public static void InvokeOnUI(Action action)
     {
@@ -127,6 +131,58 @@ public sealed class SettingsManager
 
     public bool HideScoreInNotification { get; set; } = false;
     public bool AutoCheckUpdate { get; set; } = true;
+
+    // 3.0.0 新手引导与智能省电策略（旧配置缺失字段时自动回退默认值）
+    public bool HasCompletedOnboarding { get; set; } = false;
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsFirstLaunchNeedingOnboarding =>
+        !HasCompletedOnboarding
+        && string.IsNullOrWhiteSpace(SessionCookie)
+        && string.IsNullOrWhiteSpace(CasTgcCookie)
+        && string.IsNullOrEmpty(PortalPassword)
+        && string.IsNullOrEmpty(CasPassword);
+
+    public bool PowerSaverEnabled { get; set; } = true;
+    public bool PowerSaverApplyOnAC { get; set; } = false;
+    public bool HideSpeedOnBattery { get; set; } = false;
+    public bool PowerSaverIncludeHeartbeat { get; set; } = true;
+    public int PowerSaverHeartbeatSec { get; set; } = 90;
+    public bool PowerSaverIncludeDashboard { get; set; } = true;
+    public int PowerSaverDashboardSec { get; set; } = 900;
+    public bool PowerSaverIncludeSecondary { get; set; } = true;
+    public int PowerSaverSecondaryDivisor { get; set; } = 2;
+    public bool PowerSaverIncludeAcademic { get; set; } = true;
+    public int PowerSaverAcademicSec { get; set; } = 3600;
+    public bool PowerSaverIncludeStudyRoom { get; set; } = true;
+    public int PowerSaverStudyRoomSec { get; set; } = 300;
+    public bool PowerSaverPauseCarousel { get; set; } = true;
+    public bool PowerSaverPauseScreenSleep { get; set; } = true;
+
+    public static bool IsOnBatteryPower()
+    {
+        try
+        {
+            return System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus
+                == System.Windows.Forms.PowerLineStatus.Offline;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool ShouldHideSpeedNow =>
+        PowerSaverEnabled && HideSpeedOnBattery && (PowerSaverApplyOnAC || IsOnBatteryPower());
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool ShouldPauseCarouselNow =>
+        PowerSaverEnabled && PowerSaverPauseCarousel && (PowerSaverApplyOnAC || IsOnBatteryPower());
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool ShouldPauseOnScreenSleep =>
+        PowerSaverEnabled && PowerSaverPauseScreenSleep;
 
     public StudyRoomSelectionRecord? CurrentStudyRoom { get; set; }
     public StudyRoomSelectionRecord? NextDayStudyRoom { get; set; }
@@ -658,19 +714,53 @@ public sealed class NetworkSpeedMonitor
     private long _lastBytesReceived;
     private long _lastBytesSent;
     private DateTime _lastTime = DateTime.Now;
+    private readonly object _stateLock = new();
     private bool _started;
+
+    public bool IsStarted
+    {
+        get
+        {
+            lock (_stateLock) return _started;
+        }
+    }
 
     private NetworkSpeedMonitor() { }
 
     public void Start()
     {
-        if (_started) return;
-        _started = true;
+        lock (_stateLock)
+        {
+            if (_started) return;
+            _started = true;
 
-        GetTotalBytes(out _lastBytesReceived, out _lastBytesSent);
-        _lastTime = DateTime.Now;
+            GetTotalBytes(out _lastBytesReceived, out _lastBytesSent);
+            _lastTime = DateTime.Now;
 
-        _timer = new Timer(OnTick, null, 1000, 1000);
+            _timer = new Timer(OnTick, null, 1000, 1000);
+        }
+    }
+
+    public void Stop()
+    {
+        lock (_stateLock)
+        {
+            _timer?.Dispose();
+            _timer = null;
+            _started = false;
+        }
+    }
+
+    public void EvaluateState()
+    {
+        if (SettingsManager.Shared.ShouldHideSpeedNow)
+        {
+            Stop();
+        }
+        else
+        {
+            Start();
+        }
     }
 
     private void OnTick(object? state)
