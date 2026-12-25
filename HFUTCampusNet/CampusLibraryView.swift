@@ -45,12 +45,17 @@ public struct CampusLibraryView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if store.libraryTab == 0 {
-                    borrowSection
-                } else {
-                    searchSection
+                Group {
+                    if store.libraryTab == 0 {
+                        borrowSection
+                    } else {
+                        searchSection
+                    }
                 }
+                .id(store.libraryTab)
+                .transition(.opacity.combined(with: .offset(y: 6)))
             }
+            .animation(CampusMotion.snappy, value: store.libraryTab)
             .padding(.horizontal, 24)
             .padding(.vertical, 18)
             .frame(maxWidth: 1080)
@@ -89,6 +94,7 @@ public struct CampusLibraryView: View {
                     kpiCard(title: "历史累计", value: "\(historyLoans.count) 本", color: .brown)
                 }
             }
+            .campusStaggeredAppear(index: 0)
 
             HStack {
                 Text("当前在借 (\(currentLoans.count))")
@@ -99,12 +105,14 @@ public struct CampusLibraryView: View {
 
             if currentLoans.isEmpty {
                 emptyCard(icon: "books.vertical", text: "当前没有在借图书")
+                    .campusStaggeredAppear(index: 1)
             } else {
                 LazyVStack(spacing: 10) {
                     ForEach(currentLoans, id: \.id) { book in
                         borrowCardRow(book)
                     }
                 }
+                .campusStaggeredAppear(index: 1)
             }
 
             if !historyLoans.isEmpty {
@@ -392,10 +400,12 @@ public struct CampusLibraryView: View {
             Text(value)
                 .font(.system(size: 21, weight: .bold).monospacedDigit())
                 .foregroundStyle(color)
+                .campusNumeric(value: value)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .liquidGlassCard(cornerRadius: 16)
+        .campusHoverLift(scale: 1.015, yOffset: -1.5, accent: color, cornerRadius: 16)
     }
 
     private func chipButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {

@@ -80,6 +80,7 @@ SOURCES=(
     "HFUTCampusNet/HFUTCASLoginCoordinator.swift"
     "HFUTCampusNet/LiquidGlassTheme.swift"
     "HFUTCampusNet/LiquidGlassSwiftUI.swift"
+    "HFUTCampusNet/CampusMotion.swift"
     "HFUTCampusNet/CampusAppStore.swift"
     "HFUTCampusNet/CampusDashboardViewController.swift"
     "HFUTCampusNet/CampusUsageStatsView.swift"

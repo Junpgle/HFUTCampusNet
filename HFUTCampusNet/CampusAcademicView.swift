@@ -55,13 +55,18 @@ public struct CampusAcademicView: View {
                 if store.academicTab == 0 && !termGroups.isEmpty {
                     contextualControlBar
                 }
-                switch store.academicTab {
-                case 0: gradesSection
-                case 1: examsAndCalendarSection
-                case 2: programSection
-                default: textbooksAndSurveysSection
+                Group {
+                    switch store.academicTab {
+                    case 0: gradesSection
+                    case 1: examsAndCalendarSection
+                    case 2: programSection
+                    default: textbooksAndSurveysSection
+                    }
                 }
+                .id(store.academicTab)
+                .transition(.opacity.combined(with: .offset(y: 6)))
             }
+            .animation(CampusMotion.snappy, value: store.academicTab)
             .padding(.horizontal, 24)
             .padding(.vertical, 18)
             .frame(maxWidth: 1120)
@@ -136,6 +141,7 @@ public struct CampusAcademicView: View {
                     )
                 }
             }
+            .campusStaggeredAppear(index: 0)
 
             if let ranks = snapshot?.yearGpaRanks, !ranks.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
@@ -193,11 +199,14 @@ public struct CampusAcademicView: View {
                                         lineWidth: 1
                                     )
                             )
+                            .campusHoverLift(scale: 1.015, yOffset: -1.5, accent: .purple, cornerRadius: 12)
                         }
                     }
+                    .animation(CampusMotion.snappy, value: selectedTermIndex)
                 }
                 .padding(16)
                 .liquidGlassCard(cornerRadius: 16)
+                .campusStaggeredAppear(index: 1)
             }
 
             if displayedGrades.isEmpty {
@@ -208,6 +217,7 @@ public struct CampusAcademicView: View {
                         gradeCardRow(grade)
                     }
                 }
+                .campusStaggeredAppear(index: 2)
             }
         }
     }
@@ -225,7 +235,7 @@ public struct CampusAcademicView: View {
         }()
 
         return Button {
-            withAnimation(.easeOut(duration: 0.16)) {
+            withAnimation(CampusMotion.snappy) {
                 if isExpanded {
                     expandedGradeIDs.remove(grade.id)
                 } else {
@@ -505,7 +515,7 @@ public struct CampusAcademicView: View {
         let isExpandedBinding = Binding<Bool>(
             get: { expandedProgramIDs.contains(node.id) },
             set: { expanded in
-                withAnimation(.easeOut(duration: 0.18)) {
+                withAnimation(CampusMotion.snappy) {
                     if expanded { expandedProgramIDs.insert(node.id) } else { expandedProgramIDs.remove(node.id) }
                 }
             }
@@ -540,7 +550,7 @@ public struct CampusAcademicView: View {
                 DisclosureGroup(isExpanded: Binding(
                     get: { expandedProgramIDs.contains(node.id) },
                     set: { expanded in
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        withAnimation(CampusMotion.snappy) {
                             if expanded { expandedProgramIDs.insert(node.id) } else { expandedProgramIDs.remove(node.id) }
                         }
                     }
@@ -761,10 +771,12 @@ public struct CampusAcademicView: View {
                 .font(.system(size: 20, weight: .bold).monospacedDigit())
                 .foregroundStyle(accent)
                 .lineLimit(1)
+                .campusNumeric(value: value)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .liquidGlassCard(cornerRadius: 16)
+        .campusHoverLift(scale: 1.015, yOffset: -1.5, accent: accent, cornerRadius: 16)
     }
 
     private func creditLegend(color: Color, label: String) -> some View {

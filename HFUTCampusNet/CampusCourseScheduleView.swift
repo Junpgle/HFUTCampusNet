@@ -72,8 +72,11 @@ public struct CampusCourseScheduleView: View {
             } else {
                 ScrollView(.vertical) {
                     timelineGrid
+                        .id(store.courseWeek)
+                        .transition(.opacity.combined(with: .scale(scale: 0.99)))
                         .padding(.vertical, 8)
                 }
+                .animation(CampusMotion.snappy, value: store.courseWeek)
             }
 
             bottomFooter

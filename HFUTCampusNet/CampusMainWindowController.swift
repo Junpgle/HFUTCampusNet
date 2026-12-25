@@ -115,6 +115,8 @@ private struct SidebarNavButton: View {
                     )
             )
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .animation(CampusMotion.snappy, value: isHovering)
+            .animation(CampusMotion.snappy, value: isSelected)
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -204,6 +206,8 @@ private struct CampusMainShellView: View {
                         CampusSettingsView(store: store)
                     }
                 }
+                .id(store.selectedSection)
+                .transition(.opacity.combined(with: .offset(y: 6)))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if let toast = store.toastMessage {
@@ -212,6 +216,7 @@ private struct CampusMainShellView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
+            .animation(CampusMotion.snappy, value: store.selectedSection)
             .animation(.spring(response: 0.30, dampingFraction: 0.85), value: store.toastMessage)
             .navigationTitle(store.selectedSection.title)
             .toolbar {

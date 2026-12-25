@@ -23,10 +23,40 @@ public struct LiquidGlassBarChartCard: View {
     public let data: [LiquidGlassBarDatum]
     public let tint: Color
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var revealed: Bool = false
+    @State private var hasAppearedOnce: Bool = false
+    @State private var hoveredID: String? = nil
+    @State private var revealWorkItem: DispatchWorkItem? = nil
+
     public init(title: String, data: [LiquidGlassBarDatum], tint: Color) {
         self.title = title
         self.data = data
         self.tint = tint
+    }
+
+    private var dataSignature: String {
+        data.map { "\($0.id):\($0.value)" }.joined(separator: "|")
+    }
+
+    private func triggerReveal() {
+        revealWorkItem?.cancel()
+        if reduceMotion {
+            revealed = true
+            hasAppearedOnce = true
+            return
+        }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            revealed = false
+        }
+        let work = DispatchWorkItem {
+            revealed = true
+            hasAppearedOnce = true
+        }
+        revealWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
     }
 
     public var body: some View {
@@ -43,33 +73,58 @@ public struct LiquidGlassBarChartCard: View {
             } else {
                 let maxVal = max(0.01, data.map(\.value).max() ?? 1.0)
                 HStack(alignment: .bottom, spacing: 10) {
-                    ForEach(data) { item in
+                    ForEach(Array(data.enumerated()), id: \.element.id) { idx, item in
                         let ratio = max(0.03, min(1.0, item.value / maxVal))
+                        let isHovered = hoveredID == item.id
+                        let targetHeight = max(6, CGFloat(ratio) * 116)
+                        let barHeight = (reduceMotion || revealed) ? targetHeight : 3
+                        let stagger = Double(min(idx, 12)) * 0.032
+                        let growAnim = (hasAppearedOnce ? CampusMotion.barRedraw : CampusMotion.barGrow).delay(stagger)
+
                         VStack(spacing: 6) {
                             Text(item.valueText)
                                 .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(isHovered ? tint : .secondary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
+                                .opacity((reduceMotion || revealed) ? 1 : 0)
+                                .offset(y: (reduceMotion || revealed) ? 0 : 6)
+                                .animation(CampusMotion.smooth.delay(0.14 + stagger), value: revealed)
 
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(
                                     LinearGradient(
-                                        colors: [tint, tint.opacity(0.55)],
+                                        colors: [isHovered ? tint : tint.opacity(0.95), tint.opacity(isHovered ? 0.72 : 0.50)],
                                         startPoint: .top,
                                         endPoint: .bottom
                                     )
                                 )
                                 .frame(maxWidth: 38)
-                                .frame(height: max(6, CGFloat(ratio) * 116))
+                                .frame(height: barHeight)
+                                .scaleEffect(
+                                    x: (!reduceMotion && isHovered) ? 1.06 : 1.0,
+                                    y: (!reduceMotion && isHovered) ? 1.03 : 1.0,
+                                    anchor: .bottom
+                                )
+                                .shadow(color: tint.opacity((!reduceMotion && isHovered) ? 0.35 : 0), radius: 8, y: 2)
+                                .animation(growAnim, value: revealed)
+                                .animation(CampusMotion.snappy, value: isHovered)
 
                             Text(item.label)
                                 .font(.system(size: 10.5).monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(isHovered ? .primary : .tertiary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.7)
                         }
                         .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                        .onHover { hovering in
+                            if hovering {
+                                hoveredID = item.id
+                            } else if hoveredID == item.id {
+                                hoveredID = nil
+                            }
+                        }
                     }
                 }
                 .frame(height: 158, alignment: .bottom)
@@ -77,6 +132,21 @@ public struct LiquidGlassBarChartCard: View {
         }
         .padding(18)
         .liquidGlassCard(cornerRadius: 18)
+        .onAppear {
+            triggerReveal()
+        }
+        .onChange(of: dataSignature) { _ in
+            triggerReveal()
+        }
+        .onChange(of: reduceMotion) { newValue in
+            if newValue {
+                revealWorkItem?.cancel()
+                revealed = true
+            }
+        }
+        .onDisappear {
+            revealWorkItem?.cancel()
+        }
     }
 }
 
@@ -95,12 +165,17 @@ public struct CampusUsageStatsView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                switch store.usageTab {
-                case 0: networkSection
-                case 1: electricitySection
-                default: campusCardSection
+                Group {
+                    switch store.usageTab {
+                    case 0: networkSection
+                    case 1: electricitySection
+                    default: campusCardSection
+                    }
                 }
+                .id(store.usageTab)
+                .transition(.opacity.combined(with: .offset(y: 6)))
             }
+            .animation(CampusMotion.snappy, value: store.usageTab)
             .padding(.horizontal, 24)
             .padding(.vertical, 18)
             .frame(maxWidth: 1080)
@@ -147,6 +222,7 @@ public struct CampusUsageStatsView: View {
                     kpiCard(title: "账户余额", value: store.networkData.balance, color: .green)
                 }
             }
+            .campusStaggeredAppear(index: 0)
 
             VStack(spacing: 12) {
                 progressRow(
@@ -191,6 +267,7 @@ public struct CampusUsageStatsView: View {
             }
             .padding(18)
             .liquidGlassCard(cornerRadius: 18)
+            .campusStaggeredAppear(index: 1)
 
             if !store.networkData.onlineDevices.isEmpty {
                 DisclosureGroup(isExpanded: $showOnlineDevices) {
@@ -244,6 +321,7 @@ public struct CampusUsageStatsView: View {
             }
 
             LiquidGlassBarChartCard(title: "近 10 日流量趋势", data: chartData, tint: .blue)
+                .campusStaggeredAppear(index: 2)
 
             recordListSection(
                 title: "每日流量明细",
@@ -268,6 +346,7 @@ public struct CampusUsageStatsView: View {
                     .contentCardSurface(cornerRadius: 12)
                 }
             }
+            .campusStaggeredAppear(index: 3)
         }
     }
 
@@ -308,6 +387,7 @@ public struct CampusUsageStatsView: View {
                     )
                 }
             }
+            .campusStaggeredAppear(index: 0)
 
             if let elec = store.electricityData, let bal = elec.balanceRMB {
                 VStack(spacing: 8) {
@@ -320,9 +400,11 @@ public struct CampusUsageStatsView: View {
                 }
                 .padding(18)
                 .liquidGlassCard(cornerRadius: 18)
+                .campusStaggeredAppear(index: 1)
             }
 
             LiquidGlassBarChartCard(title: "近 10 日电费消耗", data: chartData, tint: .orange)
+                .campusStaggeredAppear(index: 2)
 
             recordListSection(
                 title: "每日用电记录",
@@ -347,6 +429,7 @@ public struct CampusUsageStatsView: View {
                     .contentCardSurface(cornerRadius: 12)
                 }
             }
+            .campusStaggeredAppear(index: 3)
         }
     }
 
@@ -394,6 +477,7 @@ public struct CampusUsageStatsView: View {
                     )
                 }
             }
+            .campusStaggeredAppear(index: 0)
 
             VStack(spacing: 12) {
                 progressRow(
@@ -414,8 +498,10 @@ public struct CampusUsageStatsView: View {
             }
             .padding(18)
             .liquidGlassCard(cornerRadius: 18)
+            .campusStaggeredAppear(index: 1)
 
             LiquidGlassBarChartCard(title: "月度消费趋势", data: chartData, tint: .teal)
+                .campusStaggeredAppear(index: 2)
 
             recordListSection(
                 title: "交易流水",
@@ -449,6 +535,7 @@ public struct CampusUsageStatsView: View {
                     .contentCardSurface(cornerRadius: 12)
                 }
             }
+            .campusStaggeredAppear(index: 3)
         }
     }
 
@@ -463,15 +550,16 @@ public struct CampusUsageStatsView: View {
                 .font(.system(size: 21, weight: .bold).monospacedDigit())
                 .foregroundStyle(color)
                 .lineLimit(1)
+                .campusNumeric(value: value)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .liquidGlassCard(cornerRadius: 16)
+        .campusHoverLift(scale: 1.015, yOffset: -1.5, accent: color, cornerRadius: 16)
     }
 
     private func progressRow(title: String, valueText: String, ratio: Double, tint: Color) -> some View {
-        let clamped = max(0, min(1, ratio))
-        return VStack(spacing: 6) {
+        VStack(spacing: 6) {
             HStack {
                 Text(title)
                     .font(.system(size: 12.5, weight: .medium))
@@ -479,14 +567,9 @@ public struct CampusUsageStatsView: View {
                 Text(valueText)
                     .font(.system(size: 12, weight: .medium).monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .campusNumeric(value: valueText)
             }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.08))
-                    Capsule().fill(tint).frame(width: max(0, geo.size.width * clamped))
-                }
-            }
-            .frame(height: 8)
+            CampusAnimatedProgressBar(ratio: ratio, tint: tint, height: 8)
         }
     }
 
@@ -516,7 +599,9 @@ public struct CampusUsageStatsView: View {
                 Spacer()
                 if count > displayedCount || showAllRecords {
                     Button(showAllRecords ? "收起" : "展开全部 (\(count))") {
-                        showAllRecords.toggle()
+                        withAnimation(CampusMotion.smooth) {
+                            showAllRecords.toggle()
+                        }
                     }
                     .buttonStyle(.link)
                     .font(.system(size: 12))

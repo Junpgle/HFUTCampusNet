@@ -54,13 +54,21 @@ public struct CampusSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 ssoCard
+                    .campusStaggeredAppear(index: 0, yOffset: 8)
                 networkCard
+                    .campusStaggeredAppear(index: 1, yOffset: 8)
                 courseCard
+                    .campusStaggeredAppear(index: 2, yOffset: 8)
                 dormCard
+                    .campusStaggeredAppear(index: 3, yOffset: 8)
                 campusCardBudgetCard
+                    .campusStaggeredAppear(index: 4, yOffset: 8)
                 appearanceAndRefreshCard
+                    .campusStaggeredAppear(index: 5, yOffset: 8)
                 powerAndUpdateCard
+                    .campusStaggeredAppear(index: 6, yOffset: 8)
                 aboutCard
+                    .campusStaggeredAppear(index: 7, yOffset: 8)
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 20)

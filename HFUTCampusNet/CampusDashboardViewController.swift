@@ -52,7 +52,9 @@ public struct CampusDashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 heroSection
+                    .campusStaggeredAppear(index: 0)
                 todayOverviewRow
+                    .campusStaggeredAppear(index: 1)
                 bentoGridSection
             }
             .padding(.horizontal, 24)
@@ -108,7 +110,7 @@ public struct CampusDashboardView: View {
                 if case .checking = store.casLoginState {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Circle().fill(dotColor).frame(width: 7.5, height: 7.5)
+                    CampusPulsingStatusDot(color: dotColor, isPulsing: false, size: 7.5)
                 }
                 Text(labelText)
                     .font(.system(size: 11.5, weight: .medium))
@@ -118,6 +120,7 @@ public struct CampusDashboardView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .liquidGlassPill(interactive: true)
+            .animation(CampusMotion.snappy, value: store.casLoginState)
         }
         .buttonStyle(.plain)
         .help(tooltip)
@@ -142,9 +145,11 @@ public struct CampusDashboardView: View {
 
                     // 实时状态胶囊（网速休眠时隐藏 0B/s 数值）
                     HStack(spacing: 8) {
-                        Circle()
-                            .fill(store.isPortalOnline ? Color.green : Color.orange)
-                            .frame(width: 8, height: 8)
+                        CampusPulsingStatusDot(
+                            color: store.isPortalOnline ? .green : .orange,
+                            isPulsing: store.isPortalOnline && !store.isSpeedMonitorSleeping,
+                            size: 8
+                        )
                         Text(
                             store.isSpeedMonitorSleeping
                                 ? (store.isPortalOnline ? "已在线" : "未认证")
@@ -153,6 +158,7 @@ public struct CampusDashboardView: View {
                             .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .campusNumeric(value: store.speedCompact)
                     }
                     .padding(.horizontal, 13)
                     .padding(.vertical, 7)
@@ -252,7 +258,9 @@ public struct CampusDashboardView: View {
         return LiquidGlassGroup(spacing: 14) {
             LazyVGrid(columns: columns, spacing: 14) {
                 academicTile
+                    .campusStaggeredAppear(index: 2, yOffset: 10)
                 courseTile
+                    .campusStaggeredAppear(index: 3, yOffset: 10)
 
                 BentoCardButton(
                     title: "校园网流量",
@@ -263,11 +271,16 @@ public struct CampusDashboardView: View {
                 ) {
                     store.openHistoryStats(mode: 0)
                 }
+                .campusStaggeredAppear(index: 4, yOffset: 10)
 
                 electricityCard
+                    .campusStaggeredAppear(index: 5, yOffset: 10)
                 campusCardTile
+                    .campusStaggeredAppear(index: 6, yOffset: 10)
                 emptyRoomTile
+                    .campusStaggeredAppear(index: 7, yOffset: 10)
                 libraryTile
+                    .campusStaggeredAppear(index: 7, yOffset: 10)
 
                 BentoCardButton(
                     title: "综合画像",
@@ -278,6 +291,7 @@ public struct CampusDashboardView: View {
                 ) {
                     store.openStudentPortrait()
                 }
+                .campusStaggeredAppear(index: 7, yOffset: 10)
             }
         }
     }
@@ -538,12 +552,15 @@ public struct CampusDashboardView: View {
                                 }
                                 Spacer()
                                 if ongoing {
-                                    Text("进行中")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    HStack(spacing: 5) {
+                                        CampusPulsingStatusDot(color: .accentColor, isPulsing: true, size: 5.5)
+                                        Text("进行中")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
                                 }
                             }
                             .padding(.vertical, 4)
@@ -602,6 +619,7 @@ private struct BentoCardButton: View {
                         .font(.system(size: 21, weight: .bold).monospacedDigit())
                         .foregroundStyle(valueColor)
                         .lineLimit(1)
+                        .campusNumeric(value: value)
                     Text(detail)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
@@ -616,8 +634,14 @@ private struct BentoCardButton: View {
                 interactive: true,
                 tint: isHovering ? accent.opacity(0.08) : nil
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(accent.opacity(isHovering ? 0.30 : 0), lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
             .scaleEffect(isHovering ? 1.012 : 1.0)
-            .animation(.easeOut(duration: 0.14), value: isHovering)
+            .offset(y: isHovering ? -2 : 0)
+            .animation(CampusMotion.snappy, value: isHovering)
         }
         .buttonStyle(.plain)
         .onHover { hovering in

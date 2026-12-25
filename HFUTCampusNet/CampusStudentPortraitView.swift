@@ -23,11 +23,15 @@ public struct CampusStudentPortraitView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let d = data {
-                    switch store.portraitDomain {
-                    case 0: diningFlow(d)
-                    case 1: academicFlow(d)
-                    default: qualityFlow(d)
+                    Group {
+                        switch store.portraitDomain {
+                        case 0: diningFlow(d)
+                        case 1: academicFlow(d)
+                        default: qualityFlow(d)
+                        }
                     }
+                    .id(store.portraitDomain)
+                    .transition(.opacity.combined(with: .offset(y: 6)))
 
                     // 简洁单行同步时间（云同步与导出已移至右上角工具栏）
                     HStack {
@@ -59,6 +63,7 @@ public struct CampusStudentPortraitView: View {
             .padding(.vertical, 18)
             .frame(maxWidth: 1080)
             .frame(maxWidth: .infinity)
+            .animation(CampusMotion.snappy, value: store.portraitDomain)
         }
     }
 
@@ -103,6 +108,7 @@ public struct CampusStudentPortraitView: View {
                     (title: $0.place, sub: "本人消费", trailing: String(format: "%.2f 元", $0.amountRMB), color: .orange)
                 })
             }
+            .campusStaggeredAppear(index: 1)
 
             // Section 2: 高频就餐地点
             sectionBlock(
@@ -122,6 +128,7 @@ public struct CampusStudentPortraitView: View {
                     (title: $0.place, sub: "就餐频次", trailing: "\($0.count) 次", color: .teal)
                 })
             }
+            .campusStaggeredAppear(index: 2)
 
             // Section 3: 学年消费趋势
             if !d.annual.isEmpty {
@@ -158,6 +165,7 @@ public struct CampusStudentPortraitView: View {
                         .liquidGlassCard(cornerRadius: 14)
                     }
                 }
+                .campusStaggeredAppear(index: 3)
             }
         }
     }
@@ -190,6 +198,7 @@ public struct CampusStudentPortraitView: View {
                         (title: $0.semester, sub: String(format: "全校均绩 %.2f · 学分 %.1f", $0.averageGPA, $0.credits), trailing: String(format: "%.2f", $0.gpa), color: .purple)
                     })
                 }
+                .campusStaggeredAppear(index: 1)
             }
 
             if !stats.isEmpty {
@@ -214,6 +223,7 @@ public struct CampusStudentPortraitView: View {
                         (title: $0.categoryName, sub: "最高 \($0.highestCourse) · \(String(format: "%.0f", $0.highestScore)) 分", trailing: String(format: "均 %.1f", $0.averageScore), color: .blue)
                     })
                 }
+                .campusStaggeredAppear(index: 2)
             }
 
             if !awards.isEmpty {
@@ -229,6 +239,7 @@ public struct CampusStudentPortraitView: View {
                         (title: $0.name, sub: String(format: "奖金 %.0f 元", $0.totalMoney), trailing: "\($0.count) 项", color: .orange)
                     })
                 }
+                .campusStaggeredAppear(index: 3)
             }
         }
     }
@@ -283,6 +294,7 @@ public struct CampusStudentPortraitView: View {
                         .liquidGlassCard(cornerRadius: 14)
                     }
                 }
+                .campusStaggeredAppear(index: 1)
             }
 
             // 体质健康
@@ -300,6 +312,7 @@ public struct CampusStudentPortraitView: View {
                         (title: "\($0.year) 学年", sub: String(format: "全校均值 %.1f 分", $0.avgScore), trailing: String(format: "%.1f 分", $0.myScore), color: .blue)
                     })
                 }
+                .campusStaggeredAppear(index: 2)
             }
 
             // 第二课堂八维星级
@@ -328,6 +341,7 @@ public struct CampusStudentPortraitView: View {
                         tint: .indigo
                     )
                 }
+                .campusStaggeredAppear(index: 3)
             }
 
             // 图书自习
@@ -354,6 +368,7 @@ public struct CampusStudentPortraitView: View {
                         })
                     }
                 }
+                .campusStaggeredAppear(index: 4)
             }
         }
     }
@@ -379,7 +394,9 @@ public struct CampusStudentPortraitView: View {
                 Spacer()
                 if expandable {
                     Button(expanded.wrappedValue ? "收起" : "展开全部 (\(totalCount))") {
-                        expanded.wrappedValue.toggle()
+                        withAnimation(CampusMotion.smooth) {
+                            expanded.wrappedValue.toggle()
+                        }
                     }
                     .buttonStyle(.link)
                     .font(.system(size: 12))
@@ -401,12 +418,15 @@ public struct CampusStudentPortraitView: View {
                             .font(.system(size: 21, weight: .bold).monospacedDigit())
                             .foregroundStyle(item.2)
                             .lineLimit(1)
+                            .campusNumeric(value: item.1)
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .liquidGlassCard(cornerRadius: 16)
+                    .campusHoverLift(scale: 1.015, yOffset: -1.5, accent: item.2, cornerRadius: 16)
                 }
             }
+            .campusStaggeredAppear(index: 0)
         }
     }
 
