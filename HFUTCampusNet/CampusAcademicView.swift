@@ -138,18 +138,66 @@ public struct CampusAcademicView: View {
             }
 
             if let ranks = snapshot?.yearGpaRanks, !ranks.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("历年专业排名", systemImage: "trophy.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.purple)
+                        Spacer()
+                        Text("按学年总学分绩点统计")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    let columns = [GridItem(.adaptive(minimum: 190, maximum: 280), spacing: 10)]
+                    LazyVGrid(columns: columns, spacing: 10) {
                         ForEach(ranks, id: \.id) { r in
-                            Text("\(r.academicYear) · 专业第 \(r.majorRank) 名 · 总绩点 \(r.totalGpaPoints)")
-                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                                .foregroundStyle(.purple)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Color.purple.opacity(0.12), in: Capsule())
+                            let isCurrentYear = displayedTermGroup?.termName.contains(r.academicYear) == true
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 6) {
+                                    Text("\(r.academicYear) 学年")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 4)
+                                    if isCurrentYear {
+                                        Text("当前学年")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.purple)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.purple.opacity(0.14), in: Capsule())
+                                    }
+                                }
+
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text("第 \(r.majorRank) 名")
+                                        .font(.system(size: 19, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.purple)
+                                    Spacer(minLength: 6)
+                                    Text("总绩点 \(r.totalGpaPoints)")
+                                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentCardSurface(
+                                cornerRadius: 12,
+                                tint: isCurrentYear ? Color.purple.opacity(0.08) : nil
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(
+                                        isCurrentYear ? Color.purple.opacity(0.28) : Color.clear,
+                                        lineWidth: 1
+                                    )
+                            )
                         }
                     }
                 }
+                .padding(16)
+                .liquidGlassCard(cornerRadius: 16)
             }
 
             if displayedGrades.isEmpty {
