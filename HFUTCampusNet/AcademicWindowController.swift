@@ -66,29 +66,36 @@ public class AcademicWindowController: NSWindowController, NSWindowDelegate, NST
         fatalError("init(coder:) has not been implemented")
     }
 
+    private var rootContentView: NSView!
+    public var embeddedView: NSView { return rootContentView }
+    private var hostWindow: NSWindow? { return rootContentView?.window ?? self.window }
+
     private func setupUI() {
         guard let window = self.window else { return }
         let contentView = NSView(frame: window.contentView!.bounds)
         contentView.autoresizingMask = [.width, .height]
         window.contentView = contentView
+        self.rootContentView = contentView
 
         // 顶部工具栏
         topBarView = AdaptiveBoxView(frame: NSRect(x: 0, y: 700 - 56, width: 980, height: 56))
         topBarView.autoresizingMask = [.width, .minYMargin]
-        topBarView.dynamicBackgroundColor = .windowBackgroundColor
+        LiquidGlassStyle.styleTopBarClear(topBarView)
         contentView.addSubview(topBarView)
 
         segmentedControl = NSSegmentedControl(
-            labels: ["成绩单与 GPA", "考试与校历进度", "培养方案与毕业学分", "课程教材与评教"],
+            labels: ["成绩与 GPA", "考试校历", "培养方案", "教材评教"],
             trackingMode: .selectOne,
             target: self,
             action: #selector(onSegmentChanged(_:))
         )
         segmentedControl.selectedSegment = currentMode
-        segmentedControl.frame = NSRect(x: 20, y: 13, width: 390, height: 30)
+        segmentedControl.controlSize = .regular
+        segmentedControl.frame = NSRect(x: 20, y: 14, width: 340, height: 28)
         topBarView.addSubview(segmentedControl)
 
-        termPopUp = NSPopUpButton(frame: NSRect(x: 420, y: 13, width: 190, height: 28), pullsDown: false)
+        termPopUp = NSPopUpButton(frame: NSRect(x: 372, y: 14, width: 190, height: 28), pullsDown: false)
+        termPopUp.controlSize = .regular
         termPopUp.target = self
         termPopUp.action = #selector(onTermChanged(_:))
         topBarView.addSubview(termPopUp)
@@ -98,20 +105,18 @@ public class AcademicWindowController: NSWindowController, NSWindowDelegate, NST
             target: self,
             action: #selector(onHideScoreToggled(_:))
         )
-        hideScoreCheckbox.font = NSFont.systemFont(ofSize: 11.5)
         hideScoreCheckbox.state = SettingsManager.shared.hideScoreInNotification ? .on : .off
-        hideScoreCheckbox.frame = NSRect(x: 635, y: 18, width: 135, height: 20)
-        topBarView.addSubview(hideScoreCheckbox)
+        hideScoreCheckbox.isHidden = true // 已迁移至偏好设置页
 
         calendarSourceBtn = NSButton(title: "校历来源", target: self, action: #selector(openOfficialCalendar))
-        calendarSourceBtn.bezelStyle = .rounded
-        calendarSourceBtn.frame = NSRect(x: 780, y: 13, width: 75, height: 30)
+        LiquidGlassStyle.applyGlassButton(calendarSourceBtn)
+        calendarSourceBtn.frame = NSRect(x: 780, y: 14, width: 88, height: 28)
         calendarSourceBtn.autoresizingMask = [.minXMargin]
         topBarView.addSubview(calendarSourceBtn)
 
         syncBtn = NSButton(title: "立即同步", target: self, action: #selector(onSyncClicked))
-        syncBtn.bezelStyle = .rounded
-        syncBtn.frame = NSRect(x: 865, y: 13, width: 95, height: 30)
+        LiquidGlassStyle.applyGlassButton(syncBtn, prominent: true)
+        syncBtn.frame = NSRect(x: 878, y: 14, width: 88, height: 28)
         syncBtn.autoresizingMask = [.minXMargin]
         topBarView.addSubview(syncBtn)
 
@@ -130,10 +135,7 @@ public class AcademicWindowController: NSWindowController, NSWindowDelegate, NST
         for i in 0..<4 {
             let card = AdaptiveBoxView(frame: NSRect(x: startX + CGFloat(i) * (cardW + gap), y: cardY, width: cardW, height: cardH))
             card.autoresizingMask = [.minYMargin]
-            card.dynamicCornerRadius = 10
-            card.dynamicBackgroundColor = NSColor.labelColor.withAlphaComponent(0.035)
-            card.dynamicBorderColor = NSColor.labelColor.withAlphaComponent(0.10)
-            card.dynamicBorderWidth = 1.0
+            LiquidGlassStyle.styleCardView(card, cornerRadius: 14)
 
             let titleLabel = NSTextField(labelWithString: "指标")
             titleLabel.frame = NSRect(x: 14, y: cardH - 24, width: cardW - 28, height: 16)
@@ -218,27 +220,44 @@ public class AcademicWindowController: NSWindowController, NSWindowDelegate, NST
         reloadUI()
     }
 
+    public func handleHostResize() {
+        layoutSubviewsForCurrentBounds()
+    }
+
+    public func handleHostAppear() {
+        layoutSubviewsForCurrentBounds()
+        reloadUI()
+    }
+
     public func windowDidResize(_ notification: Notification) {
         layoutSubviewsForCurrentBounds()
     }
 
     private func layoutSubviewsForCurrentBounds() {
-        guard let contentView = window?.contentView else { return }
+        guard let contentView = rootContentView else { return }
         let totalW = contentView.bounds.width
         let totalH = contentView.bounds.height
+        guard totalW > 100 && totalH > 100 else { return }
         let sidePad: CGFloat = 20
-        let contentW = max(840, totalW - sidePad * 2)
+        let contentW = max(680, totalW - sidePad * 2)
 
         topBarView?.frame = NSRect(x: 0, y: totalH - 56, width: totalW, height: 56)
-        syncBtn?.frame = NSRect(x: totalW - sidePad - 95, y: 13, width: 95, height: 30)
-        calendarSourceBtn?.frame = NSRect(x: (syncBtn?.frame.minX ?? totalW - sidePad - 95) - 10 - 75, y: 13, width: 75, height: 30)
-        let checkboxX = (calendarSourceBtn?.frame.minX ?? 780) - 10 - 135
-        hideScoreCheckbox?.frame = NSRect(x: checkboxX, y: 18, width: 135, height: 20)
-        let segmentWidth = min(390, max(300, checkboxX - 10 - 125 - 10 - 20))
-        segmentedControl?.frame = NSRect(x: sidePad, y: 13, width: segmentWidth, height: 30)
-        let termX = sidePad + segmentWidth + 10
-        let termWidth = max(125, min(190, checkboxX - termX - 10))
-        termPopUp?.frame = NSRect(x: termX, y: 13, width: termWidth, height: 28)
+        let btnY: CGFloat = 14
+        let btnH: CGFloat = 28
+        let syncW: CGFloat = 88
+        syncBtn?.frame = NSRect(x: totalW - sidePad - syncW, y: btnY, width: syncW, height: btnH)
+        let showCal = (currentMode == 1)
+        calendarSourceBtn?.isHidden = !showCal
+        if showCal {
+            let calW: CGFloat = 88
+            calendarSourceBtn?.frame = NSRect(x: (syncBtn?.frame.minX ?? totalW - sidePad - syncW) - 10 - calW, y: btnY, width: calW, height: btnH)
+        }
+        let segmentWidth: CGFloat = 340
+        segmentedControl?.frame = NSRect(x: sidePad, y: btnY, width: segmentWidth, height: btnH)
+        let termX = sidePad + segmentWidth + 12
+        let rightLimit = (showCal ? (calendarSourceBtn?.frame.minX ?? 780) : (syncBtn?.frame.minX ?? 878)) - 12
+        let termWidth = max(140, min(220, rightLimit - termX))
+        termPopUp?.frame = NSRect(x: termX, y: btnY, width: termWidth, height: btnH)
 
         let cardH: CGFloat = 76
         let gap: CGFloat = 13
@@ -274,15 +293,13 @@ public class AcademicWindowController: NSWindowController, NSWindowDelegate, NST
         }
     }
 
-    public func showWindow(mode: Int = 0) {
+    public func prepareMode(_ mode: Int = 0) {
         currentMode = max(0, min(3, mode))
         segmentedControl?.selectedSegment = currentMode
         hideScoreCheckbox?.state = SettingsManager.shared.hideScoreInNotification ? .on : .off
         if currentMode == 0 {
             AcademicService.shared.markAllGradesAsRead()
         }
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         reloadUI()
 
         let snap = AcademicService.shared.latestData
@@ -291,8 +308,12 @@ public class AcademicWindowController: NSWindowController, NSWindowDelegate, NST
         }
     }
 
+    public func showWindow(mode: Int = 0) {
+        CampusMainWindowController.shared.showAcademic(mode: mode)
+    }
+
     public override func showWindow(_ sender: Any?) {
-        showWindow(mode: currentMode)
+        CampusMainWindowController.shared.showAcademic(mode: currentMode)
     }
 
     @objc private func onSegmentChanged(_ sender: NSSegmentedControl) {

@@ -342,6 +342,23 @@ public struct EmptyClassroomItem: Codable, Identifiable, Equatable {
     private static func extractMetadata(nameZh: String, fallbackId: Int, rawFloor: Int?) -> (roomNum: Int, floor: Int, prefix: String, shortCode: String) {
         let chars = Array(nameZh)
         var endIdx = chars.count
+        // 若末尾有括号备注（如 "214 (临时)" / "214（临时）"），先跳过括号部分及前置空格
+        while endIdx > 0 && chars[endIdx - 1].isWhitespace {
+            endIdx -= 1
+        }
+        if endIdx > 0, (chars[endIdx - 1] == ")" || chars[endIdx - 1] == "）") {
+            let openChar: Character = (chars[endIdx - 1] == ")") ? "(" : "（"
+            var scan = endIdx - 2
+            while scan >= 0 && chars[scan] != openChar {
+                scan -= 1
+            }
+            if scan >= 0 {
+                endIdx = scan
+                while endIdx > 0 && chars[endIdx - 1].isWhitespace {
+                    endIdx -= 1
+                }
+            }
+        }
         // 若末尾有单个字母后缀（如 101A），跳过该字母
         if endIdx > 0, chars[endIdx - 1].isASCII && chars[endIdx - 1].isLetter {
             endIdx -= 1

@@ -311,71 +311,125 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         return field
     }
 
+    private var rootContentView: NSView!
+    public var embeddedView: NSView { return rootContentView }
+    private var hostWindow: NSWindow? { return rootContentView?.window ?? self.window }
+
+    private let surfaceContainerView = NSView(frame: NSRect(x: 0, y: 0, width: 940, height: 526))
+    public var chatSurfaceView: NSView { return surfaceContainerView }
+    public var isDisplayingLogin: Bool { return displayingLogin }
+    public var isSending: Bool { return sending }
+    public var currentStatusText: String { return statusLabel.stringValue }
+    public var currentAttachmentSummary: String { return selectedAttachments.isEmpty ? "" : attachmentSummaryLabel.stringValue }
+    public var hasAttachments: Bool { return !selectedAttachments.isEmpty }
+    public var thinkingModeTitles: [String] { return CampusAIThinkingMode.allCases.map(\.title) }
+    public var selectedThinkingModeIndex: Int {
+        return CampusAIThinkingMode.allCases.firstIndex(of: selectedThinkingMode()) ?? 0
+    }
+
+    public func triggerNewSession() {
+        startNewSession()
+    }
+
+    public func triggerShowPortal() {
+        openInformationPortal()
+    }
+
+    public func triggerShowChat() {
+        showChat()
+    }
+
+    public func triggerChooseAttachments() {
+        chooseAttachments()
+    }
+
+    public func triggerClearAttachments() {
+        clearAttachments()
+    }
+
+    public func triggerSelectThinkingMode(_ index: Int) {
+        let modes = CampusAIThinkingMode.allCases
+        guard index >= 0 && index < modes.count else { return }
+        thinkingModePopup.selectItem(at: index)
+        thinkingModeChanged()
+    }
+
+    public func triggerSend(prompt: String) {
+        promptField.stringValue = prompt
+        sendMessage()
+    }
+
+    public func triggerHistoryPopover(from anchor: NSView) {
+        guard !sending else { return }
+        if historyPopover?.isShown == true {
+            historyPopover?.performClose(nil)
+            return
+        }
+        let controller = CampusAIHistoryPopoverViewController()
+        controller.onPageRequested = { [weak self] pageNumber in self?.loadHistoryPage(pageNumber) }
+        controller.onRefreshRequested = { [weak self] in self?.loadHistoryPage(1) }
+        controller.onDeleteRequested = { [weak self] entry in self?.confirmDeleteHistory(entry) }
+        controller.onCloseRequested = { [weak self] in self?.historyPopover?.performClose(nil) }
+
+        let popover = NSPopover()
+        popover.contentSize = NSSize(width: 560, height: 450)
+        popover.behavior = .transient
+        popover.delegate = self
+        popover.contentViewController = controller
+        historyPopoverController = controller
+        historyPopover = popover
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        loadHistoryPage(1)
+    }
+
     private func setupUI() {
         guard let window = window else { return }
         let root = NSView(frame: window.contentView!.bounds)
         root.autoresizingMask = [.width, .height]
         window.contentView = root
+        self.rootContentView = root
 
-        let title = NSTextField(labelWithString: "合工大 AI 对话")
-        title.font = .systemFont(ofSize: 18, weight: .semibold)
-        title.frame = NSRect(x: 20, y: 653, width: 220, height: 26)
-        title.autoresizingMask = [.minYMargin]
-        root.addSubview(title)
+        surfaceContainerView.autoresizingMask = [.width, .height]
+        surfaceContainerView.wantsLayer = true
+        surfaceContainerView.layer?.backgroundColor = .clear
+        root.addSubview(surfaceContainerView)
 
-        historyButton.frame = NSRect(x: 380, y: 650, width: 104, height: 30)
-        historyButton.autoresizingMask = [.minXMargin, .minYMargin]
+        LiquidGlassStyle.applyGlassButton(historyButton)
+        historyButton.frame = NSRect(x: 20, y: 650, width: 92, height: 28)
+        historyButton.autoresizingMask = [.maxXMargin, .minYMargin]
         historyButton.target = self
         historyButton.action = #selector(showHistoryPopover)
         root.addSubview(historyButton)
         chatOnlyViews.append(historyButton)
 
-        loginButton.frame = NSRect(x: 750, y: 650, width: 105, height: 30)
+        LiquidGlassStyle.applyGlassButton(loginButton)
+        loginButton.frame = NSRect(x: 766, y: 650, width: 92, height: 28)
         loginButton.autoresizingMask = [.minXMargin, .minYMargin]
         loginButton.target = self
         loginButton.action = #selector(showInformationPortal)
         root.addSubview(loginButton)
 
-        backButton.frame = NSRect(x: 860, y: 650, width: 100, height: 30)
+        LiquidGlassStyle.applyGlassButton(backButton)
+        backButton.frame = NSRect(x: 868, y: 650, width: 92, height: 28)
         backButton.autoresizingMask = [.minXMargin, .minYMargin]
         backButton.target = self
         backButton.action = #selector(showChat)
         backButton.isEnabled = false
+        backButton.isHidden = true
         root.addSubview(backButton)
 
-        newSessionButton.frame = NSRect(x: 500, y: 650, width: 104, height: 30)
-        newSessionButton.autoresizingMask = [.minXMargin, .minYMargin]
+        LiquidGlassStyle.applyGlassButton(newSessionButton, prominent: true)
+        newSessionButton.frame = NSRect(x: 122, y: 650, width: 92, height: 28)
+        newSessionButton.autoresizingMask = [.maxXMargin, .minYMargin]
         newSessionButton.target = self
         newSessionButton.action = #selector(startNewSession)
         root.addSubview(newSessionButton)
         chatOnlyViews.append(newSessionButton)
 
-        let agentLabel = label("智能体 ID", x: 20, y: 611, width: 75)
-        root.addSubview(agentLabel)
-        chatOnlyViews.append(agentLabel)
-        agentField.frame = NSRect(x: 96, y: 608, width: 236, height: 24)
+        // 智能体 ID / 模型 ID 已迁移至「偏好设置」，保留隐藏字段以兼容现有流式对话与历史请求逻辑
         agentField.stringValue = defaults.string(forKey: "campus_ai_agent_id") ?? CampusAIEndpoint.defaultAgentID
-        root.addSubview(agentField)
-        chatOnlyViews.append(agentField)
-        let modelLabel = label("模型 ID", x: 345, y: 611, width: 58)
-        root.addSubview(modelLabel)
-        chatOnlyViews.append(modelLabel)
-        modelField.frame = NSRect(x: 402, y: 608, width: 236, height: 24)
         modelField.stringValue = defaults.string(forKey: "campus_ai_model_id") ?? CampusAIEndpoint.defaultModelID
-        root.addSubview(modelField)
-        chatOnlyViews.append(modelField)
-        let groupLabel = label("会话 ID", x: 648, y: 611, width: 60)
-        root.addSubview(groupLabel)
-        chatOnlyViews.append(groupLabel)
-        groupField.frame = NSRect(x: 706, y: 608, width: 254, height: 24)
-        groupField.placeholderString = "留空自动使用历史会话；空历史时首次发送会创建"
-        root.addSubview(groupField)
-        chatOnlyViews.append(groupField)
-        for item in [agentField, modelField, groupField] {
-            item.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-            item.autoresizingMask = [.minYMargin]
-        }
-        groupField.autoresizingMask = [.minXMargin, .width, .minYMargin]
+        groupField.placeholderString = ""
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default() // 与 App 现有统一登录 WebView 共用 Cookie 存储
@@ -384,15 +438,15 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         scriptController.add(captchaMessageProxy, name: "campusAICaptcha")
         scriptController.add(captchaMessageProxy, name: "campusAIAutoNavigation")
         config.userContentController = scriptController
-        loginWebView = WKWebView(frame: NSRect(x: 20, y: 128, width: 940, height: 458), configuration: config)
+        loginWebView = WKWebView(frame: surfaceContainerView.bounds, configuration: config)
         loginWebView.navigationDelegate = self
         loginWebView.uiDelegate = self
         loginWebView.autoresizingMask = [.width, .height]
         loginWebView.isHidden = true
-        root.addSubview(loginWebView)
+        surfaceContainerView.addSubview(loginWebView)
         portalWebViews = [loginWebView]
 
-        casLoginPanel.frame = loginWebView.frame
+        casLoginPanel.frame = surfaceContainerView.bounds
         casLoginPanel.autoresizingMask = [.width, .height]
         casLoginPanel.isHidden = true
         casLoginPanel.onRefresh = { [weak self] in self?.refreshNativeCaptcha() }
@@ -400,37 +454,41 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
             self?.submitNativeCASLogin(username: username, password: password, captcha: captcha)
         }
         casLoginPanel.onUseWebLogin = { [weak self] in self?.showCASWebLogin() }
-        root.addSubview(casLoginPanel)
+        surfaceContainerView.addSubview(casLoginPanel)
 
-        transcriptScroll.frame = loginWebView.frame
+        transcriptScroll.frame = surfaceContainerView.bounds
         transcriptScroll.autoresizingMask = [.width, .height]
         transcriptScroll.hasVerticalScroller = true
-        transcriptScroll.borderType = .bezelBorder
-        transcriptView.frame = NSRect(x: 0, y: 0, width: 940, height: 458)
+        transcriptScroll.borderType = .noBorder
+        transcriptScroll.drawsBackground = false
+        transcriptScroll.backgroundColor = .clear
+        transcriptView.frame = NSRect(x: 0, y: 0, width: surfaceContainerView.bounds.width, height: surfaceContainerView.bounds.height)
         transcriptView.autoresizingMask = [.width]
         transcriptView.isVerticallyResizable = true
         transcriptView.textContainer?.widthTracksTextView = true
         transcriptView.isEditable = false
         transcriptView.isSelectable = true
+        transcriptView.drawsBackground = false
+        transcriptView.backgroundColor = .clear
         transcriptView.font = .systemFont(ofSize: 13)
         transcriptView.textColor = .labelColor
-        transcriptView.textContainerInset = NSSize(width: 12, height: 12)
+        transcriptView.textContainerInset = NSSize(width: 14, height: 14)
         transcriptView.textStorage?.setAttributedString(CampusAITranscriptStyle.attributedString(
             "欢迎使用校园 AI 助手。\n\n本功能复用 App 的 WKWebView 网站登录状态。首次使用请从信息门户中的「AI 应用中台」进入「合工大辅导员」，以便由门户完成学校指定的服务认证。\n聊天记录仅保留在当前窗口内。\n\n",
             font: transcriptView.font ?? .systemFont(ofSize: 13)
         ))
         transcriptScroll.documentView = transcriptView
-        root.addSubview(transcriptScroll)
+        surfaceContainerView.addSubview(transcriptScroll)
         chatOnlyViews.append(transcriptScroll)
 
-        attachmentButton.frame = NSRect(x: 20, y: 72, width: 88, height: 32)
-        attachmentButton.bezelStyle = .rounded
+        attachmentButton.frame = NSRect(x: 20, y: 74, width: 92, height: 28)
+        LiquidGlassStyle.applyGlassButton(attachmentButton)
         attachmentButton.target = self
         attachmentButton.action = #selector(chooseAttachments)
         root.addSubview(attachmentButton)
         chatOnlyViews.append(attachmentButton)
 
-        attachmentSummaryLabel.frame = NSRect(x: 20, y: 45, width: 830, height: 18)
+        attachmentSummaryLabel.frame = NSRect(x: 20, y: 46, width: 830, height: 18)
         attachmentSummaryLabel.font = .systemFont(ofSize: 11)
         attachmentSummaryLabel.textColor = .secondaryLabelColor
         attachmentSummaryLabel.lineBreakMode = .byTruncatingMiddle
@@ -438,9 +496,8 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         root.addSubview(attachmentSummaryLabel)
         chatOnlyViews.append(attachmentSummaryLabel)
 
-        clearAttachmentsButton.frame = NSRect(x: 870, y: 42, width: 72, height: 24)
-        clearAttachmentsButton.bezelStyle = .rounded
-        clearAttachmentsButton.controlSize = .small
+        clearAttachmentsButton.frame = NSRect(x: 868, y: 42, width: 92, height: 28)
+        LiquidGlassStyle.applyGlassButton(clearAttachmentsButton)
         clearAttachmentsButton.target = self
         clearAttachmentsButton.action = #selector(clearAttachments)
         clearAttachmentsButton.isEnabled = false
@@ -448,8 +505,8 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         root.addSubview(clearAttachmentsButton)
         chatOnlyViews.append(clearAttachmentsButton)
 
-        promptField.frame = NSRect(x: 116, y: 72, width: 592, height: 32)
-        promptField.placeholderString = "输入你想咨询的问题，例如：请查询我本人的课程成绩"
+        promptField.frame = NSRect(x: 122, y: 74, width: 604, height: 28)
+        promptField.placeholderString = "输入问题，例如：查询我本人的课程成绩"
         promptField.font = .systemFont(ofSize: 13)
         promptField.autoresizingMask = [.width, .maxYMargin]
         promptField.target = self
@@ -460,7 +517,8 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         for mode in CampusAIThinkingMode.allCases {
             thinkingModePopup.addItem(withTitle: mode.title)
         }
-        thinkingModePopup.frame = NSRect(x: 718, y: 72, width: 123, height: 32)
+        thinkingModePopup.controlSize = .regular
+        thinkingModePopup.frame = NSRect(x: 736, y: 74, width: 122, height: 28)
         thinkingModePopup.autoresizingMask = [.minXMargin, .maxYMargin]
         thinkingModePopup.target = self
         thinkingModePopup.action = #selector(thinkingModeChanged)
@@ -468,7 +526,8 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         root.addSubview(thinkingModePopup)
         chatOnlyViews.append(thinkingModePopup)
 
-        sendButton.frame = NSRect(x: 851, y: 72, width: 109, height: 32)
+        LiquidGlassStyle.applyGlassButton(sendButton, prominent: true)
+        sendButton.frame = NSRect(x: 868, y: 74, width: 92, height: 28)
         sendButton.autoresizingMask = [.minXMargin, .maxYMargin]
         sendButton.target = self
         sendButton.action = #selector(sendMessage)
@@ -482,12 +541,16 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         root.addSubview(statusLabel)
     }
 
-    public func showAssistant() {
+    private func syncAIConfigFromDefaults() {
+        agentField.stringValue = defaults.string(forKey: "campus_ai_agent_id") ?? CampusAIEndpoint.defaultAgentID
+        modelField.stringValue = defaults.string(forKey: "campus_ai_model_id") ?? CampusAIEndpoint.defaultModelID
+    }
+
+    public func prepareAssistant() {
+        syncAIConfigFromDefaults()
         let requestID = UUID()
         assistantViewRequestID = requestID
         let navigationID = portalNavigationID
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
             DispatchQueue.main.async { [weak self] in
                 guard let self = self,
@@ -508,6 +571,26 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         }
     }
 
+    public func handleHostAppear() {
+        syncAIConfigFromDefaults()
+    }
+
+    public func handleHostDisappear() {
+        historyPopover?.performClose(nil)
+    }
+
+    public func handleHostResize() {
+        rootContentView?.needsLayout = true
+    }
+
+    public override func showWindow(_ sender: Any?) {
+        CampusMainWindowController.shared.showAIAssistant()
+    }
+
+    public func showAssistant() {
+        CampusMainWindowController.shared.showAIAssistant()
+    }
+
     private func hasAISession(_ cookies: [HTTPCookie]) -> Bool {
         let requestCookies = CampusAIEndpoint.cookies(from: cookies, requestPath: CampusAIEndpoint.chatSendPath)
         return CampusAIEndpoint.aiFlowCookie(from: requestCookies) != nil
@@ -526,6 +609,7 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         for webView in portalWebViews { webView.isHidden = true }
         transcriptScroll.isHidden = false
         backButton.isEnabled = false
+        backButton.isHidden = true
         statusLabel.stringValue = status
     }
 
@@ -559,9 +643,64 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
         loginWebView.isHidden = false
         transcriptScroll.isHidden = true
         backButton.isEnabled = true
-        statusLabel.stringValue = "请沿学校正常路径进入 AI 应用中台 → AI 应用广场 → 合工大 AI 辅导员。"
+        backButton.isHidden = false
+        let navID = portalNavigationID
+        let savedTGC = (SettingsManager.shared.casTgcCookie ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !savedTGC.isEmpty {
+            statusLabel.stringValue = "正在复用统一身份认证会话进入校园 AI 平台…"
+        } else {
+            statusLabel.stringValue = "请沿学校正常路径进入 AI 应用中台 → AI 应用广场 → 合工大 AI 辅导员。"
+        }
         let url = URL(string: "https://one.hfut.edu.cn/")!
-        loginWebView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        restoreSharedCASTGCIfNeeded { [weak self] in
+            guard let self = self, self.portalNavigationID == navID else { return }
+            self.loginWebView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+    }
+
+    /// App 重启后 WKHTTPCookieStore 会丢失 CAS 会话型 Cookie；
+    /// 在加载信息门户发起 AI SSO 前，将已持久化的有效 TGC 回填到共享 Cookie 存储中避免重复登录。
+    private func restoreSharedCASTGCIfNeeded(completion: @escaping () -> Void) {
+        let tgc = (SettingsManager.shared.casTgcCookie ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tgc.isEmpty else {
+            DispatchQueue.main.async { completion() }
+            return
+        }
+        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        cookieStore.getAllCookies { cookies in
+            if HFUTCASLoginSupport.tgcCookieValue(from: cookies) == tgc {
+                DispatchQueue.main.async { completion() }
+                return
+            }
+
+            let group = DispatchGroup()
+            let casCookies: [HTTPCookie] = [
+                HTTPCookie(properties: [
+                    .domain: "cas.hfut.edu.cn",
+                    .path: "/",
+                    .name: "CASTGC",
+                    .value: tgc,
+                    .secure: "TRUE"
+                ]),
+                HTTPCookie(properties: [
+                    .domain: "cas.hfut.edu.cn",
+                    .path: "/cas",
+                    .name: "TGC",
+                    .value: tgc,
+                    .secure: "TRUE"
+                ])
+            ].compactMap { $0 }
+
+            for cookie in casCookies {
+                group.enter()
+                cookieStore.setCookie(cookie) {
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                completion()
+            }
+        }
     }
 
     @objc private func showInformationPortal() {
@@ -1031,7 +1170,7 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
     }
 
     @objc private func chooseAttachments() {
-        guard !sending, let window = window else { return }
+        guard !sending, let window = hostWindow else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -1218,7 +1357,7 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
     }
 
     private func confirmDeleteHistory(_ entry: CampusAIHistoryEntry) {
-        guard CampusAIEndpoint.validID(entry.id), let window = window else { return }
+        guard CampusAIEndpoint.validID(entry.id), let window = hostWindow else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "删除这条历史会话？"
@@ -2030,6 +2169,11 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
                         self.pendingCASCredentials = nil
                         if currentUsername == username {
                             SettingsManager.shared.casTgcCookie = tgc
+                            if #available(macOS 13.0, *) {
+                                Task { @MainActor in
+                                    CampusAppStore.shared.checkLoginValidity(showToastOnFinish: false)
+                                }
+                            }
                         }
                         return
                     }
@@ -2045,11 +2189,21 @@ public final class CampusAIAssistantWindowController: NSWindowController, WKNavi
                     self.portalSessionUsername = pending.username
                     self.pendingCASCredentials = nil
                     SettingsManager.shared.casTgcCookie = tgc
+                    if #available(macOS 13.0, *) {
+                        Task { @MainActor in
+                            CampusAppStore.shared.checkLoginValidity(showToastOnFinish: false)
+                        }
+                    }
                     return
                 }
 
                 guard SettingsManager.shared.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines) == username else { return }
                 SettingsManager.shared.casTgcCookie = tgc
+                if #available(macOS 13.0, *) {
+                    Task { @MainActor in
+                        CampusAppStore.shared.checkLoginValidity(showToastOnFinish: false)
+                    }
+                }
             }
         }
     }

@@ -121,41 +121,38 @@ public final class LibraryWindowController: NSWindowController, NSWindowDelegate
 
     // MARK: - UI 构建
 
+    private var rootContentView: NSView!
+    public var embeddedView: NSView { return rootContentView }
+    private var hostWindow: NSWindow? { return rootContentView?.window ?? self.window }
+
     private func setupUI() {
         guard let window else { return }
         let content = NSView(frame: window.contentView!.bounds)
         content.autoresizingMask = [.width, .height]
         window.contentView = content
+        self.rootContentView = content
 
         // 1. 顶栏
         topBar = AdaptiveBoxView(frame: NSRect(x: 0, y: 806, width: 1140, height: 54))
-        topBar.dynamicBackgroundColor = .windowBackgroundColor
+        LiquidGlassStyle.styleTopBarClear(topBar)
         content.addSubview(topBar)
 
-        let heading = NSTextField(labelWithString: "合工大读者借阅中心 · 校内馆藏检索")
-        heading.frame = NSRect(x: 20, y: 28, width: 340, height: 20)
-        heading.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        topBar.addSubview(heading)
-
         statusLabel = NSTextField(labelWithString: "正在连接校内系统…")
-        statusLabel.frame = NSRect(x: 20, y: 8, width: 700, height: 16)
-        statusLabel.font = NSFont.systemFont(ofSize: 11)
+        statusLabel.frame = NSRect(x: 20, y: 18, width: 700, height: 18)
+        statusLabel.font = NSFont.systemFont(ofSize: 12)
         statusLabel.textColor = .secondaryLabelColor
         topBar.addSubview(statusLabel)
 
-        syncButton = NSButton(title: "🔄 同步借阅", target: self, action: #selector(onSyncFromCAS))
-        syncButton.bezelStyle = .rounded
-        syncButton.frame = NSRect(x: 995, y: 12, width: 105, height: 30)
+        syncButton = NSButton(title: "同步借阅", target: self, action: #selector(onSyncFromCAS))
+        LiquidGlassStyle.applyGlassButton(syncButton, prominent: true)
+        syncButton.frame = NSRect(x: 995, y: 13, width: 92, height: 28)
         topBar.addSubview(syncButton)
 
         // 2. 指标卡片 (4张)
         let cardNames = ["当前在借图书", "7天内待还提醒", "逾期待还书目", "历史累计借阅"]
         for index in 0..<4 {
             let card = AdaptiveBoxView(frame: .zero)
-            card.dynamicCornerRadius = 10
-            card.dynamicBackgroundColor = NSColor.labelColor.withAlphaComponent(0.035)
-            card.dynamicBorderColor = NSColor.labelColor.withAlphaComponent(0.10)
-            card.dynamicBorderWidth = 1
+            LiquidGlassStyle.styleCardView(card, cornerRadius: 14)
 
             let title = NSTextField(labelWithString: cardNames[index])
             title.frame = NSRect(x: 10, y: 52, width: 135, height: 15)
@@ -227,30 +224,31 @@ public final class LibraryWindowController: NSWindowController, NSWindowDelegate
         searchSectionSeparator.boxType = .separator
         content.addSubview(searchSectionSeparator)
 
-        searchSectionTitle = NSTextField(labelWithString: "校内图书借阅与全校馆藏检索")
+        searchSectionTitle = NSTextField(labelWithString: "馆藏检索")
         searchSectionTitle.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
         content.addSubview(searchSectionTitle)
 
         // 校区筛选分段控制组件
-        campusFilterSegment = NSSegmentedControl(labels: ["全部校区", "翡翠湖校区", "屯溪路校区", "宣城校区"], trackingMode: .selectOne, target: self, action: #selector(onCampusFilterChanged(_:)))
+        campusFilterSegment = NSSegmentedControl(labels: ["全部", "翡翠湖", "屯溪路", "宣城"], trackingMode: .selectOne, target: self, action: #selector(onCampusFilterChanged(_:)))
+        campusFilterSegment.controlSize = .regular
         campusFilterSegment.selectedSegment = selectedCampusIndex
         content.addSubview(campusFilterSegment)
 
         onlyHoldingsCheckbox = NSButton(checkboxWithTitle: "仅看有纸质馆藏", target: self, action: #selector(onOnlyHoldingsToggled(_:)))
-        onlyHoldingsCheckbox.font = NSFont.systemFont(ofSize: 11)
+        onlyHoldingsCheckbox.font = NSFont.systemFont(ofSize: 11.5)
         onlyHoldingsCheckbox.state = onlyWithHoldings ? .on : .off
         content.addSubview(onlyHoldingsCheckbox)
 
         // 搜索输入框与按钮
         searchField = NSSearchField(frame: .zero)
-        searchField.placeholderString = "输入书名、著者、ISBN或索书号 (如：朝花夕拾 / 计算机网络)..."
+        searchField.placeholderString = "搜索书名、著者、ISBN 或索书号"
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(onSearchTriggered)
         content.addSubview(searchField)
 
         searchButton = NSButton(title: "立即检索", target: self, action: #selector(onSearchTriggered))
-        searchButton.bezelStyle = .rounded
+        LiquidGlassStyle.applyGlassButton(searchButton, prominent: true)
         content.addSubview(searchButton)
 
         // 快捷搜索胶囊
@@ -318,18 +316,33 @@ public final class LibraryWindowController: NSWindowController, NSWindowDelegate
 
     // MARK: - 几何排版与窗口自适应布局（严格杜绝重叠与错位）
 
+    public func handleHostResize() {
+        layoutSubviews()
+    }
+
+    public func handleHostAppear() {
+        layoutSubviews()
+        reloadBorrowUI()
+    }
+
+    public func prepareLibraryView() {
+        reloadBorrowUI()
+        onSyncFromCAS()
+    }
+
     private func layoutSubviews() {
-        guard let content = window?.contentView else { return }
+        guard let content = rootContentView else { return }
         let width = content.bounds.width
         let height = content.bounds.height
+        guard width > 100 && height > 100 else { return }
         let side: CGFloat = 20
 
         // 1. 顶栏排版
         let topBarH: CGFloat = 52
         let topBarY = height - topBarH
         topBar?.frame = NSRect(x: 0, y: topBarY, width: width, height: topBarH)
-        syncButton?.frame = NSRect(x: width - side - 110, y: 11, width: 110, height: 30)
-        statusLabel?.frame = NSRect(x: 20, y: 8, width: max(200, width - 260), height: 16)
+        syncButton?.frame = NSRect(x: width - side - 92, y: 13, width: 92, height: 28)
+        statusLabel?.frame = NSRect(x: 20, y: 18, width: max(200, width - 220), height: 18)
 
         // 2. 上半部分（个人借阅工作台）
         let upperH: CGFloat = 175
@@ -369,16 +382,16 @@ public final class LibraryWindowController: NSWindowController, NSWindowDelegate
 
         // 第 1 行 (y = sepY - 32)：板块标题 + 校区筛选 Segment + 仅看纸质 Checkbox
         let row1Y = sepY - 32
-        searchSectionTitle?.frame = NSRect(x: side, y: row1Y + 3, width: 215, height: 20)
-        let campusSegW: CGFloat = 330
-        campusFilterSegment?.frame = NSRect(x: side + 220, y: row1Y, width: campusSegW, height: 26)
-        onlyHoldingsCheckbox?.frame = NSRect(x: side + 220 + campusSegW + 16, y: row1Y + 3, width: 140, height: 20)
+        searchSectionTitle?.frame = NSRect(x: side, y: row1Y + 4, width: 72, height: 20)
+        let campusSegW: CGFloat = 248
+        campusFilterSegment?.frame = NSRect(x: side + 78, y: row1Y, width: campusSegW, height: 28)
+        onlyHoldingsCheckbox?.frame = NSRect(x: side + 78 + campusSegW + 16, y: row1Y + 4, width: 140, height: 20)
 
         // 第 2 行 (y = row1Y - 34)：检索框 + 检索按钮 + 快捷标签
         let row2Y = row1Y - 34
         let searchW: CGFloat = min(340, max(250, width * 0.28))
         searchField?.frame = NSRect(x: side, y: row2Y, width: searchW, height: 28)
-        searchButton?.frame = NSRect(x: side + searchW + 8, y: row2Y - 1, width: 85, height: 30)
+        searchButton?.frame = NSRect(x: side + searchW + 8, y: row2Y, width: 88, height: 28)
 
         var tagX = side + searchW + 101
         for tagBtn in tagButtons {
@@ -418,10 +431,7 @@ public final class LibraryWindowController: NSWindowController, NSWindowDelegate
     }
 
     public override func showWindow(_ sender: Any?) {
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        reloadBorrowUI()
-        onSyncFromCAS()
+        CampusMainWindowController.shared.showLibrary()
     }
 
     // MARK: - 借阅数据与统一身份认证同步
@@ -435,7 +445,7 @@ public final class LibraryWindowController: NSWindowController, NSWindowDelegate
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.syncButton?.isEnabled = true
-                self.syncButton?.title = "🔄 同步借阅"
+                self.syncButton?.title = "同步借阅"
 
                 switch result {
                 case .success:
@@ -845,7 +855,7 @@ public final class LibraryWindowController: NSWindowController, NSWindowDelegate
             alert.informativeText = message
             alert.alertStyle = .informational
             alert.addButton(withTitle: "好的")
-            alert.beginSheetModal(for: self.window ?? NSApp.mainWindow ?? NSWindow())
+            alert.beginSheetModal(for: self.hostWindow ?? NSApp.mainWindow ?? NSWindow())
         }
     }
 

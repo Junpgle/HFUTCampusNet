@@ -4,7 +4,7 @@ import AppKit
 public class DesktopWidgetController: NSWindowController, NetworkSpeedMonitorDelegate {
     public static let shared = DesktopWidgetController()
 
-    private var visualEffectView: HoverTrackingVisualEffectView!
+    private var visualEffectView: NSView!
     private var usedFlowNumLabel: NSTextField!
     private var usedFlowUnitLabel: NSTextField!
     private var availFlowNumLabel: NSTextField!
@@ -189,20 +189,8 @@ public class DesktopWidgetController: NSWindowController, NetworkSpeedMonitorDel
     private func setupUI(width: CGFloat, height: CGFloat) {
         guard let window = self.window else { return }
 
-        // 原生 macOS Sonoma/Sequoia 小组件风格毛玻璃背景与连续圆角
-        visualEffectView = HoverTrackingVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        visualEffectView.material = .hudWindow
-        visualEffectView.blendingMode = .behindWindow
-        visualEffectView.state = .followsWindowActiveState
-        visualEffectView.wantsLayer = true
-        visualEffectView.layer?.cornerRadius = 22
-        if #available(macOS 11.0, *) {
-            visualEffectView.layer?.cornerCurve = .continuous
-        }
-        visualEffectView.layer?.masksToBounds = true
-        visualEffectView.layer?.borderWidth = 0.8
-        visualEffectView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
-        visualEffectView.onHoverChanged = { [weak self] hovering in
+        // macOS 26/27 原生 Liquid Glass（液态玻璃）桌面小组件；旧系统回退为毛玻璃 NSVisualEffectView
+        let hoverHandler: (Bool) -> Void = { [weak self] hovering in
             guard let self = self else { return }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
@@ -212,9 +200,40 @@ public class DesktopWidgetController: NSWindowController, NetworkSpeedMonitorDel
                 self.closeBtn?.animator().alphaValue = alpha
             }
         }
-        visualEffectView.menu = buildContextMenu()
+        let contextMenu = buildContextMenu()
 
-        window.contentView = visualEffectView
+        if #available(macOS 26.0, *) {
+            let glassView = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+            glassView.cornerRadius = 24
+            glassView.style = .regular
+            if #available(macOS 27.0, *) {
+                glassView.effectIsInteractive = true
+            }
+            let contentHost = HoverTrackingContentView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+            contentHost.autoresizingMask = [.width, .height]
+            contentHost.onHoverChanged = hoverHandler
+            contentHost.menu = contextMenu
+            glassView.contentView = contentHost
+            window.contentView = glassView
+            visualEffectView = contentHost
+        } else {
+            let vfx = HoverTrackingVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+            vfx.material = .hudWindow
+            vfx.blendingMode = .behindWindow
+            vfx.state = .followsWindowActiveState
+            vfx.wantsLayer = true
+            vfx.layer?.cornerRadius = 22
+            if #available(macOS 11.0, *) {
+                vfx.layer?.cornerCurve = .continuous
+            }
+            vfx.layer?.masksToBounds = true
+            vfx.layer?.borderWidth = 0.8
+            vfx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+            vfx.onHoverChanged = hoverHandler
+            vfx.menu = contextMenu
+            window.contentView = vfx
+            visualEffectView = vfx
+        }
 
         // 顶部小标题栏
         let titleLabel = NSTextField(labelWithString: "合工大校园网")
@@ -944,6 +963,53 @@ class CustomDraggableWindow: NSWindow {
 
 /// 支持全天候鼠标悬停侦测与右键菜单状态刷新的毛玻璃根视图
 class HoverTrackingVisualEffectView: NSVisualEffectView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChanged?(false)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if let m = self.menu {
+            let pinned = SettingsManager.shared.widgetPinToDesktop
+            if m.items.count >= 4 {
+                m.items[2].state = pinned ? .on : .off
+                m.items[3].state = pinned ? .off : .on
+            }
+            return m
+        }
+        return super.menu(for: event)
+    }
+}
+
+/// 供 macOS 26/27 NSGlassEffectView.contentView 使用的透明悬停追踪视图
+class HoverTrackingContentView: NSView {
     var onHoverChanged: ((Bool) -> Void)?
     private var trackingArea: NSTrackingArea?
 

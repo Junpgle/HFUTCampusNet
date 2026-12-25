@@ -459,7 +459,7 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
         )
 
         let rTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.window?.isVisible == true, !self.isWindowLoading else { return }
+            guard let self = self, self.hostWindow?.isVisible == true, !self.isWindowLoading else { return }
             self.refreshDateSegmentLabelsAndSelection()
             self.updateLastSyncTimeDisplay()
             self.renderSummaryBar()
@@ -519,35 +519,54 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
         }
     }
 
-    public func showWindowAndSync(selectTomorrow: Bool = false) {
+    public func prepareAndSync(selectTomorrow: Bool = false) {
         selectedCampus = EmptyClassroomService.shared.currentPreferredCampus
         selectedDateString = selectTomorrow ? EmptyClassroomService.tomorrowDateString() : EmptyClassroomService.todayDateString()
         dateSegment?.selectedSegment = selectTomorrow ? 1 : 0
         refreshDateSegmentLabelsAndSelection()
         selectCampusInPopUp(selectedCampus)
         updateLastSyncTimeDisplay()
-
-        self.showWindow(nil)
-        self.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-
         reloadCurrentCampusAndDate(forceRefresh: false, isManual: false)
     }
 
+    public func handleHostAppear() {
+        refreshDateSegmentLabelsAndSelection()
+        updateLastSyncTimeDisplay()
+        renderSummaryBar()
+        reloadFilteredRooms()
+    }
+
+    public func handleHostResize() {
+        renderSummaryBar()
+    }
+
+    public override func showWindow(_ sender: Any?) {
+        CampusMainWindowController.shared.showEmptyClassroom(selectTomorrow: false)
+    }
+
+    public func showWindowAndSync(selectTomorrow: Bool = false) {
+        CampusMainWindowController.shared.showEmptyClassroom(selectTomorrow: selectTomorrow)
+    }
+
     // MARK: - 界面布局构建
+
+    private var rootContentView: NSView!
+    public var embeddedView: NSView { return rootContentView }
+    private var hostWindow: NSWindow? { return rootContentView?.window ?? self.window }
 
     private func setupUI() {
         guard let window = self.window else { return }
         let root = FlippedTimelineView(frame: NSRect(x: 0, y: 0, width: 980, height: 680))
         root.autoresizingMask = [.width, .height]
         window.contentView = root
+        self.rootContentView = root
 
         // 1. 顶部自习摘要栏（克制三栏信息条，自适应深浅色模式）
         summaryBarView = ThemedCardView(frame: NSRect(x: 16, y: 12, width: 948, height: 84))
         summaryBarView.autoresizingMask = [.width]
-        summaryBarView.fillColor = NSColor.labelColor.withAlphaComponent(0.035)
-        summaryBarView.strokeColor = NSColor.labelColor.withAlphaComponent(0.10)
-        summaryBarView.cornerRadius = 8
+        summaryBarView.fillColor = NSColor.labelColor.withAlphaComponent(0.04)
+        summaryBarView.strokeColor = NSColor.labelColor.withAlphaComponent(0.09)
+        summaryBarView.cornerRadius = 14
         root.addSubview(summaryBarView)
 
         // 2. 工具与筛选栏
@@ -622,7 +641,7 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
         loadingBox.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
         loadingBox.fillColor = .windowBackgroundColor
         loadingBox.strokeColor = NSColor.labelColor.withAlphaComponent(0.16)
-        loadingBox.cornerRadius = 8
+        loadingBox.cornerRadius = 14
 
         loadingSpinner = NSProgressIndicator(frame: NSRect(x: 24, y: 29, width: 22, height: 22))
         loadingSpinner.style = .spinning
@@ -738,9 +757,8 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
         filterBarView.addSubview(dateSegment)
 
         customDateButton = NSButton(title: "指定日期", target: self, action: #selector(openCustomDatePopoverClicked(_:)))
-        customDateButton.bezelStyle = .rounded
-        customDateButton.font = NSFont.systemFont(ofSize: 12)
-        customDateButton.toolTip = "点击输入或选择任意指定日期，再点「查询」查看当日空教室"
+        LiquidGlassStyle.applyGlassButton(customDateButton)
+        customDateButton.toolTip = "点击输入或选择任意指定日期"
         customDateButton.frame = NSRect(x: 282, y: 1, width: 88, height: 28)
         filterBarView.addSubview(customDateButton)
 
@@ -755,9 +773,9 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
         statusFilterSegment.selectedSegment = 0
         filterBarView.addSubview(statusFilterSegment)
 
-        searchField = NSSearchField(frame: NSRect(x: 668, y: 3, width: 116, height: 24))
+        searchField = NSSearchField(frame: NSRect(x: 668, y: 1, width: 116, height: 28))
         searchField.autoresizingMask = [.minXMargin]
-        searchField.placeholderString = "搜索教室号 (如 101)"
+        searchField.placeholderString = "搜索教室号"
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(searchFieldChanged(_:))
@@ -773,7 +791,7 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
         filterBarView.addSubview(lastSyncLabel)
 
         syncButton = NSButton(title: "刷新", target: self, action: #selector(forceRefreshClicked))
-        syncButton.bezelStyle = .rounded
+        LiquidGlassStyle.applyGlassButton(syncButton, prominent: true)
         syncButton.frame = NSRect(x: 862, y: 1, width: 86, height: 28)
         syncButton.autoresizingMask = [.minXMargin]
         filterBarView.addSubview(syncButton)
@@ -855,7 +873,7 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
         }
         lastSyncLabel?.toolTip = "\(selectedCampus.displayName) · \(fullText)"
         if #available(macOS 11.0, *) {
-            window?.subtitle = "\(selectedCampus.displayName) · \(selectedDateString) · \(fullText)"
+            hostWindow?.subtitle = "\(selectedCampus.displayName) · \(selectedDateString) · \(fullText)"
         }
     }
 
@@ -921,8 +939,8 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
         feedbackTextLabel.stringValue = message
         feedbackTextLabel.sizeToFit()
 
-        let bannerW = min(max(240, feedbackTextLabel.frame.width + 46), (window?.contentView?.bounds.width ?? 980) - 60)
-        let rootW = window?.contentView?.bounds.width ?? 980
+        let rootW = rootContentView?.bounds.width ?? 980
+        let bannerW = min(max(240, feedbackTextLabel.frame.width + 46), max(240, rootW - 60))
         feedbackBannerView.frame = NSRect(x: (rootW - bannerW) / 2, y: 194, width: bannerW, height: 32)
         feedbackTextLabel.frame = NSRect(x: 28, y: 7, width: bannerW - 40, height: 18)
         feedbackBannerView.alphaValue = 1.0
@@ -941,7 +959,7 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
         feedbackHideWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + (success ? 2.8 : 4.5), execute: workItem)
 
-        if !success && showModalOnFail, let win = self.window {
+        if !success && showModalOnFail, let win = self.hostWindow {
             let alert = NSAlert()
             alert.messageText = "空教室数据刷新失败"
             alert.informativeText = message
@@ -993,7 +1011,7 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
 
     @objc private func onEmptyClassroomUpdated() {
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.window?.isVisible == true else { return }
+            guard let self = self, self.hostWindow?.isVisible == true else { return }
             // 若当前正在由本窗口主动刷新，则等待刷新回调统一更新，避免中途闪烁
             guard !self.isWindowLoading, !EmptyClassroomService.shared.isSyncing else { return }
             self.rebuildBuildingControls()

@@ -92,6 +92,9 @@ public class CourseScheduleWindowController: NSWindowController, NSWindowDelegat
     private var todayWeekBtn: NSButton!
     private var semesterLabel: NSTextField!
     private var statusInfoLabel: NSTextField!
+    private var topBarView: AdaptiveBoxView!
+    private var bottomBarView: AdaptiveBoxView!
+    private var syncButton: NSButton!
     private var headerBarView: FlippedTimelineView!
     private var gridScrollView: NSScrollView!
     private var gridContainerView: FlippedTimelineView!
@@ -120,7 +123,7 @@ public class CourseScheduleWindowController: NSWindowController, NSWindowDelegat
 
         // 每分钟刷新一次当前时间指示线，容差 5 秒允许定时器合并
         let cTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.window?.isVisible == true else { return }
+            guard let self = self, self.hostWindow?.isVisible == true else { return }
             self.renderSchedule()
         }
         cTimer.tolerance = 5.0
@@ -138,40 +141,43 @@ public class CourseScheduleWindowController: NSWindowController, NSWindowDelegat
     }
 
     public func windowDidResize(_ notification: Notification) {
+        layoutCourseChrome()
         renderSchedule()
     }
+
+    private var rootContentView: NSView!
+    public var embeddedView: NSView { return rootContentView }
+    private var hostWindow: NSWindow? { return rootContentView?.window ?? self.window }
 
     private func setupUI() {
         guard let window = self.window else { return }
 
         let mainView = NSView(frame: window.contentView!.bounds)
         mainView.autoresizingMask = [.width, .height]
+        self.rootContentView = mainView
 
         // 1. 顶部控制栏
-        let topBarH: CGFloat = 56
+        let topBarH: CGFloat = 54
         let topBar = AdaptiveBoxView(frame: NSRect(x: 0, y: mainView.frame.height - topBarH, width: mainView.frame.width, height: topBarH))
         topBar.autoresizingMask = [.width, .minYMargin]
-        topBar.dynamicBackgroundColor = .windowBackgroundColor
+        LiquidGlassStyle.styleTopBarClear(topBar)
+        self.topBarView = topBar
 
-        // 标题与学期
-        let titleLabel = NSTextField(labelWithString: "合工大课程表")
-        titleLabel.frame = NSRect(x: 20, y: 26, width: 140, height: 22)
-        titleLabel.font = NSFont.systemFont(ofSize: 16, weight: .bold)
-        topBar.addSubview(titleLabel)
-
+        // 学期标签（去除冗余大标题，窗口标题栏已显示「课程表」）
         semesterLabel = NSTextField(labelWithString: "当前学期")
-        semesterLabel.frame = NSRect(x: 20, y: 8, width: 295, height: 16)
-        semesterLabel.font = NSFont.systemFont(ofSize: 11)
+        semesterLabel.frame = NSRect(x: 20, y: 19, width: 220, height: 18)
+        semesterLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         semesterLabel.textColor = .secondaryLabelColor
         topBar.addSubview(semesterLabel)
 
-        // 周次切换
+        // 周次切换（统一 28pt 高度）
         let prevWeekBtn = NSButton(title: "◀", target: self, action: #selector(prevWeekAction))
-        prevWeekBtn.bezelStyle = .rounded
-        prevWeekBtn.frame = NSRect(x: 320, y: 13, width: 36, height: 28)
+        LiquidGlassStyle.applyGlassButton(prevWeekBtn)
+        prevWeekBtn.frame = NSRect(x: 250, y: 14, width: 34, height: 28)
         topBar.addSubview(prevWeekBtn)
 
-        weekPopUp = NSPopUpButton(frame: NSRect(x: 360, y: 13, width: 130, height: 28), pullsDown: false)
+        weekPopUp = NSPopUpButton(frame: NSRect(x: 290, y: 14, width: 118, height: 28), pullsDown: false)
+        weekPopUp.controlSize = .regular
         for w in 1...24 {
             weekPopUp.addItem(withTitle: "第 \(w) 周")
         }
@@ -180,33 +186,22 @@ public class CourseScheduleWindowController: NSWindowController, NSWindowDelegat
         topBar.addSubview(weekPopUp)
 
         let nextWeekBtn = NSButton(title: "▶", target: self, action: #selector(nextWeekAction))
-        nextWeekBtn.bezelStyle = .rounded
-        nextWeekBtn.frame = NSRect(x: 495, y: 13, width: 36, height: 28)
+        LiquidGlassStyle.applyGlassButton(nextWeekBtn)
+        nextWeekBtn.frame = NSRect(x: 414, y: 14, width: 34, height: 28)
         topBar.addSubview(nextWeekBtn)
 
         todayWeekBtn = NSButton(title: "本周", target: self, action: #selector(todayWeekAction))
-        todayWeekBtn.bezelStyle = .rounded
-        todayWeekBtn.frame = NSRect(x: 535, y: 13, width: 56, height: 28)
+        LiquidGlassStyle.applyGlassButton(todayWeekBtn)
+        todayWeekBtn.frame = NSRect(x: 456, y: 14, width: 64, height: 28)
         topBar.addSubview(todayWeekBtn)
 
-        // 右侧操作按钮
-        let textbookBtn = NSButton(title: "教材与学分", target: self, action: #selector(openTextbooksAndCreditsAction))
-        textbookBtn.bezelStyle = .rounded
-        textbookBtn.frame = NSRect(x: topBar.frame.width - 325, y: 13, width: 100, height: 28)
-        textbookBtn.autoresizingMask = [.minXMargin]
-        topBar.addSubview(textbookBtn)
-
-        let authBtn = NSButton(title: "网页登录同步", target: self, action: #selector(openLoginAuthAction))
-        authBtn.bezelStyle = .rounded
-        authBtn.frame = NSRect(x: topBar.frame.width - 220, y: 13, width: 110, height: 28)
-        authBtn.autoresizingMask = [.minXMargin]
-        topBar.addSubview(authBtn)
-
-        let syncBtn = NSButton(title: "立即刷新", target: self, action: #selector(refreshScheduleAction))
-        syncBtn.bezelStyle = .rounded
-        syncBtn.frame = NSRect(x: topBar.frame.width - 105, y: 13, width: 90, height: 28)
+        // 右侧主操作（移除已迁至侧边栏/工具栏的冗余入口）
+        let syncBtn = NSButton(title: "同步课表", target: self, action: #selector(refreshScheduleAction))
+        LiquidGlassStyle.applyGlassButton(syncBtn, prominent: true)
+        syncBtn.frame = NSRect(x: topBar.frame.width - 108, y: 13, width: 88, height: 28)
         syncBtn.autoresizingMask = [.minXMargin]
         topBar.addSubview(syncBtn)
+        self.syncButton = syncBtn
 
         mainView.addSubview(topBar)
 
@@ -214,14 +209,15 @@ public class CourseScheduleWindowController: NSWindowController, NSWindowDelegat
         let headerBarH: CGFloat = 48
         headerBarView = FlippedTimelineView(frame: NSRect(x: 0, y: mainView.frame.height - topBarH - headerBarH, width: mainView.frame.width, height: headerBarH))
         headerBarView.autoresizingMask = [.width, .minYMargin]
-        headerBarView.dynamicBackgroundColor = .windowBackgroundColor
+        headerBarView.dynamicBackgroundColor = NSColor.labelColor.withAlphaComponent(0.025)
         mainView.addSubview(headerBarView)
 
         // 3. 底部信息栏
-        let bottomBarH: CGFloat = 32
+        let bottomBarH: CGFloat = 30
         let bottomBar = AdaptiveBoxView(frame: NSRect(x: 0, y: 0, width: mainView.frame.width, height: bottomBarH))
         bottomBar.autoresizingMask = [.width, .maxYMargin]
-        bottomBar.dynamicBackgroundColor = .windowBackgroundColor
+        LiquidGlassStyle.styleTopBarClear(bottomBar)
+        self.bottomBarView = bottomBar
 
         statusInfoLabel = NSTextField(labelWithString: "正在加载课表...")
         statusInfoLabel.frame = NSRect(x: 20, y: 6, width: mainView.frame.width - 40, height: 18)
@@ -585,21 +581,55 @@ public class CourseScheduleWindowController: NSWindowController, NSWindowDelegat
         return card
     }
 
-    public override func showWindow(_ sender: Any?) {
+    private func layoutCourseChrome() {
+        guard let root = rootContentView else { return }
+        let totalW = root.bounds.width
+        let totalH = root.bounds.height
+        guard totalW > 100 && totalH > 100 else { return }
+
+        let topBarH: CGFloat = 54
+        let headerBarH: CGFloat = 48
+        let bottomBarH: CGFloat = 30
+
+        topBarView?.frame = NSRect(x: 0, y: totalH - topBarH, width: totalW, height: topBarH)
+        syncButton?.frame = NSRect(x: totalW - 20 - 88, y: 13, width: 88, height: 28)
+        headerBarView?.frame = NSRect(x: 0, y: totalH - topBarH - headerBarH, width: totalW, height: headerBarH)
+        bottomBarView?.frame = NSRect(x: 0, y: 0, width: totalW, height: bottomBarH)
+
+        let scrollH = max(100, totalH - topBarH - headerBarH - bottomBarH)
+        gridScrollView?.frame = NSRect(x: 0, y: bottomBarH, width: totalW, height: scrollH)
+    }
+
+    public func handleHostResize() {
+        layoutCourseChrome()
+        renderSchedule()
+    }
+
+    public func handleHostAppear() {
+        if let schedule = CourseScheduleService.shared.currentSchedule,
+           let week = schedule.currentWeek() {
+            currentWeek = week
+        }
+        layoutCourseChrome()
+        renderSchedule()
+    }
+
+    public func prepareScheduleView() {
         if let schedule = CourseScheduleService.shared.currentSchedule,
            let week = schedule.currentWeek() {
             currentWeek = week
         }
         renderSchedule()
-        super.showWindow(sender)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public override func showWindow(_ sender: Any?) {
+        CampusMainWindowController.shared.showCourseSchedule()
     }
 
     @objc private func onScheduleUpdated() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            if self.window?.isVisible != true,
+            if self.hostWindow?.isVisible != true,
                let schedule = CourseScheduleService.shared.currentSchedule,
                let week = schedule.currentWeek() {
                 self.currentWeek = week
@@ -794,7 +824,7 @@ public class ClassroomScheduleWindowController: NSWindowController, NSWindowDele
         let topBarH: CGFloat = 58
         let topBar = AdaptiveBoxView(frame: NSRect(x: 0, y: mainView.frame.height - topBarH, width: mainView.frame.width, height: topBarH))
         topBar.autoresizingMask = [.width, .minYMargin]
-        topBar.dynamicBackgroundColor = .windowBackgroundColor
+        LiquidGlassStyle.styleTopBarClear(topBar)
 
         titleLabel = NSTextField(labelWithString: "教室课表")
         titleLabel.frame = NSRect(x: 18, y: 28, width: 220, height: 22)

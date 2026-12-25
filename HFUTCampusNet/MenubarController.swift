@@ -9,19 +9,19 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
     private var networkStatusMenuItem: NSMenuItem!
     private var networkSummaryMenuItem: NSMenuItem!
-    private var usedFlowMenuItem: NSMenuItem!
-    private var availFlowMenuItem: NSMenuItem!
-    private var protMenuItem: NSMenuItem!
-    private var balMenuItem: NSMenuItem!
-    private var updateTimeMenuItem: NSMenuItem!
-    private var toggleWidgetMenuItem: NSMenuItem!
-    private var pinWidgetToDesktopMenuItem: NSMenuItem!
+    private var usedFlowMenuItem: NSMenuItem?
+    private var availFlowMenuItem: NSMenuItem?
+    private var protMenuItem: NSMenuItem?
+    private var balMenuItem: NSMenuItem?
+    private var updateTimeMenuItem: NSMenuItem?
+    private var toggleWidgetMenuItem: NSMenuItem?
+    private var pinWidgetToDesktopMenuItem: NSMenuItem?
     private var courseParentMenuItem: NSMenuItem!
-    private var emptyClassroomMenuItem: NSMenuItem!
+    private var emptyClassroomMenuItem: NSMenuItem?
     private var dormElectricityMenuItem: NSMenuItem!
-    private var campusCardMenuItem: NSMenuItem!
-    private var academicMenuItem: NSMenuItem!
-    private var checkUpdateMenuItem: NSMenuItem!
+    private var campusCardMenuItem: NSMenuItem?
+    private var academicMenuItem: NSMenuItem?
+    private var checkUpdateMenuItem: NSMenuItem?
     private var hideSpeedOnBatteryMenuItem: NSMenuItem?
     private var quotaMenuCardView: CampusQuotaCardView?
 
@@ -191,236 +191,68 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         menu = NSMenu()
         menu.delegate = self
 
-        // 1. 顶部单行实时状态（在线状态 + 实时上下行网速合并）
-        networkStatusMenuItem = NSMenuItem(title: "已在线认证  ·  ↓ 0 B/s  ↑ 0 B/s", action: nil, keyEquivalent: "")
+        // 1. 顶部实时状态（单行：在线状态 + 网速 / 省电休眠）
+        networkStatusMenuItem = NSMenuItem(title: "检测中...", action: nil, keyEquivalent: "")
         networkStatusMenuItem.image = statusDotImage(color: .systemGreen)
         networkStatusMenuItem.isEnabled = false
         menu.addItem(networkStatusMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        // 2. 核心服务概览（校园网、宿舍电费、今日课程、自习教室）
-        networkSummaryMenuItem = NSMenuItem(title: "校园网：检测中...", action: nil, keyEquivalent: "")
-        networkSummaryMenuItem.image = symbolImage("wifi")
-        let netSubmenu = NSMenu()
-
-        // 顶部嵌入「单日限额 30GB / 每月限额 200GB免费·400GB上限」进度卡片（自适应子菜单宽度）
-        let quotaContainer = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 112))
-        quotaContainer.autoresizingMask = [.width]
-        let qCard = CampusQuotaCardView(frame: NSRect(x: 12, y: 4, width: 316, height: 104))
-        qCard.autoresizingMask = [.width]
-        qCard.isCompactMenuMode = true
-        quotaContainer.addSubview(qCard)
-        self.quotaMenuCardView = qCard
-        let quotaMenuItem = NSMenuItem()
-        quotaMenuItem.view = quotaContainer
-        netSubmenu.addItem(quotaMenuItem)
-        netSubmenu.addItem(NSMenuItem.separator())
-
-        availFlowMenuItem = NSMenuItem(title: "今日已用：-- / 30 GB (单日限额)", action: #selector(openHistoryStatsAction), keyEquivalent: "")
-        availFlowMenuItem.target = self
-        netSubmenu.addItem(availFlowMenuItem)
-
-        usedFlowMenuItem = NSMenuItem(title: "本月已用：-- / 200 GB (免费额度)", action: nil, keyEquivalent: "")
-        usedFlowMenuItem.isEnabled = false
-        netSubmenu.addItem(usedFlowMenuItem)
-
-        balMenuItem = NSMenuItem(title: "账户余额：--", action: nil, keyEquivalent: "")
-        balMenuItem.isEnabled = false
-        netSubmenu.addItem(balMenuItem)
-
-        protMenuItem = NSMenuItem(title: "消费保护：--", action: nil, keyEquivalent: "")
-        protMenuItem.isEnabled = false
-        netSubmenu.addItem(protMenuItem)
-
-        updateTimeMenuItem = NSMenuItem(title: "上次更新：等待初次抓取", action: nil, keyEquivalent: "")
-        updateTimeMenuItem.isEnabled = false
-        netSubmenu.addItem(updateTimeMenuItem)
-
-        netSubmenu.addItem(NSMenuItem.separator())
-
-        let oneClickLoginItem = NSMenuItem(title: "一键登录校园网 (172.18.3.3)", action: #selector(oneClickLoginAction), keyEquivalent: "")
-        oneClickLoginItem.target = self
-        netSubmenu.addItem(oneClickLoginItem)
-
-        let logoutPortalItem = NSMenuItem(title: "注销本机网关认证", action: #selector(logoutPortalAction), keyEquivalent: "")
-        logoutPortalItem.target = self
-        netSubmenu.addItem(logoutPortalItem)
-
-        let loginItem = NSMenuItem(title: "自服务授权 (获取可用流量/保护)...", action: #selector(loginAction), keyEquivalent: "l")
-        loginItem.target = self
-        netSubmenu.addItem(loginItem)
-
-        let openWebItem = NSMenuItem(title: "打开校园网自服务网页...", action: #selector(openWebAction), keyEquivalent: "o")
-        openWebItem.target = self
-        netSubmenu.addItem(openWebItem)
-
-        networkSummaryMenuItem.submenu = netSubmenu
-        menu.addItem(networkSummaryMenuItem)
-
-        dormElectricityMenuItem = NSMenuItem(title: "宿舍电费：加载中...", action: #selector(openElectricityStatsAction), keyEquivalent: "")
-        dormElectricityMenuItem.image = symbolImage("bolt")
-        dormElectricityMenuItem.target = self
-        menu.addItem(dormElectricityMenuItem)
-        updateDormElectricityMenu()
-
-        campusCardMenuItem = NSMenuItem(title: "校园一卡通：加载中...", action: nil, keyEquivalent: "")
-        campusCardMenuItem.image = symbolImage("creditcard")
-        let cardSubmenu = NSMenu()
-        campusCardMenuItem.submenu = cardSubmenu
-        menu.addItem(campusCardMenuItem)
-        updateCampusCardMenu()
-
-        courseParentMenuItem = NSMenuItem(title: "今日课程：加载中...", action: nil, keyEquivalent: "")
-        courseParentMenuItem.image = symbolImage("calendar")
-        let courseSubmenu = NSMenu()
-        courseParentMenuItem.submenu = courseSubmenu
-        menu.addItem(courseParentMenuItem)
-        updateCourseSubmenu()
-
-        academicMenuItem = NSMenuItem(title: "考试与成绩：加载中...", action: nil, keyEquivalent: "")
-        academicMenuItem.image = symbolImage("graduationcap")
-        let academicSubmenu = NSMenu()
-        academicMenuItem.submenu = academicSubmenu
-        menu.addItem(academicMenuItem)
-        updateAcademicSubmenu()
-
-        emptyClassroomMenuItem = NSMenuItem(title: "自习教室：未设定", action: nil, keyEquivalent: "")
-        emptyClassroomMenuItem.image = symbolImage("building.2")
-        let emptyRoomSubmenu = NSMenu()
-        emptyClassroomMenuItem.submenu = emptyRoomSubmenu
-        menu.addItem(emptyClassroomMenuItem)
-        updateEmptyClassroomSubmenu()
+        // 2. 主控制台直达
+        let openMainItem = NSMenuItem(title: "打开主控制台...", action: #selector(openMainConsoleAction), keyEquivalent: "0")
+        openMainItem.image = symbolImage("macwindow")
+        openMainItem.target = self
+        menu.addItem(openMainItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        // 3. 快捷分析与同步操作
-        let historyStatsItem = NSMenuItem(title: "用量统计与历史分析...", action: #selector(openHistoryStatsAction), keyEquivalent: "h")
-        historyStatsItem.image = symbolImage("chart.bar")
-        historyStatsItem.target = self
-        menu.addItem(historyStatsItem)
+        // 3. 三行紧凑速览（无多级子菜单，点击直达主控制台对应模块）
+        networkSummaryMenuItem = NSMenuItem(title: "校园网：检测中...", action: #selector(openHistoryStatsAction), keyEquivalent: "")
+        networkSummaryMenuItem.image = symbolImage("wifi")
+        networkSummaryMenuItem.target = self
+        menu.addItem(networkSummaryMenuItem)
 
-        let aiAssistantItem = NSMenuItem(title: "校园 AI 助手...（Beta）", action: #selector(openAIAssistantAction), keyEquivalent: "")
-        aiAssistantItem.image = symbolImage("bubble.left.and.text.bubble.right")
-        aiAssistantItem.target = self
-        menu.addItem(aiAssistantItem)
+        dormElectricityMenuItem = NSMenuItem(title: "电费 / 一卡通：加载中...", action: #selector(openElectricityStatsAction), keyEquivalent: "")
+        dormElectricityMenuItem.image = symbolImage("bolt")
+        dormElectricityMenuItem.target = self
+        menu.addItem(dormElectricityMenuItem)
+        updateFinanceSummaryRow()
 
-        let libraryItem = NSMenuItem(title: "图书馆借阅服务...", action: #selector(openLibraryAction), keyEquivalent: "")
-        libraryItem.image = symbolImage("books.vertical")
-        libraryItem.target = self
-        menu.addItem(libraryItem)
+        courseParentMenuItem = NSMenuItem(title: "课程 / 自习：加载中...", action: #selector(openCourseTableAction), keyEquivalent: "")
+        courseParentMenuItem.image = symbolImage("calendar")
+        courseParentMenuItem.target = self
+        menu.addItem(courseParentMenuItem)
+        updateCourseAndStudySummaryRow()
 
-        let unifiedLoginItem = NSMenuItem(title: "统一身份认证同步...", action: #selector(unifiedLoginAction), keyEquivalent: "u")
-        unifiedLoginItem.image = symbolImage("person.badge.key")
-        unifiedLoginItem.target = self
-        menu.addItem(unifiedLoginItem)
+        menu.addItem(NSMenuItem.separator())
 
+        // 4. 核心操作与退出（全部显示/更新/账号配置已迁移至主控制台「偏好设置」）
         let refreshItem = NSMenuItem(title: "立即刷新数据", action: #selector(refreshAction), keyEquivalent: "r")
         refreshItem.image = symbolImage("arrow.clockwise")
         refreshItem.target = self
         menu.addItem(refreshItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // 4. 外观、刷新频率与偏好设置
-        let displaySubmenu = NSMenu()
-
-        toggleWidgetMenuItem = NSMenuItem(title: "显示桌面小组件", action: #selector(toggleWidgetAction), keyEquivalent: "w")
-        toggleWidgetMenuItem.target = self
-        displaySubmenu.addItem(toggleWidgetMenuItem)
-
-        pinWidgetToDesktopMenuItem = NSMenuItem(title: "小组件嵌入桌面层 (不遮挡窗口，F11驻留)", action: #selector(toggleWidgetPinToDesktopAction), keyEquivalent: "")
-        pinWidgetToDesktopMenuItem.target = self
-        displaySubmenu.addItem(pinWidgetToDesktopMenuItem)
-
-        displaySubmenu.addItem(NSMenuItem.separator())
-
-        let styleHeader = NSMenuItem(title: "状态栏显示模式", action: nil, keyEquivalent: "")
-        styleHeader.isEnabled = false
-        displaySubmenu.addItem(styleHeader)
-
-        let styles: [(String, Int)] = [
-            ("智能轮播 (流量与网速交替)", 0),
-            ("仅显示校园网流量与余额", 1),
-            ("仅显示实时下载与上传速度", 2),
-            ("并排紧凑显示 (流量 · 网速)", 3)
-        ]
-        let currentStyle = SettingsManager.shared.menubarStyle
-        for (name, val) in styles {
-            let item = NSMenuItem(title: name, action: #selector(changeDisplayStyle(_:)), keyEquivalent: "")
-            item.representedObject = val
-            item.target = self
-            if currentStyle == val {
-                item.state = .on
-            }
-            displaySubmenu.addItem(item)
-        }
-
-        displaySubmenu.addItem(NSMenuItem.separator())
-
-        let intervalMenu = NSMenu()
-        let intervals: [(String, Double)] = [
-            ("1 分钟", 60.0),
-            ("3 分钟", 180.0),
-            ("5 分钟 (推荐)", 300.0),
-            ("10 分钟", 600.0),
-            ("30 分钟", 1800.0)
-        ]
-        let currentInterval = SettingsManager.shared.refreshInterval
-        for (name, val) in intervals {
-            let item = NSMenuItem(title: name, action: #selector(changeInterval(_:)), keyEquivalent: "")
-            item.representedObject = val
-            item.target = self
-            if abs(currentInterval - val) < 1.0 {
-                item.state = .on
-            }
-            intervalMenu.addItem(item)
-        }
-        let intervalParentItem = NSMenuItem(title: "数据刷新频率", action: nil, keyEquivalent: "")
-        intervalParentItem.submenu = intervalMenu
-        displaySubmenu.addItem(intervalParentItem)
-
-        displaySubmenu.addItem(NSMenuItem.separator())
-
-        let batterySpeedItem = NSMenuItem(
-            title: "隐藏网速以省电",
-            action: #selector(toggleHideSpeedOnBatteryAction(_:)),
-            keyEquivalent: ""
-        )
-        batterySpeedItem.target = self
-        batterySpeedItem.state = SettingsManager.shared.hideSpeedOnBattery ? .on : .off
-        hideSpeedOnBatteryMenuItem = batterySpeedItem
-        displaySubmenu.addItem(batterySpeedItem)
-
-        let displayParentItem = NSMenuItem(title: "显示与刷新选项", action: nil, keyEquivalent: "")
-        displayParentItem.image = symbolImage("slider.horizontal.3")
-        displayParentItem.submenu = displaySubmenu
-        menu.addItem(displayParentItem)
 
         let portalSettingsItem = NSMenuItem(title: "偏好设置...", action: #selector(openPortalSettingsAction), keyEquivalent: ",")
         portalSettingsItem.image = symbolImage("gearshape")
         portalSettingsItem.target = self
         menu.addItem(portalSettingsItem)
 
-        checkUpdateMenuItem = NSMenuItem(
-            title: "检查软件更新 (v\(UpdateChecker.shared.currentVersion))...",
-            action: #selector(checkUpdateAction),
-            keyEquivalent: ""
-        )
-        checkUpdateMenuItem.image = symbolImage("arrow.triangle.2.circlepath")
-        checkUpdateMenuItem.target = self
-        menu.addItem(checkUpdateMenuItem)
-
-        let aboutItem = NSMenuItem(title: "关于 HFUTCampusNet...", action: #selector(showAboutAction), keyEquivalent: "")
-        aboutItem.image = symbolImage("info.circle")
-        aboutItem.target = self
-        menu.addItem(aboutItem)
-
         menu.addItem(NSMenuItem.separator())
 
-        let quitItem = NSMenuItem(title: "退出校园网监测", action: #selector(quitAction), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 HFUTCampusNet", action: #selector(quitAction), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    public func applyDisplaySettingsChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.startCarousel()
+            self.renderTitle()
+            self.updateTopStatusLine()
+            NetworkSpeedMonitor.shared.evaluateState()
+        }
     }
 
     public func startCarousel() {
@@ -474,6 +306,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
             updateTopStatusLine()
         }
         DesktopWidgetController.shared.speedMonitorDidUpdate(download: download, upload: upload, compact: compact)
+        CampusMainWindowController.shared.updateSpeed(compact: compact)
 
         if SettingsManager.shared.shouldHideSpeedNow {
             return
@@ -529,27 +362,28 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
     public func updateData(_ data: CampusNetworkData) {
         currentData = data
+        CampusMainWindowController.shared.updateNetworkData(data)
         renderTitle()
         updateTopStatusLine()
 
         let devCount = data.onlineDevices.count
-        let devSuffix = devCount > 0 ? " (\(devCount) 台在线)" : ""
+        let devSuffix = devCount > 0 ? " (\(devCount) 台)" : ""
 
-        networkSummaryMenuItem?.title = "校园网：已用 \(data.formattedUsed) · 余额 \(data.balance)\(devSuffix)"
+        networkSummaryMenuItem?.title = "校园网：\(data.formattedUsed) · 余额 \(data.balance)\(devSuffix)"
 
         let todayMB = CampusHistoryManager.shared.todayFlowDeltaMB
         let todayStr = todayMB >= 1024.0
             ? String(format: "%.2f GB", todayMB / 1024.0)
             : String(format: "%.0f MB", todayMB)
-        availFlowMenuItem.title = "今日已用：\(todayStr) / 30 GB (单日限额)"
-        usedFlowMenuItem.title = "本月已用：\(data.formattedUsed) / 200 GB (免费额度 · 400 GB 封顶)"
-        balMenuItem.title = "账户余额：\(data.balance)"
-        protMenuItem.title = "消费保护：\(data.flowProtection)"
+        availFlowMenuItem?.title = "今日已用：\(todayStr) / 30 GB (单日限额)"
+        usedFlowMenuItem?.title = "本月已用：\(data.formattedUsed) / 200 GB (免费额度 · 400 GB 封顶)"
+        balMenuItem?.title = "账户余额：\(data.balance)"
+        protMenuItem?.title = "消费保护：\(data.flowProtection)"
 
         if let time = data.lastUpdated {
             let formatter = DateFormatter()
             formatter.dateFormat = "HH:mm:ss"
-            updateTimeMenuItem.title = "上次更新：\(formatter.string(from: time))"
+            updateTimeMenuItem?.title = "上次更新：\(formatter.string(from: time))"
         }
 
         rebuildOnlineDevicesSection()
@@ -558,14 +392,15 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
     }
 
     private func rebuildOnlineDevicesSection() {
-        guard let netSubmenu = networkSummaryMenuItem?.submenu else { return }
+        guard let netSubmenu = networkSummaryMenuItem?.submenu,
+              let timeItem = updateTimeMenuItem else { return }
         // 移除旧的动态在线设备项 (tag == 9901)
         for item in netSubmenu.items.reversed() where item.tag == 9901 {
             netSubmenu.removeItem(item)
         }
 
         // 在 updateTimeMenuItem 之后插入在线设备列表
-        let baseIdx = netSubmenu.index(of: updateTimeMenuItem)
+        let baseIdx = netSubmenu.index(of: timeItem)
         guard baseIdx >= 0 else { return }
         var insertIdx = baseIdx + 1
 
@@ -731,8 +566,8 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
     private func updateWidgetMenuState() {
         let isShowing = SettingsManager.shared.showDesktopWidget
-        toggleWidgetMenuItem.title = isShowing ? "隐藏桌面小组件" : "显示桌面小组件"
-        toggleWidgetMenuItem.state = isShowing ? .on : .off
+        toggleWidgetMenuItem?.title = isShowing ? "隐藏桌面小组件" : "显示桌面小组件"
+        toggleWidgetMenuItem?.state = isShowing ? .on : .off
         pinWidgetToDesktopMenuItem?.state = SettingsManager.shared.widgetPinToDesktop ? .on : .off
     }
 
@@ -742,26 +577,52 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         }
     }
 
-    private func updateDormElectricityMenu() {
+    private func updateFinanceSummaryRow() {
         guard let item = dormElectricityMenuItem else { return }
-        if !SettingsManager.shared.isDormConfigured {
-            item.title = "宿舍电费：未配置宿舍 (点击设置)"
-            return
-        }
-        if let elec = ElectricityService.shared.latestData {
-            let warnSuffix = elec.isLowBalance ? " · 余额偏低" : ""
-            let daysLeft = CampusHistoryManager.shared.estimatedElectricityDaysRemaining
-            let daysStr = (daysLeft != nil) ? " (约余 \(daysLeft!) 天)" : ""
-            item.title = "宿舍电费：\(elec.displayBalance)\(daysStr)\(warnSuffix)"
-        } else if let lastRecord = CampusHistoryManager.shared.latestElectricityRecord {
-            let balStr = String(format: "%.2f 元", lastRecord.balanceRMB)
-            let warnSuffix = lastRecord.balanceRMB < SettingsManager.shared.electricityLowWarningThreshold ? " · 余额偏低" : ""
-            let daysLeft = CampusHistoryManager.shared.estimatedElectricityDaysRemaining
-            let daysStr = (daysLeft != nil) ? " (约余 \(daysLeft!) 天)" : ""
-            item.title = "宿舍电费：\(balStr)\(daysStr)\(warnSuffix)"
-        } else {
-            item.title = "宿舍电费：正在获取数据..."
-        }
+        let elecPart: String = {
+            if !SettingsManager.shared.isDormConfigured { return "电费 未配置" }
+            if let elec = ElectricityService.shared.latestData {
+                return "电费 \(elec.displayBalance)"
+            }
+            if let last = CampusHistoryManager.shared.latestElectricityRecord {
+                return String(format: "电费 %.2f 元", last.balanceRMB)
+            }
+            return "电费 --"
+        }()
+        let cardPart: String = {
+            if let card = CampusCardService.shared.latestData {
+                return "一卡通 \(card.displayBalance)"
+            }
+            return "一卡通 --"
+        }()
+        item.title = "\(elecPart) · \(cardPart)"
+    }
+
+    private func updateCourseAndStudySummaryRow() {
+        guard let item = courseParentMenuItem else { return }
+        let coursePart: String = {
+            guard SettingsManager.shared.courseTableEnabled else { return "课表未启用" }
+            if let schedule = CourseScheduleService.shared.currentSchedule, !schedule.lessons.isEmpty {
+                if let cur = schedule.currentLesson() {
+                    return "正在上课：\(cur.courseName)"
+                }
+                let count = schedule.todayLessons().count
+                return count > 0 ? "今日 \(count) 节课" : "今日无课"
+            }
+            return "课表待同步"
+        }()
+        let studyPart: String = {
+            if let record = SettingsManager.shared.currentStudyRoom {
+                return " · 自习 \(record.roomName)"
+            }
+            return ""
+        }()
+        item.title = "\(coursePart)\(studyPart)"
+        item.isHidden = false
+    }
+
+    private func updateDormElectricityMenu() {
+        updateFinanceSummaryRow()
     }
 
     // MARK: - 校园一卡通菜单
@@ -773,6 +634,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
     }
 
     private func updateCampusCardMenu() {
+        updateFinanceSummaryRow()
         guard let parentItem = campusCardMenuItem, let submenu = parentItem.submenu else { return }
         submenu.removeAllItems()
 
@@ -1081,6 +943,10 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         HistoryStatsWindowController.shared.showWindow(mode: 1)
     }
 
+    @objc private func openMainConsoleAction() {
+        CampusMainWindowController.shared.show(section: .dashboard)
+    }
+
     @objc private func openHistoryStatsAction() {
         HistoryStatsWindowController.shared.showWindow(mode: 0)
     }
@@ -1148,7 +1014,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
     }
 
     @objc private func openPortalSettingsAction() {
-        SettingsWindowController.shared.showSettings()
+        CampusMainWindowController.shared.showSettings()
     }
 
     @objc private func refreshAction() {
@@ -1202,6 +1068,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
     }
 
     private func updateCourseSubmenu() {
+        updateCourseAndStudySummaryRow()
         guard let courseParent = courseParentMenuItem, let submenu = courseParent.submenu else { return }
         courseParent.isHidden = !SettingsManager.shared.courseTableEnabled
         submenu.removeAllItems()
@@ -1324,6 +1191,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
     }
 
     private func updateEmptyClassroomSubmenu() {
+        updateCourseAndStudySummaryRow()
         guard let emptyParent = emptyClassroomMenuItem, let submenu = emptyParent.submenu else { return }
         submenu.removeAllItems()
 

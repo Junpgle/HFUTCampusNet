@@ -117,12 +117,23 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
         fatalError("init(coder:) has not been implemented")
     }
 
+    private var rootContentView: NSView!
+    private var settingsDocumentView: FlippedTimelineView!
+    private var settingsColumnContainer: FlippedTimelineView!
+    private var footerBarView: FlippedTimelineView!
+    private var footerUpdateBtn: NSButton!
+    private var footerTestBtn: NSButton!
+    private var footerLogoutBtn: NSButton!
+    private var footerSaveBtn: NSButton!
+    public var embeddedView: NSView { return rootContentView }
+    private var hostWindow: NSWindow? { return rootContentView?.window ?? self.window }
+
     private func makeGroupCard(frame: NSRect) -> FlippedTimelineView {
         let box = FlippedTimelineView(frame: frame)
-        box.dynamicCornerRadius = 8
-        box.dynamicBackgroundColor = NSColor.labelColor.withAlphaComponent(0.035)
-        box.dynamicBorderColor = NSColor.labelColor.withAlphaComponent(0.10)
-        box.dynamicBorderWidth = 1.0
+        box.dynamicCornerRadius = 12
+        box.dynamicBackgroundColor = NSColor.labelColor.withAlphaComponent(0.04)
+        box.dynamicBorderColor = NSColor.labelColor.withAlphaComponent(0.09)
+        box.dynamicBorderWidth = 0.8
         return box
     }
 
@@ -392,45 +403,101 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
         buildAboutCard(in: contentView)
 
         // 6. 主体放入滚动视图，底部保留固定操作栏
-        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 540, height: 674))
+        let docView = FlippedTimelineView(frame: NSRect(x: 0, y: 0, width: 540, height: 1256))
+        docView.addSubview(contentView)
+        settingsDocumentView = docView
+        settingsColumnContainer = contentView
+
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 48, width: 540, height: 672))
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
         scrollView.backgroundColor = .clear
-        scrollView.documentView = contentView
+        scrollView.documentView = docView
+        scrollView.autoresizingMask = [.width, .height]
         powerScrollView = scrollView
 
-        let footer = FlippedTimelineView(frame: NSRect(x: 0, y: 674, width: 540, height: 46))
+        let footer = FlippedTimelineView(frame: NSRect(x: 0, y: 0, width: 540, height: 48))
+        footer.autoresizingMask = [.width, .minYMargin]
         let footerSep = NSBox(frame: NSRect(x: 0, y: 0, width: 540, height: 1))
         footerSep.boxType = .separator
+        footerSep.autoresizingMask = [.width]
         footer.addSubview(footerSep)
 
         let updateBtn = NSButton(title: "检查更新...", target: self, action: #selector(checkUpdateClicked))
-        updateBtn.bezelStyle = .rounded
-        updateBtn.frame = NSRect(x: 20, y: 8, width: 96, height: 30)
+        LiquidGlassStyle.applyGlassButton(updateBtn)
+        updateBtn.frame = NSRect(x: 20, y: 9, width: 96, height: 30)
         footer.addSubview(updateBtn)
+        footerUpdateBtn = updateBtn
 
         let testBtn = NSButton(title: "测试网关登录", target: self, action: #selector(testLoginClicked))
-        testBtn.bezelStyle = .rounded
-        testBtn.frame = NSRect(x: 202, y: 8, width: 106, height: 30)
+        LiquidGlassStyle.applyGlassButton(testBtn)
+        testBtn.frame = NSRect(x: 202, y: 9, width: 106, height: 30)
         footer.addSubview(testBtn)
+        footerTestBtn = testBtn
 
         let logoutBtn = NSButton(title: "注销网关", target: self, action: #selector(logoutClicked))
-        logoutBtn.bezelStyle = .rounded
-        logoutBtn.frame = NSRect(x: 314, y: 8, width: 86, height: 30)
+        LiquidGlassStyle.applyGlassButton(logoutBtn)
+        logoutBtn.frame = NSRect(x: 314, y: 9, width: 86, height: 30)
         footer.addSubview(logoutBtn)
+        footerLogoutBtn = logoutBtn
 
         let saveBtn = NSButton(title: "保存设置", target: self, action: #selector(saveClicked))
-        saveBtn.bezelStyle = .rounded
+        LiquidGlassStyle.applyGlassButton(saveBtn, prominent: true)
         saveBtn.keyEquivalent = "\r"
-        saveBtn.frame = NSRect(x: 406, y: 8, width: 114, height: 30)
+        saveBtn.frame = NSRect(x: 406, y: 9, width: 114, height: 30)
         footer.addSubview(saveBtn)
+        footerSaveBtn = saveBtn
+        footerBarView = footer
 
-        let rootView = FlippedTimelineView(frame: NSRect(x: 0, y: 0, width: 540, height: 720))
+        let rootView = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 720))
+        rootView.autoresizingMask = [.width, .height]
         rootView.addSubview(scrollView)
         rootView.addSubview(footer)
+        self.rootContentView = rootView
         window.contentView = rootView
+        layoutSettingsContent()
+    }
+
+    public func handleHostResize() {
+        layoutSettingsContent()
+    }
+
+    public func handleHostAppear() {
+        prepareSettingsView()
+        layoutSettingsContent()
+    }
+
+    public func handleHostDisappear() {
+        powerStatusTimer?.invalidate()
+        powerStatusTimer = nil
+        saveCredentials(checkDormInvalidation: true)
+        if SettingsManager.shared.isDormConfigured && ElectricityService.shared.latestData == nil {
+            ElectricityService.shared.fetchData { _ in }
+        }
+    }
+
+    private func layoutSettingsContent() {
+        guard let root = rootContentView, let scroll = powerScrollView, let doc = settingsDocumentView, let col = settingsColumnContainer else { return }
+        let w = max(540, root.bounds.width)
+        let h = max(200, root.bounds.height)
+        let footerH: CGFloat = 48
+        footerBarView?.frame = NSRect(x: 0, y: 0, width: w, height: footerH)
+        scroll.frame = NSRect(x: 0, y: footerH, width: w, height: max(120, h - footerH))
+
+        let docW = max(540, scroll.contentSize.width)
+        let colW: CGFloat = 540
+        let colH = col.frame.height
+        let colX = floor((docW - colW) / 2.0)
+        doc.frame = NSRect(x: 0, y: 0, width: docW, height: colH)
+        col.frame = NSRect(x: colX, y: 0, width: colW, height: colH)
+
+        // 底部按钮与居中的设置卡片对齐
+        footerUpdateBtn?.frame = NSRect(x: colX + 20, y: 9, width: 96, height: 30)
+        footerTestBtn?.frame = NSRect(x: colX + 202, y: 9, width: 106, height: 30)
+        footerLogoutBtn?.frame = NSRect(x: colX + 314, y: 9, width: 86, height: 30)
+        footerSaveBtn?.frame = NSRect(x: colX + 406, y: 9, width: 114, height: 30)
     }
 
     @objc private func checkUpdateClicked() {
@@ -648,7 +715,7 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
     private func startPowerStatusTimer() {
         powerStatusTimer?.invalidate()
         powerStatusTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-            guard let self = self, self.window?.isVisible == true else { return }
+            guard let self = self, self.hostWindow?.isVisible == true else { return }
             self.updatePowerStatusLine()
         }
     }
@@ -683,7 +750,15 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
         updatePowerStatusLine()
     }
 
+    public override func showWindow(_ sender: Any?) {
+        CampusMainWindowController.shared.showSettings()
+    }
+
     public func showSettings() {
+        CampusMainWindowController.shared.showSettings()
+    }
+
+    public func prepareSettingsView() {
         initialUsername = SettingsManager.shared.portalUsername
         initialStdId = SettingsManager.shared.courseStudentId
         courseStudentIDAtManualEditStart = nil
@@ -755,9 +830,6 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
                 }
             }
         }
-
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func updateCourseStatusDisplay() {
@@ -942,7 +1014,11 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
 
     @objc private func saveClicked() {
         saveCredentials()
-        window?.close()
+        statusLabel.attributedStringValue = makeStatusAttributedString(
+            dotColor: .systemGreen,
+            text: "设置已保存并开始同步",
+            textColor: .systemGreen
+        )
         CampusNetworkClient.shared.fetchData()
         ElectricityService.shared.fetchData { _ in }
         CampusCardService.shared.fetchData { _ in }

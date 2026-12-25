@@ -21,6 +21,7 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
     private var cardSubLabels: [NSTextField] = []
 
     private var currentMode: Int = 0 // 0: 校园网流量, 1: 宿舍电费, 2: 校园卡, 3: EHALL综合画像
+    private var lastUsageMode: Int = 0
     private var currentEhallDomain: Int = 1 // 0: 餐饮消费, 1: 学业成就, 2: 综合素养
     private var currentEhallSubIndex: Int = 0 // 当前分类下的子项索引
     private var ehallDomainSegment: NSSegmentedControl!
@@ -165,44 +166,44 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
         fatalError("init(coder:) has not been implemented")
     }
 
+    private var rootContentView: NSView!
+    public var embeddedView: NSView { return rootContentView }
+    private var hostWindow: NSWindow? { return rootContentView?.window ?? self.window }
+
     private func setupUI() {
         guard let window = self.window else { return }
         let contentView = NSView(frame: window.contentView!.bounds)
         contentView.autoresizingMask = [.width, .height]
         window.contentView = contentView
+        self.rootContentView = contentView
 
         // 顶部控制条
         topBarView = AdaptiveBoxView(frame: NSRect(x: 0, y: 780 - 54, width: 1080, height: 54))
         topBarView.autoresizingMask = [.width, .minYMargin]
-        topBarView.dynamicBackgroundColor = .windowBackgroundColor
+        LiquidGlassStyle.styleTopBarClear(topBarView)
         contentView.addSubview(topBarView)
 
-        segmentedControl = NSSegmentedControl(labels: ["校园网流量统计", "宿舍用电与电费", "校园卡与消费账单", "EHALL综合画像"], trackingMode: .selectOne, target: self, action: #selector(onSegmentChanged(_:)))
+        segmentedControl = NSSegmentedControl(labels: ["校园网", "宿舍电费", "一卡通"], trackingMode: .selectOne, target: self, action: #selector(onSegmentChanged(_:)))
         segmentedControl.selectedSegment = currentMode
-        segmentedControl.frame = NSRect(x: 20, y: 12, width: 520, height: 30)
+        segmentedControl.controlSize = .regular
+        segmentedControl.frame = NSRect(x: 20, y: 13, width: 270, height: 28)
         topBarView.addSubview(segmentedControl)
 
         refreshBtn = NSButton(title: "立即刷新", target: self, action: #selector(onRefreshClicked))
-        refreshBtn.bezelStyle = .rounded
-        refreshBtn.frame = NSRect(x: 970, y: 11, width: 90, height: 30)
+        LiquidGlassStyle.applyGlassButton(refreshBtn, prominent: true)
+        refreshBtn.frame = NSRect(x: 970, y: 13, width: 88, height: 28)
         refreshBtn.autoresizingMask = [.minXMargin]
         topBarView.addSubview(refreshBtn)
 
-        ehallBtn = NSButton(title: "EHALL授权 / 刷新", target: self, action: #selector(onEhallAuthorize))
-        ehallBtn.bezelStyle = .rounded
-        ehallBtn.frame = NSRect(x: 750, y: 11, width: 120, height: 30)
+        ehallBtn = NSButton(title: "EHALL 刷新", target: self, action: #selector(onEhallAuthorize))
+        LiquidGlassStyle.applyGlassButton(ehallBtn)
+        ehallBtn.frame = NSRect(x: 872, y: 13, width: 96, height: 28)
         ehallBtn.autoresizingMask = [.minXMargin]
         topBarView.addSubview(ehallBtn)
 
-        libraryBtn = NSButton(title: "图书馆", target: self, action: #selector(onOpenLibrary))
-        libraryBtn.bezelStyle = .rounded
-        libraryBtn.frame = NSRect(x: 880, y: 11, width: 80, height: 30)
-        libraryBtn.autoresizingMask = [.minXMargin]
-        topBarView.addSubview(libraryBtn)
-
-        settingsBtn = NSButton(title: "宿舍配置...", target: self, action: #selector(onOpenSettings))
-        settingsBtn.bezelStyle = .rounded
-        settingsBtn.frame = NSRect(x: 500, y: 11, width: 110, height: 30)
+        settingsBtn = NSButton(title: "宿舍配置", target: self, action: #selector(onOpenSettings))
+        LiquidGlassStyle.applyGlassButton(settingsBtn)
+        settingsBtn.frame = NSRect(x: 872, y: 13, width: 88, height: 28)
         settingsBtn.autoresizingMask = [.minXMargin]
         topBarView.addSubview(settingsBtn)
 
@@ -221,10 +222,7 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
         for i in 0..<4 {
             let card = AdaptiveBoxView(frame: NSRect(x: startX + CGFloat(i) * (cardW + gap), y: cardY, width: cardW, height: cardH))
             card.autoresizingMask = [.minYMargin]
-            card.dynamicCornerRadius = 10
-            card.dynamicBackgroundColor = NSColor.labelColor.withAlphaComponent(0.035)
-            card.dynamicBorderColor = NSColor.labelColor.withAlphaComponent(0.10)
-            card.dynamicBorderWidth = 1.0
+            LiquidGlassStyle.styleCardView(card, cornerRadius: 14)
 
             let titleLabel = NSTextField(labelWithString: "指标")
             titleLabel.frame = NSRect(x: 14, y: cardH - 24, width: cardW - 28, height: 16)
@@ -275,15 +273,16 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
         contentView.addSubview(tableTitleLabel)
 
         ehallDomainSegment = NSSegmentedControl(
-            labels: ["🍽️ 餐饮消费", "🎓 学业成就", "🌟 综合素养"],
+            labels: ["餐饮消费", "学业成就", "综合素养"],
             trackingMode: .selectOne,
             target: self,
             action: #selector(onEhallDomainChanged(_:))
         )
+        ehallDomainSegment.controlSize = .regular
         ehallDomainSegment.selectedSegment = currentEhallDomain
-        ehallDomainSegment.autoresizingMask = [.maxXMargin, .minYMargin]
+        ehallDomainSegment.frame = NSRect(x: 20, y: 13, width: 270, height: 28)
         ehallDomainSegment.isHidden = true
-        contentView.addSubview(ehallDomainSegment)
+        topBarView.addSubview(ehallDomainSegment)
 
         ehallSubSegment = NSSegmentedControl(
             labels: ["学分绩点", "课程成绩", "荣誉表彰"],
@@ -296,10 +295,8 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
         ehallSubSegment.isHidden = true
         contentView.addSubview(ehallSubSegment)
 
-        exportBillBtn = NSButton(title: "导出账单...", target: self, action: #selector(onExportCardBill))
-        exportBillBtn.bezelStyle = .rounded
-        exportBillBtn.controlSize = .small
-        exportBillBtn.font = NSFont.systemFont(ofSize: 11.5)
+        exportBillBtn = NSButton(title: "导出账单", target: self, action: #selector(onExportCardBill))
+        LiquidGlassStyle.applyGlassButton(exportBillBtn)
         exportBillBtn.autoresizingMask = [.minXMargin, .minYMargin]
         exportBillBtn.isHidden = true
         contentView.addSubview(exportBillBtn)
@@ -321,24 +318,52 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
         reloadData()
     }
 
+    public func handleHostResize() {
+        layoutSubviewsForCurrentBounds()
+    }
+
+    public func handleHostAppear() {
+        layoutSubviewsForCurrentBounds()
+        reloadData()
+    }
+
     public func windowDidResize(_ notification: Notification) {
         layoutSubviewsForCurrentBounds()
     }
 
     private func layoutSubviewsForCurrentBounds() {
-        guard let contentView = window?.contentView else { return }
+        guard let contentView = rootContentView else { return }
         let totalW = contentView.bounds.width
         let totalH = contentView.bounds.height
+        guard totalW > 100 && totalH > 100 else { return }
         let sidePad: CGFloat = 20
-        let contentW = max(780, totalW - sidePad * 2)
+        let contentW = max(680, totalW - sidePad * 2)
 
         topBarView?.frame = NSRect(x: 0, y: totalH - 54, width: totalW, height: 54)
-        refreshBtn?.frame = NSRect(x: totalW - sidePad - 90, y: 11, width: 90, height: 30)
-        libraryBtn?.frame = NSRect(x: (refreshBtn?.frame.minX ?? totalW - sidePad - 90) - 10 - 80, y: 11, width: 80, height: 30)
-        ehallBtn?.frame = NSRect(x: (libraryBtn?.frame.minX ?? 880) - 10 - 120, y: 11, width: 120, height: 30)
-        settingsBtn?.frame = NSRect(x: (ehallBtn?.frame.minX ?? 750) - 10 - 110, y: 11, width: 110, height: 30)
-        let segmentWidth = min(520, max(460, (settingsBtn?.frame.minX ?? 630) - sidePad - 10))
-        segmentedControl?.frame = NSRect(x: sidePad, y: 12, width: segmentWidth, height: 30)
+        let btnY: CGFloat = 13
+        let btnH: CGFloat = 28
+        let refreshW: CGFloat = 92
+        refreshBtn?.frame = NSRect(x: totalW - sidePad - refreshW, y: btnY, width: refreshW, height: btnH)
+        let rightAnchor = (refreshBtn?.frame.minX ?? (totalW - sidePad - refreshW)) - 10
+
+        ehallBtn?.isHidden = true
+        settingsBtn?.isHidden = (currentMode != 1 && currentMode != 2)
+
+        if currentMode == 3 {
+            segmentedControl?.isHidden = true
+            ehallDomainSegment?.isHidden = false
+            ehallDomainSegment?.frame = NSRect(x: sidePad, y: btnY, width: 270, height: btnH)
+            refreshBtn?.title = "刷新画像"
+        } else {
+            segmentedControl?.isHidden = false
+            ehallDomainSegment?.isHidden = true
+            segmentedControl?.frame = NSRect(x: sidePad, y: btnY, width: 270, height: btnH)
+            refreshBtn?.title = "立即刷新"
+            if currentMode == 1 || currentMode == 2 {
+                let w: CGFloat = 88
+                settingsBtn?.frame = NSRect(x: rightAnchor - w, y: btnY, width: w, height: btnH)
+            }
+        }
 
         let cardH: CGFloat = 72
         let gap: CGFloat = 13
@@ -359,28 +384,20 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
 
         let titleY = chartY - 26
         if currentMode == 3 {
-            ehallDomainSegment?.isHidden = false
             ehallSubSegment?.isHidden = false
             exportBillBtn?.isHidden = true
-            let domainW: CGFloat = 260
-            ehallDomainSegment?.frame = NSRect(x: sidePad, y: titleY - 5, width: domainW, height: 26)
 
             let subCount = ehallSubSegment?.segmentCount ?? 3
-            let subW: CGFloat = CGFloat(subCount) * 85
-            ehallSubSegment?.frame = NSRect(x: totalW - sidePad - subW, y: titleY - 5, width: subW, height: 26)
-
-            let labelX = sidePad + domainW + 15
-            let labelW = max(100, totalW - sidePad - subW - 10 - labelX)
-            tableTitleLabel?.frame = NSRect(x: labelX, y: titleY, width: labelW, height: 18)
+            let subW: CGFloat = CGFloat(subCount) * 82
+            ehallSubSegment?.frame = NSRect(x: totalW - sidePad - subW, y: titleY - 4, width: subW, height: 26)
+            tableTitleLabel?.frame = NSRect(x: sidePad, y: titleY, width: max(120, totalW - sidePad - subW - 12 - sidePad), height: 18)
         } else if currentMode == 2 {
-            ehallDomainSegment?.isHidden = true
             ehallSubSegment?.isHidden = true
             exportBillBtn?.isHidden = false
-            let btnW: CGFloat = 104
-            exportBillBtn?.frame = NSRect(x: totalW - sidePad - btnW, y: titleY - 4, width: btnW, height: 24)
+            let btnW: CGFloat = 88
+            exportBillBtn?.frame = NSRect(x: totalW - sidePad - btnW, y: titleY - 5, width: btnW, height: 28)
             tableTitleLabel?.frame = NSRect(x: sidePad, y: titleY, width: max(100, contentW - btnW - 10), height: 18)
         } else {
-            ehallDomainSegment?.isHidden = true
             ehallSubSegment?.isHidden = true
             exportBillBtn?.isHidden = true
             tableTitleLabel?.frame = NSRect(x: sidePad, y: titleY, width: contentW, height: 18)
@@ -419,13 +436,17 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
         reloadData()
     }
 
-    public func showWindow(mode: Int) {
+    public func prepareUsageMode() {
+        prepareMode(lastUsageMode)
+    }
+
+    public func prepareMode(_ mode: Int) {
         currentMode = max(0, min(3, mode))
-        if let seg = segmentedControl {
-            seg.selectedSegment = currentMode
+        if currentMode != 3 {
+            lastUsageMode = currentMode
+            segmentedControl?.selectedSegment = currentMode
         }
-        self.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        layoutSubviewsForCurrentBounds()
         reloadData()
 
         // 自动拉取最新数据，避免显示空值或 -- 元
@@ -448,12 +469,18 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
+    public func showWindow(mode: Int) {
+        CampusMainWindowController.shared.showHistoryStats(mode: mode)
+    }
+
     public override func showWindow(_ sender: Any?) {
-        showWindow(mode: currentMode)
+        CampusMainWindowController.shared.showHistoryStats(mode: currentMode)
     }
 
     @objc private func onSegmentChanged(_ sender: NSSegmentedControl) {
-        currentMode = sender.selectedSegment
+        currentMode = max(0, min(2, sender.selectedSegment))
+        lastUsageMode = currentMode
+        layoutSubviewsForCurrentBounds()
         reloadData()
         if currentMode == 1 && ElectricityService.shared.latestData == nil {
             ElectricityService.shared.fetchData { [weak self] _ in
@@ -463,20 +490,25 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
             CampusCardService.shared.fetchData { [weak self] _ in
                 self?.reloadData()
             }
-        } else if currentMode == 3 {
-            StudentPortraitEatService.shared.sync { [weak self] _ in self?.reloadData() }
         }
     }
 
     @objc private func onRefreshClicked() {
         if currentMode == 3 {
+            guard let tgc = SettingsManager.shared.casTgcCookie, !tgc.isEmpty else {
+                UnifiedLoginWebViewController.shared.showLoginWindow()
+                return
+            }
             refreshBtn?.title = "刷新中..."
             refreshBtn?.isEnabled = false
-            StudentPortraitEatService.shared.sync { [weak self] _ in
+            StudentPortraitEatService.shared.sync { [weak self] result in
                 DispatchQueue.main.async {
-                    self?.refreshBtn?.title = "立即刷新"
+                    self?.refreshBtn?.title = "刷新画像"
                     self?.refreshBtn?.isEnabled = true
                     self?.reloadData()
+                    if case .failure(let error) = result, (error as NSError).code == 401 {
+                        UnifiedLoginWebViewController.shared.showLoginWindow()
+                    }
                 }
             }
             return
@@ -500,7 +532,7 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
         ehallBtn?.isEnabled = false
         StudentPortraitEatService.shared.sync { [weak self] result in
             DispatchQueue.main.async {
-                self?.ehallBtn?.title = "EHALL授权 / 刷新"
+                self?.ehallBtn?.title = "EHALL 刷新"
                 self?.ehallBtn?.isEnabled = true
                 self?.reloadData()
                 if case .failure(let error) = result, (error as NSError).code == 401 {
@@ -516,7 +548,7 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
 
     @objc private func onExportCardBill() {
         CampusCardExportDialog.present(
-            from: self.window,
+            from: self.hostWindow,
             transactions: currentCardTransactions,
             cardData: CampusCardService.shared.latestData
         )
@@ -600,18 +632,17 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
             self.currentEhallData = StudentPortraitEatService.shared.latestData
 
             if self.currentMode == 0 {
-                self.settingsBtn?.title = "宿舍配置..."
-                self.tableTitleLabel?.stringValue = "校园网每日流量明细"
+                self.tableTitleLabel?.stringValue = "每日流量明细"
             } else if self.currentMode == 1 {
-                self.settingsBtn?.title = "宿舍配置..."
-                self.tableTitleLabel?.stringValue = "宿舍每日用电历史记录"
+                self.settingsBtn?.title = "宿舍配置"
+                self.tableTitleLabel?.stringValue = "每日用电记录"
             } else if self.currentMode == 2 {
-                self.settingsBtn?.title = "一卡通预算..."
+                self.settingsBtn?.title = "消费预算"
                 self.exportBillBtn?.isEnabled = !self.currentCardTransactions.isEmpty
                 if let card = CampusCardService.shared.latestData {
                     let breakdown = card.expenseStructureBreakdown()
                     self.tableTitleLabel?.stringValue = String(
-                        format: "校园一卡通历史归档 (%d笔 · 早 ¥%.0f / 午 ¥%.0f / 晚 ¥%.0f / 其他 ¥%.0f)",
+                        format: "交易流水 (%d笔 · 早 ¥%.0f / 午 ¥%.0f / 晚 ¥%.0f / 其他 ¥%.0f)",
                         self.currentCardTransactions.count,
                         breakdown.breakfastRMB,
                         breakdown.lunchRMB,
@@ -619,7 +650,7 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
                         breakdown.otherRMB
                     )
                 } else {
-                    self.tableTitleLabel?.stringValue = "校园一卡通历史交易流水 (已归档 \(self.currentCardTransactions.count) 笔)"
+                    self.tableTitleLabel?.stringValue = "交易流水 (\(self.currentCardTransactions.count) 笔)"
                 }
             } else {
                 self.settingsBtn?.title = "宿舍配置..."
@@ -2017,13 +2048,13 @@ public class CampusQuotaCardView: NSView {
         if !isCompactMenuMode {
             let headerStr: String
             if mode == 0 {
-                headerStr = "套餐限额  ·  访问校内资源免费；校外资源日限 30GB、月限 400GB（每月前 200GB 免费，超出 0.5元/GB）；最多 3 个终端同时在线"
+                headerStr = "套餐限额"
             } else if mode == 1 {
-                headerStr = "宿舍用电限额与续航预估  ·  基于近期日均用电量动态测算剩余电费可用比例"
+                headerStr = "电量续航"
             } else {
                 let bStr = String(format: "%.0f", SettingsManager.shared.campusCardDailyBudget)
                 let tStr = String(format: "%.0f", SettingsManager.shared.campusCardLowWarningThreshold)
-                headerStr = "校园一卡通充裕度与消费预算  ·  单日参考基准 \(bStr) 元 · 低于预警阈值 (\(tStr)元) 自动提醒充值（点击右上角「一卡通预算...」可自定义）"
+                headerStr = "消费预算（日均 \(bStr) 元 · 预警 \(tStr) 元）"
             }
             let headerAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
