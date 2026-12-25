@@ -4,7 +4,12 @@ set -e
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 cd "$DIR"
 
-echo "🔨 开始构建 HFUTCampusNet (通用架构 Universal arm64 + x86_64)..."
+BUILD_ARCH="${BUILD_ARCH:-universal}"
+if [ "$BUILD_ARCH" = "arm64" ]; then
+    echo "🔨 开始构建 HFUTCampusNet (预览包仅 Apple Silicon arm64)..."
+else
+    echo "🔨 开始构建 HFUTCampusNet (通用架构 Universal arm64 + x86_64)..."
+fi
 
 APP_NAME="HFUTCampusNet"
 BUNDLE_DIR="$DIR/${APP_NAME}.app"
@@ -41,6 +46,8 @@ SOURCES=(
     "HFUTCampusNet/AcademicAndCardModels.swift"
     "HFUTCampusNet/CampusCardBillExporter.swift"
     "HFUTCampusNet/CampusCardExportDialog.swift"
+    "HFUTCampusNet/CampusDataExporter.swift"
+    "HFUTCampusNet/CampusServiceDiagnostics.swift"
     "HFUTCampusNet/LibraryBorrowModels.swift"
     "HFUTCampusNet/LibrarySearchService.swift"
     "HFUTCampusNet/CampusCalendarService.swift"
@@ -76,19 +83,38 @@ SOURCES=(
     "HFUTCampusNet/HFUTCASLoginCoordinator.swift"
     "HFUTCampusNet/CampusAIHistoryPopoverViewController.swift"
     "HFUTCampusNet/CampusAIAssistantWindowController.swift"
+    "HFUTCampusNet/LiquidGlassTheme.swift"
+    "HFUTCampusNet/LiquidGlassSwiftUI.swift"
+    "HFUTCampusNet/CampusAppStore.swift"
+    "HFUTCampusNet/CampusDashboardViewController.swift"
+    "HFUTCampusNet/CampusUsageStatsView.swift"
+    "HFUTCampusNet/CampusStudentPortraitView.swift"
+    "HFUTCampusNet/CampusCourseScheduleView.swift"
+    "HFUTCampusNet/CampusAcademicView.swift"
+    "HFUTCampusNet/CampusEmptyClassroomView.swift"
+    "HFUTCampusNet/CampusLibraryView.swift"
+    "HFUTCampusNet/CampusAIAssistantView.swift"
+    "HFUTCampusNet/CampusSettingsView.swift"
+    "HFUTCampusNet/CampusOnboardingView.swift"
+    "HFUTCampusNet/CampusMainWindowController.swift"
     "HFUTCampusNet/MenubarController.swift"
     "HFUTCampusNet/main.swift"
 )
 
-echo "📦 正在编译 Apple Silicon (arm64) 架构..."
-swiftc -target arm64-apple-macosx12.0 -module-cache-path "$CACHE_DIR" -O "${SOURCES[@]}" -o "$MACOS_DIR/${APP_NAME}_arm64"
+if [ "$BUILD_ARCH" = "arm64" ]; then
+    echo "📦 正在编译 Apple Silicon (arm64) 架构..."
+    swiftc -target arm64-apple-macosx12.0 -module-cache-path "$CACHE_DIR" -O "${SOURCES[@]}" -o "$MACOS_DIR/$APP_NAME"
+else
+    echo "📦 正在编译 Apple Silicon (arm64) 架构..."
+    swiftc -target arm64-apple-macosx12.0 -module-cache-path "$CACHE_DIR" -O "${SOURCES[@]}" -o "$MACOS_DIR/${APP_NAME}_arm64"
 
-echo "📦 正在编译 Intel (x86_64) 架构..."
-swiftc -target x86_64-apple-macosx12.0 -module-cache-path "$CACHE_DIR" -O "${SOURCES[@]}" -o "$MACOS_DIR/${APP_NAME}_x86_64"
+    echo "📦 正在编译 Intel (x86_64) 架构..."
+    swiftc -target x86_64-apple-macosx12.0 -module-cache-path "$CACHE_DIR" -O "${SOURCES[@]}" -o "$MACOS_DIR/${APP_NAME}_x86_64"
 
-echo "🔀 正在合成 Universal 通用二进制..."
-lipo -create "$MACOS_DIR/${APP_NAME}_arm64" "$MACOS_DIR/${APP_NAME}_x86_64" -output "$MACOS_DIR/$APP_NAME"
-rm -f "$MACOS_DIR/${APP_NAME}_arm64" "$MACOS_DIR/${APP_NAME}_x86_64"
+    echo "🔀 正在合成 Universal 通用二进制..."
+    lipo -create "$MACOS_DIR/${APP_NAME}_arm64" "$MACOS_DIR/${APP_NAME}_x86_64" -output "$MACOS_DIR/$APP_NAME"
+    rm -f "$MACOS_DIR/${APP_NAME}_arm64" "$MACOS_DIR/${APP_NAME}_x86_64"
+fi
 
 echo "📝 正在生成 Info.plist 与复制应用图标..."
 if [ -f "$DIR/HFUTCampusNet/AppIcon.icns" ]; then
@@ -172,7 +198,11 @@ elif [ "${SKIP_APP_INSTALL:-0}" == "1" ]; then
     echo "⏭️  已设置 SKIP_APP_INSTALL=1，跳过 /Applications 覆盖安装。"
 fi
 
-echo "✅ 构建成功！生成通用架构应用："
+if [ "$BUILD_ARCH" = "arm64" ]; then
+    echo "✅ 构建成功！生成 arm64 预览包："
+else
+    echo "✅ 构建成功！生成通用架构应用："
+fi
 echo "   👉 $BUNDLE_DIR"
 echo "   👉 /Applications/${APP_NAME}.app"
 echo "   👉 $DIR/HFUTCampusNet-macOS.zip"
