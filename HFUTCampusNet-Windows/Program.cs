@@ -48,7 +48,7 @@ public static class Program
             // Startup handler
             app.Startup += (_, _) =>
             {
-                OnApplicationStartup();
+                OnApplicationStartup(args);
             };
 
             // Exit handler
@@ -75,8 +75,12 @@ public static class Program
         }
     }
 
-    private static void OnApplicationStartup()
+    private static void OnApplicationStartup(string[] args)
     {
+        // 0. Start power source monitoring & evaluate speed monitor state
+        PowerSaver.StartMonitoringPowerSource();
+        NetworkSpeedMonitor.Shared.EvaluateState();
+
         // A. Initialize System Tray Controller (NotifyIcon, menus, alerts)
         TrayMenuController.Shared.Initialize();
 
@@ -108,7 +112,40 @@ public static class Program
             CourseScheduleService.Shared.TryBackgroundLogin();
         }
 
-        // G. Check updates in background if enabled
+        // F2. Prime unified app store snapshot
+        CampusAppStore.Shared.SyncAllSnapshots();
+
+        // G. Handle 3.0.0 startup flags & first-launch onboarding
+        bool hasOnboardingArg = args != null && Array.Exists(args, a => string.Equals(a, "--show-onboarding", StringComparison.OrdinalIgnoreCase));
+        if (args != null && Array.Exists(args, a => string.Equals(a, "--show-main", StringComparison.OrdinalIgnoreCase)))
+        {
+            Task.Delay(400).ContinueWith(_ => AppEvents.InvokeOnUI(() =>
+                CampusMainWindow.Shared.ShowSection(CampusMainSection.Dashboard)));
+        }
+        if (args != null && Array.Exists(args, a => string.Equals(a, "--show-settings", StringComparison.OrdinalIgnoreCase)))
+        {
+            Task.Delay(500).ContinueWith(_ => AppEvents.InvokeOnUI(() =>
+                CampusMainWindow.Shared.ShowSettings()));
+        }
+        if (hasOnboardingArg)
+        {
+            Task.Delay(400).ContinueWith(_ => AppEvents.InvokeOnUI(() =>
+                CampusOnboardingWindow.ShowOnboarding(OnboardingStep.Welcome,
+                    () => CampusMainWindow.Shared.ShowSection(CampusMainSection.Dashboard))));
+        }
+        else if (SettingsManager.Shared.IsFirstLaunchNeedingOnboarding)
+        {
+            Task.Delay(800).ContinueWith(_ => AppEvents.InvokeOnUI(() =>
+                CampusOnboardingWindow.ShowOnboarding(OnboardingStep.Welcome,
+                    () => CampusMainWindow.Shared.ShowSection(CampusMainSection.Dashboard))));
+        }
+        else if (!SettingsManager.Shared.HasCompletedOnboarding)
+        {
+            SettingsManager.Shared.HasCompletedOnboarding = true;
+            SettingsManager.Shared.Save();
+        }
+
+        // H. Check updates in background if enabled
         if (SettingsManager.Shared.AutoCheckUpdate)
         {
             UpdateChecker.Shared.CheckForUpdates(manual: false, (release, _) =>
@@ -119,7 +156,7 @@ public static class Program
                     {
                         TrayMenuController.Shared.ShowNotification(
                             "发现新版本",
-                            $"合工大校园助手 v{release.Version} 已发布，点击托盘菜单可查看更新内容。");
+                            $"合工大校园助手 v{release.Version} 已发布，打开主控制台偏好设置可查看更新内容。");
                     });
                 }
             });
@@ -132,7 +169,10 @@ public static class Program
         {
             SettingsManager.Shared.Save();
             TrayMenuController.Shared.Dispose();
+            CampusMainWindow.Shared.AllowRealClose();
+            CampusMainWindow.Shared.Close();
             DesktopWidgetWindow.Shared.Close();
+            NetworkSpeedMonitor.Shared.Stop();
             CampusNetworkClient.Shared.StopMonitoring();
             AcademicService.Shared.StopMonitoring();
             EmptyClassroomService.Shared.StopMonitoring();

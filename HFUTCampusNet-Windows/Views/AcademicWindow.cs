@@ -383,6 +383,12 @@ public sealed class AcademicWindow : Window
 
     public void ShowWindow(int mode = 0)
     {
+        CampusMainWindow.Shared.ShowAcademic(mode);
+        return;
+    }
+
+    private void LegacyShowWindow(int mode = 0)
+    {
         _currentMode = Math.Clamp(mode, 0, 3);
         if (_currentMode == 0)
         {

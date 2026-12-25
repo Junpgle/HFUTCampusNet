@@ -279,7 +279,6 @@ public sealed class TrayMenuController : IDisposable
 
     private WinForms.NotifyIcon? _notifyIcon;
     private ContextMenu? _contextMenu;
-    private CampusQuotaCardControl? _quotaCardControl;
     private readonly LowLevelMouseProc _outsideClickHookProc;
     private ContextMenu? _outsideClickMonitoredMenu;
     private readonly HashSet<IntPtr> _outsideClickPopupWindows = new();
@@ -289,6 +288,8 @@ public sealed class TrayMenuController : IDisposable
     private readonly DispatcherTimer _carouselTimer;
     private int _carouselSlotIndex;
     private bool _disposed;
+    private string _currentDownloadSpeed = "0 B/s";
+    private string _currentUploadSpeed = "0 B/s";
 
     // Alert state flags (matching MenubarController.swift)
     private bool _hasShownDaily25GWarning;
@@ -334,7 +335,7 @@ public sealed class TrayMenuController : IDisposable
         {
             Application.Current?.Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
             {
-                HistoryStatsWindow.Shared.ShowWindow(0);
+                CampusMainWindow.Shared.ShowSection(CampusMainSection.Dashboard);
             }));
         };
 
@@ -345,10 +346,33 @@ public sealed class TrayMenuController : IDisposable
         AppEvents.CourseScheduleUpdated += () => AppEvents.InvokeOnUI(OnDataUpdated);
         AppEvents.AcademicDataUpdated += () => AppEvents.InvokeOnUI(OnDataUpdated);
         AppEvents.EmptyClassroomUpdated += () => AppEvents.InvokeOnUI(OnDataUpdated);
-        AppEvents.SpeedUpdated += (_, _, _) => AppEvents.InvokeOnUI(UpdateTrayTooltip);
+        AppEvents.SpeedUpdated += (down, up, _) => AppEvents.InvokeOnUI(() =>
+        {
+            _currentDownloadSpeed = down;
+            _currentUploadSpeed = up;
+            UpdateTrayTooltip();
+        });
+        AppEvents.PowerModeConfigChanged += () => AppEvents.InvokeOnUI(ApplyDisplaySettingsChanged);
+        AppEvents.PowerSourceChanged += () => AppEvents.InvokeOnUI(ApplyDisplaySettingsChanged);
         AppEvents.UpdateCheckFinished += () => AppEvents.InvokeOnUI(UpdateTrayTooltip);
 
-        _carouselTimer.Start();
+        ApplyDisplaySettingsChanged();
+    }
+
+    public void ApplyDisplaySettingsChanged()
+    {
+        if (SettingsManager.Shared.ShouldHideSpeedNow
+            || SettingsManager.Shared.ShouldPauseCarouselNow
+            || SettingsManager.Shared.MenubarStyle != 0)
+        {
+            _carouselTimer.Stop();
+        }
+        else if (!_carouselTimer.IsEnabled)
+        {
+            _carouselTimer.Start();
+        }
+
+        NetworkSpeedMonitor.Shared.EvaluateState();
         UpdateTrayTooltip();
     }
 
@@ -727,6 +751,7 @@ public sealed class TrayMenuController : IDisposable
             BorderBrush = ThemeManager.Shared.CardBorderBrush,
             BorderThickness = new Thickness(1),
             Padding = new Thickness(4, 6, 4, 6),
+            MinWidth = 260,
             HasDropShadow = true,
             StaysOpen = false
         };
@@ -739,105 +764,90 @@ public sealed class TrayMenuController : IDisposable
         ApplyThemeToContextMenu(menu);
 
         var net = CampusNetworkClient.Shared.LatestData;
-        double todayUsedMB = SafeGetTodayUsedMB();
-        double monthUsedMB = ParseFlowToMB(net?.UsedFlow);
-        if (monthUsedMB <= 0)
+        bool online = net?.IsLoggedIn == true;
+        string statusPrefix = online ? "已在线" : "未认证";
+        bool speedSleeping = SettingsManager.Shared.ShouldHideSpeedNow || !NetworkSpeedMonitor.Shared.IsStarted;
+        string statusLine = speedSleeping
+            ? $"{(online ? "🟢" : "🟠")}  {statusPrefix}  ·  🔋 省电模式 (网速休眠)"
+            : $"{(online ? "🟢" : "🟠")}  {statusPrefix}  ·  ↓ {_currentDownloadSpeed}   ↑ {_currentUploadSpeed}";
+
+        // 1. 顶部实时状态（单行：在线状态 + 网速 / 省电休眠）
+        menu.Items.Add(CreateInfoMenuItem(statusLine));
+        menu.Items.Add(CreateSeparator());
+
+        // 2. 主控制台直达
+        var openMainItem = CreateStyledMenuItem("打开主控制台...", "Ctrl+0");
+        openMainItem.Click += (_, _) => CampusMainWindow.Shared.ShowSection(CampusMainSection.Dashboard);
+        menu.Items.Add(openMainItem);
+        menu.Items.Add(CreateSeparator());
+
+        // 3. 三行紧凑速览（零子菜单，点击直达主控制台对应模块）
+        double monthUsedMB = Math.Max(ParseFlowToMB(net?.UsedFlow), SafeGetMonthUsedMB());
+        string flowText = monthUsedMB > 0 ? FormatTrafficMB(monthUsedMB) : (net?.UsedFlow ?? "--");
+        string balText = !string.IsNullOrWhiteSpace(net?.Balance) && net!.Balance != "--" ? net.Balance : "--";
+        var netItem = CreateStyledMenuItem($"校园网：{flowText} · 余额 {balText}", null);
+        netItem.Click += (_, _) => CampusMainWindow.Shared.ShowHistoryStats(0);
+        menu.Items.Add(netItem);
+
+        var elec = ElectricityService.Shared.LatestData;
+        string elecPart;
+        if (!SettingsManager.Shared.IsDormConfigured)
+            elecPart = "电费 未配置";
+        else if (elec != null && elec.IsSuccess)
+            elecPart = $"电费 {elec.DisplayBalance}";
+        else if (CampusHistoryManager.Shared.LatestElectricityRecord is ElectricityDailyRecord lastElec)
+            elecPart = $"电费 {lastElec.BalanceRMB:F2} 元";
+        else
+            elecPart = "电费 --";
+
+        var card = CampusCardService.Shared.LatestData;
+        string cardPart = card != null && card.IsSuccess ? $"一卡通 {card.DisplayBalance}" : "一卡通 --";
+        var financeItem = CreateStyledMenuItem($"{elecPart} · {cardPart}", null);
+        financeItem.Click += (_, _) => CampusMainWindow.Shared.ShowHistoryStats(1);
+        menu.Items.Add(financeItem);
+
+        string coursePart;
+        if (!SettingsManager.Shared.CourseTableEnabled)
         {
-            monthUsedMB = SafeGetMonthUsedMB();
+            coursePart = "课表未启用";
         }
-
-        // 1. Top Quota Card Item
-        _quotaCardControl = new CampusQuotaCardControl(compact: true);
-        _quotaCardControl.UpdateQuota(todayUsedMB, monthUsedMB, net?.Balance);
-        _quotaCardControl.Cursor = Cursors.Hand;
-        _quotaCardControl.MouseLeftButtonUp += (_, _) =>
+        else if (CourseScheduleService.Shared.CurrentSchedule is CourseScheduleData sched && sched.Lessons.Count > 0)
         {
-            menu.IsOpen = false;
-            HistoryStatsWindow.Shared.ShowWindow(0);
-        };
-
-        var quotaMenuItem = new MenuItem
-        {
-            Header = _quotaCardControl,
-            StaysOpenOnClick = false,
-            Padding = new Thickness(0)
-        };
-        quotaMenuItem.Click += (_, _) => HistoryStatsWindow.Shared.ShowWindow(0);
-        menu.Items.Add(quotaMenuItem);
-        menu.Items.Add(CreateSeparator());
-
-        // 2. 校园网 Submenu
-        menu.Items.Add(BuildCampusNetworkMenuItem(net, todayUsedMB, monthUsedMB));
-
-        // 3. 宿舍电费 Item
-        menu.Items.Add(BuildElectricityMenuItem());
-
-        // 4. 校园一卡通 Submenu
-        menu.Items.Add(BuildCampusCardMenuItem());
-
-        menu.Items.Add(CreateSeparator());
-
-        // 5. 今日课程 Submenu
-        if (SettingsManager.Shared.CourseTableEnabled)
-        {
-            menu.Items.Add(BuildCourseMenuItem());
+            if (sched.CurrentLesson() is CourseLesson cur)
+                coursePart = $"正在上课：{cur.CourseName}";
+            else
+            {
+                int count = sched.TodayLessons().Count;
+                coursePart = count > 0 ? $"今日 {count} 节课" : "今日无课";
+            }
         }
-
-        // 6. 考试与成绩 Submenu
-        menu.Items.Add(BuildAcademicMenuItem());
-
-        // 7. 自习教室 Submenu
-        menu.Items.Add(BuildEmptyClassroomMenuItem());
-
-        // 7.5. 图书馆与借阅 Submenu
-        menu.Items.Add(BuildLibraryMenuItem());
-
+        else
+        {
+            coursePart = "课表待同步";
+        }
+        string studyPart = SettingsManager.Shared.CurrentStudyRoom is StudyRoomSelectionRecord roomRec
+            ? $" · 自习 {roomRec.RoomName}"
+            : string.Empty;
+        var courseItem = CreateStyledMenuItem($"{coursePart}{studyPart}", null);
+        courseItem.Click += (_, _) => CampusMainWindow.Shared.ShowCourseSchedule();
+        menu.Items.Add(courseItem);
         menu.Items.Add(CreateSeparator());
 
-        // 8. 用量统计与历史分析...
-        var historyItem = CreateStyledMenuItem("📊 用量统计与历史分析...", "Ctrl+H");
-        historyItem.Click += (_, _) => HistoryStatsWindow.Shared.ShowWindow(0);
-        menu.Items.Add(historyItem);
-
-        // 9. 统一身份认证同步...
-        var ssoItem = CreateStyledMenuItem("🔐 统一身份认证同步...", null);
-        ssoItem.Click += (_, _) => UnifiedLoginWebWindow.Shared.ShowWindow();
-        menu.Items.Add(ssoItem);
-
-        // 10. 立即刷新数据
-        var refreshItem = CreateStyledMenuItem("🔄 立即刷新数据", "Ctrl+R");
+        // 4. 核心操作与退出（全部配置集中于主控制台「偏好设置」）
+        var refreshItem = CreateStyledMenuItem("立即刷新数据", "Ctrl+R");
         refreshItem.Click += (_, _) => RefreshAllDataNow();
         menu.Items.Add(refreshItem);
 
-        // 11. 显示与刷新选项 Submenu
-        menu.Items.Add(BuildDisplayAndRefreshSubmenu());
-
-        // 12. 偏好设置...
-        var settingsItem = CreateStyledMenuItem("⚙️ 偏好设置...", "Ctrl+,");
-        settingsItem.Click += (_, _) => SettingsWindow.Shared.ShowWindow();
+        var settingsItem = CreateStyledMenuItem("偏好设置...", "Ctrl+,");
+        settingsItem.Click += (_, _) => CampusMainWindow.Shared.ShowSettings();
         menu.Items.Add(settingsItem);
-
-        // 13. 检查软件更新...
-        var updateInfo = UpdateChecker.Shared.AvailableUpdate;
-        string updateTitle = updateInfo != null
-            ? $"⬆️ 发现新版本 ({updateInfo.Version})..."
-            : $"✨ 检查软件更新 (当前 v{UpdateChecker.Shared.CurrentVersion})...";
-        var updateItem = CreateStyledMenuItem(updateTitle, null);
-        updateItem.Click += (_, _) => CheckSoftwareUpdateManually();
-        menu.Items.Add(updateItem);
-
-        // 13.5 关于与开源鸣谢
-        var aboutItem = CreateStyledMenuItem("ℹ️ 关于 HFUTCampusNet...", null);
-        aboutItem.Click += (_, _) => ShowAboutDialog();
-        menu.Items.Add(aboutItem);
-
         menu.Items.Add(CreateSeparator());
 
-        // 14. 退出校园网监测
-        var quitItem = CreateStyledMenuItem("⏻ 退出校园网监测", "Ctrl+Q");
+        var quitItem = CreateStyledMenuItem("退出 HFUTCampusNet", "Ctrl+Q");
         quitItem.Foreground = ThemeManager.Shared.Danger;
         quitItem.Click += (_, _) =>
         {
+            CampusMainWindow.Shared.AllowRealClose();
             Dispose();
             Application.Current?.Shutdown();
         };
@@ -855,8 +865,6 @@ public sealed class TrayMenuController : IDisposable
                 continue;
             }
 
-            // The themed menu template hosts submenus in separate Popup windows.
-            // Reset their bound state when the parent context menu closes so none are left behind.
             if (menuItem.IsSubmenuOpen)
             {
                 menuItem.IsSubmenuOpen = false;
@@ -866,757 +874,9 @@ public sealed class TrayMenuController : IDisposable
         }
     }
 
-    private MenuItem BuildCampusNetworkMenuItem(CampusNetworkData? net, double todayUsedMB, double monthUsedMB)
-    {
-        string monthStr = monthUsedMB > 0 ? FormatTrafficMB(monthUsedMB) : (net?.UsedFlow ?? "--");
-        string balStr = !string.IsNullOrWhiteSpace(net?.Balance) && net!.Balance != "--" ? $"¥{net.Balance}" : "--";
-        string headerText = $"🌐 校园网：{monthStr}  |  余额 {balStr}";
-
-        var rootItem = CreateStyledMenuItem(headerText, null);
-
-        // Detailed items inside submenu
-        string statusDesc = net?.Status switch
-        {
-            NetworkStatus.Success => "在线 · 数据正常",
-            NetworkStatus.Loading => "正在同步...",
-            NetworkStatus.NeedLogin => "会话已过期 (需认证)",
-            NetworkStatus.Failed => $"异常 ({net.ErrorMessage ?? "连接失败"})",
-            _ => "待机中"
-        };
-        rootItem.Items.Add(CreateInfoMenuItem($"状态：{statusDesc}"));
-        rootItem.Items.Add(CreateInfoMenuItem($"今日已用：{todayUsedMB / 1024.0:F2} GB / 30.00 GB (免费额度)"));
-        rootItem.Items.Add(CreateInfoMenuItem($"本月累计：{monthStr}"));
-        rootItem.Items.Add(CreateInfoMenuItem($"账户余额：{balStr}"));
-
-        if (net?.LastUpdated != null)
-        {
-            rootItem.Items.Add(CreateInfoMenuItem($"更新时间：{net.LastUpdated.Value:HH:mm:ss}"));
-        }
-        if (CampusNetworkClient.Shared.LastAutoReconnectAt is DateTime reconnectedAt)
-        {
-            rootItem.Items.Add(CreateInfoMenuItem($"上次自动重连：{reconnectedAt:MM-dd HH:mm:ss}"));
-        }
-
-        rootItem.Items.Add(CreateSeparator());
-
-        // Portal quick actions
-        var portalLoginItem = CreateStyledMenuItem("⚡ 一键认证校园网 (Portal 登录)", null);
-        portalLoginItem.Click += (_, _) =>
-        {
-            CampusNetworkClient.Shared.ClearManualLogout();
-            PortalAuthService.Shared.Login(null, null, (ok, msg) =>
-            {
-                ShowNotification(ok ? "校园网认证成功" : "校园网认证提示", msg,
-                    ok ? WinForms.ToolTipIcon.Info : WinForms.ToolTipIcon.Warning);
-                CampusNetworkClient.Shared.FetchData();
-            });
-        };
-        rootItem.Items.Add(portalLoginItem);
-
-        var portalLogoutItem = CreateStyledMenuItem("🔌 断开当前设备校园网 (Portal 注销)", null);
-        portalLogoutItem.Click += (_, _) =>
-        {
-            CampusNetworkClient.Shared.MarkManualLogout();
-            PortalAuthService.Shared.Logout((ok, msg) =>
-            {
-                ShowNotification(ok ? "校园网已注销" : "注销提示", msg,
-                    ok ? WinForms.ToolTipIcon.Info : WinForms.ToolTipIcon.Warning);
-                CampusNetworkClient.Shared.FetchData();
-            });
-        };
-        rootItem.Items.Add(portalLogoutItem);
-
-        var webSelfServiceItem = CreateStyledMenuItem("🌐 自助服务网页登录...", null);
-        webSelfServiceItem.Click += (_, _) => LoginWebWindow.Shared.ShowWindow();
-        rootItem.Items.Add(webSelfServiceItem);
-
-        rootItem.Items.Add(CreateSeparator());
-
-        // Online Devices list & kick
-        var devices = net?.OnlineDevices ?? new List<OnlineDevice>();
-        var devicesHeader = CreateInfoMenuItem($"在线终端设备 ({devices.Count} 台)");
-        rootItem.Items.Add(devicesHeader);
-
-        if (devices.Count == 0)
-        {
-            var refreshDevicesItem = CreateStyledMenuItem("🔍 刷新在线终端列表", null);
-            refreshDevicesItem.Click += (_, _) => CampusNetworkClient.Shared.FetchOnlineDevices();
-            rootItem.Items.Add(refreshDevicesItem);
-        }
-        else
-        {
-            foreach (var dev in devices)
-            {
-                string devTitle = $"💻 {dev.DisplayType} · {dev.Ip}" +
-                                  (string.IsNullOrWhiteSpace(dev.UsedFlow) ? "" : $" ({dev.UsedFlow})") +
-                                  "  [点击强制下线]";
-                var devItem = CreateStyledMenuItem(devTitle, null);
-                string sessionId = dev.SessionId;
-                string ip = dev.Ip;
-                devItem.Click += (_, _) =>
-                {
-                    if (string.IsNullOrWhiteSpace(sessionId)) return;
-                    CampusNetworkClient.Shared.KickOnlineDevice(sessionId, (ok, msg) =>
-                    {
-                        ShowNotification(ok ? "终端已强制下线" : "下线操作失败", $"{ip}: {msg}",
-                            ok ? WinForms.ToolTipIcon.Info : WinForms.ToolTipIcon.Warning);
-                    });
-                };
-                rootItem.Items.Add(devItem);
-            }
-
-            var refreshDevicesItem = CreateStyledMenuItem("🔄 刷新在线设备列表", null);
-            refreshDevicesItem.Click += (_, _) => CampusNetworkClient.Shared.FetchOnlineDevices();
-            rootItem.Items.Add(refreshDevicesItem);
-        }
-
-        rootItem.Items.Add(CreateSeparator());
-        var openNetStatsItem = CreateStyledMenuItem("📈 打开校园网流量统计面板...", null);
-        openNetStatsItem.Click += (_, _) => HistoryStatsWindow.Shared.ShowWindow(0);
-        rootItem.Items.Add(openNetStatsItem);
-
-        return rootItem;
-    }
-
-    private MenuItem BuildElectricityMenuItem()
-    {
-        var elec = ElectricityService.Shared.LatestData;
-        string header;
-        if (!SettingsManager.Shared.IsDormConfigured)
-        {
-            header = "⚡ 宿舍电费：未配置寝室 (点击前往设置)";
-        }
-        else if (elec != null && elec.IsSuccess && elec.RemainingKWh.HasValue)
-        {
-            string roomName = !string.IsNullOrWhiteSpace(elec.RoomName)
-                ? elec.RoomName
-                : SettingsManager.Shared.DormRoomName;
-            header = $"⚡ 宿舍电费：{elec.RemainingKWh.Value:F1} 度" +
-                     (string.IsNullOrWhiteSpace(roomName) ? "" : $" ({roomName})");
-        }
-        else
-        {
-            header = $"⚡ 宿舍电费：{elec?.ErrorMessage ?? "点击查看详情"}";
-        }
-
-        var item = CreateStyledMenuItem(header, null);
-        item.Click += (_, _) =>
-        {
-            if (!SettingsManager.Shared.IsDormConfigured)
-            {
-                SettingsWindow.Shared.ShowWindow();
-            }
-            else
-            {
-                HistoryStatsWindow.Shared.ShowWindow(1);
-            }
-        };
-        return item;
-    }
-
-    private MenuItem BuildCampusCardMenuItem()
-    {
-        var card = CampusCardService.Shared.LatestData;
-        string header = card != null && card.IsSuccess
-            ? $"💳 校园一卡通：¥{card.BalanceYuan:F2}  (今日 ¥{card.TodaySpentYuan:F2})"
-            : "💳 校园一卡通：点击查看消费统计";
-
-        var rootItem = CreateStyledMenuItem(header, null);
-
-        if (card != null && card.IsSuccess)
-        {
-            double budget = SettingsManager.Shared.CampusCardDailyBudget;
-            rootItem.Items.Add(CreateInfoMenuItem($"卡内余额：¥{card.BalanceYuan:F2}   ({card.CardStatus})"));
-            rootItem.Items.Add(CreateInfoMenuItem($"今日消费：¥{card.TodaySpentYuan:F2}   (日预算 ¥{budget:F0})"));
-            rootItem.Items.Add(CreateInfoMenuItem($"本周消费：¥{card.WeekSpentYuan:F2}   |   本月消费：¥{card.MonthSpentYuan:F2}"));
-            rootItem.Items.Add(CreateSeparator());
-
-            rootItem.Items.Add(CreateInfoMenuItem("最近 6 笔流水记录："));
-            var recent = card.Transactions.Take(6).ToList();
-            if (recent.Count == 0)
-            {
-                rootItem.Items.Add(CreateInfoMenuItem("  暂无近期消费流水"));
-            }
-            else
-            {
-                foreach (var tx in recent)
-                {
-                    string sign = tx.IsExpense ? "-" : "+";
-                    string timePart = tx.Time.Length >= 16 ? tx.Time.Substring(5, 11) : tx.Time;
-                    string line = $"  {timePart}  {tx.Merchant}  {sign}¥{Math.Abs(tx.AmountYuan):F2}";
-                    var txItem = CreateStyledMenuItem(line, null);
-                    txItem.Click += (_, _) => HistoryStatsWindow.Shared.ShowWindow(2);
-                    rootItem.Items.Add(txItem);
-                }
-            }
-        }
-        else
-        {
-            rootItem.Items.Add(CreateInfoMenuItem(card?.ErrorMessage ?? "尚未同步一卡通数据，请先完成统一认证"));
-        }
-
-        rootItem.Items.Add(CreateSeparator());
-        var openCardStats = CreateStyledMenuItem("📊 查看完整一卡通消费分析...", null);
-        openCardStats.Click += (_, _) => HistoryStatsWindow.Shared.ShowWindow(2);
-        rootItem.Items.Add(openCardStats);
-
-        // 与 macOS 一致：账单导出除了统计窗口的「导出账单」按钮，托盘里也放一个直达入口，
-        // 否则要先切到一卡通标签页才看得到按钮，很容易以为没有这个功能
-        var exportBill = CreateStyledMenuItem("📤 导出账单 (CSV / JSON)...", null);
-        exportBill.Click += (_, _) => OnExportCardBillFromTray();
-        rootItem.Items.Add(exportBill);
-
-        var refreshCard = CreateStyledMenuItem("🔄 立即刷新一卡通数据", null);
-        refreshCard.Click += (_, _) => CampusCardService.Shared.FetchData();
-        rootItem.Items.Add(refreshCard);
-
-        return rootItem;
-    }
-
-    /// <summary>托盘直达账单导出：不需要先切到一卡通标签页。</summary>
-    private void OnExportCardBillFromTray()
-    {
-        var card = CampusCardService.Shared.LatestData;
-        var transactions = card?.Transactions;
-        if (transactions == null || transactions.Count == 0)
-        {
-            MessageBox.Show(
-                "暂无可导出的一卡通流水。请先点「立即刷新一卡通数据」拉取最新账单。",
-                "导出账单", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-
-        // 统计窗口没打开时不能拿它当 Owner（WPF 要求 Owner 必须是已显示的窗口）
-        var owner = HistoryStatsWindow.Shared.IsVisible ? HistoryStatsWindow.Shared : null;
-        new CampusCardExportDialog(owner, transactions, card).Show();
-    }
-
-    private MenuItem BuildCourseMenuItem()
-    {
-        var schedule = CourseScheduleService.Shared.CurrentSchedule;
-        DateTime now = CourseCalendarHelper.BeijingNow;
-        var milestone = schedule?.NextCourseMilestone(now);
-
-        string header;
-        if (schedule == null)
-        {
-            header = "📅 今日课程：未同步课表";
-        }
-        else if (milestone != null)
-        {
-            string stateTag = milestone.IsOngoing ? "进行中" : "下一节";
-            header = $"📅 今日课程：{stateTag}《{milestone.Course.Name}》 {milestone.Course.Room}";
-        }
-        else
-        {
-            header = "📅 今日课程：今日课程已全部结束";
-        }
-
-        var rootItem = CreateStyledMenuItem(header, null);
-
-        if (schedule != null)
-        {
-            int? cw = schedule.CurrentWeek(now);
-            string weekText = cw.HasValue ? $"第 {cw.Value} 教学周" : "非教学周/假期";
-            rootItem.Items.Add(CreateInfoMenuItem($"{schedule.SemesterName} · {weekText}"));
-            rootItem.Items.Add(CreateSeparator());
-
-            if (cw.HasValue)
-            {
-                int weekday = ((int)now.DayOfWeek == 0) ? 7 : (int)now.DayOfWeek;
-                var todayCourses = schedule.CoursesOn(cw.Value, weekday);
-                if (todayCourses.Count == 0)
-                {
-                    rootItem.Items.Add(CreateInfoMenuItem("🎉 今日全天无课"));
-                }
-                else
-                {
-                    foreach (var c in todayCourses)
-                    {
-                        string timeRange = $"{c.StartTimeText ?? "--"}-{c.EndTimeText ?? "--"}";
-                        string itemText = $"  第{c.StartUnit}-{c.EndUnit}节 ({timeRange})  {c.Name}  @{c.Room}";
-                        var cItem = CreateStyledMenuItem(itemText, null);
-                        cItem.Click += (_, _) => CourseScheduleWindow.Shared.ShowWindow();
-                        rootItem.Items.Add(cItem);
-                    }
-                }
-            }
-        }
-        else
-        {
-            rootItem.Items.Add(CreateInfoMenuItem("尚未同步教务系统课表"));
-        }
-
-        rootItem.Items.Add(CreateSeparator());
-        var openTableItem = CreateStyledMenuItem("🗓️ 打开完整周课表窗口...", null);
-        openTableItem.Click += (_, _) => CourseScheduleWindow.Shared.ShowWindow();
-        rootItem.Items.Add(openTableItem);
-
-        var syncCourseItem = CreateStyledMenuItem("🔄 立即同步教务课表", null);
-        syncCourseItem.Click += (_, _) =>
-        {
-            CourseScheduleService.Shared.TryBackgroundLogin(ok =>
-            {
-                if (!ok)
-                {
-                    AppEvents.InvokeOnUI(() => CourseLoginWebWindow.Shared.ShowWindow());
-                }
-            });
-        };
-        rootItem.Items.Add(syncCourseItem);
-
-        return rootItem;
-    }
-
-    private MenuItem BuildAcademicMenuItem()
-    {
-        var acad = AcademicService.Shared.LatestData;
-        int unread = AcademicService.Shared.UnreadGradeCount;
-        var nextExam = acad?.NextUpcomingExam();
-
-        string header;
-        if (unread > 0)
-        {
-            header = $"🎓 考试与成绩：🔴 {unread} 门新出分成绩！";
-        }
-        else if (nextExam != null)
-        {
-            int days = Math.Max(0, nextExam.DaysRemaining());
-            string dayStr = days == 0 ? "今天考试" : $"{days}天后";
-            header = $"🎓 考试与成绩：近期《{nextExam.CourseName}》({dayStr})";
-        }
-        else if (acad?.GpaSummary != null && !string.IsNullOrWhiteSpace(acad.GpaSummary.Gpa))
-        {
-            header = $"🎓 考试与成绩：GPA {acad.GpaSummary.Gpa}  |  排名 {acad.GpaSummary.MajorRank}";
-        }
-        else
-        {
-            header = "🎓 考试与成绩：点击查看考表与成绩单";
-        }
-
-        var rootItem = CreateStyledMenuItem(header, null);
-
-        // 校历里程碑与官方校历入口（对齐 macOS 端考试与成绩子菜单）
-        var milestone = SemesterMilestoneInfo.Calculate(schedule: CourseScheduleService.Shared.CurrentSchedule);
-        var milestoneItem = CreateStyledMenuItem(
-            $"📅 校历：第 {milestone.CurrentWeek}/{milestone.TotalWeeks} 周 ({milestone.ProgressPercentage:F0}%) · 距期末周约 {milestone.DaysUntilExamWeek} 天 · 距{milestone.VacationName} {milestone.DaysUntilVacation} 天",
-            null);
-        milestoneItem.Click += (_, _) => AcademicWindow.Shared.ShowWindow(1);
-        rootItem.Items.Add(milestoneItem);
-
-        var calendarItem = CreateStyledMenuItem($"🗓️ 打开{milestone.CampusName}官方校历...", null);
-        calendarItem.Click += (_, _) =>
-        {
-            try { Process.Start(new ProcessStartInfo(CampusCalendarService.CalendarURL()) { UseShellExecute = true }); } catch { }
-        };
-        rootItem.Items.Add(calendarItem);
-        rootItem.Items.Add(CreateSeparator());
-
-        if (acad != null)
-        {
-            if (acad.GpaSummary != null)
-            {
-                rootItem.Items.Add(CreateInfoMenuItem(
-                    $"平均绩点：{acad.GpaSummary.Gpa}   |   算术均分：{acad.GpaSummary.WeightedAvg}   |   专业排名：{acad.GpaSummary.MajorRank}"));
-                rootItem.Items.Add(CreateSeparator());
-            }
-
-            // Upcoming exams
-            var upcoming = acad.Exams.Where(e => !e.IsFinished()).OrderBy(e => e.ExamStartDate ?? DateTime.MaxValue).Take(4).ToList();
-            rootItem.Items.Add(CreateInfoMenuItem($"近期考试安排 ({upcoming.Count} 场)："));
-            if (upcoming.Count == 0)
-            {
-                rootItem.Items.Add(CreateInfoMenuItem("  暂无待考科目"));
-            }
-            else
-            {
-                foreach (var ex in upcoming)
-                {
-                    int d = Math.Max(0, ex.DaysRemaining());
-                    string tag = d == 0 ? "今天" : $"{d}天后";
-                    var exItem = CreateStyledMenuItem($"  [{tag}] {ex.CourseName} · {ex.DateTimeText} @{ex.Room}", null);
-                    exItem.Click += (_, _) => AcademicWindow.Shared.ShowWindow(0);
-                    rootItem.Items.Add(exItem);
-                }
-            }
-
-            rootItem.Items.Add(CreateSeparator());
-
-            // Latest grades
-            // 注意：不能直接用 acad.Grades，教务接口按学期升序返回，前 5 条会是最早的大一课程。
-            var unreadIds = SettingsManager.Shared.UnreadGradeIds;
-            var recentGrades = acad.GradesByRecency
-                .OrderByDescending(g => unreadIds.Contains(g.Id))
-                .Take(5)
-                .ToList();
-            rootItem.Items.Add(CreateInfoMenuItem(unreadIds.Count > 0
-                ? $"最新出分课程（{unreadIds.Count} 门未读）："
-                : "最新出分课程："));
-            if (recentGrades.Count == 0)
-            {
-                rootItem.Items.Add(CreateInfoMenuItem("  暂无成绩数据"));
-            }
-            else
-            {
-                bool hideScore = SettingsManager.Shared.HideScoreInNotification;
-                foreach (var g in recentGrades)
-                {
-                    string scoreText = hideScore ? "***" : $"{g.Score} (GPA {g.Gp})";
-                    var gItem = CreateStyledMenuItem($"  {g.CourseName}：{scoreText} · {g.TermShortTag}", null);
-                    gItem.ToolTip = $"{g.TermName} · {g.DetailText}";
-                    gItem.Click += (_, _) => AcademicWindow.Shared.ShowWindow(1);
-                    rootItem.Items.Add(gItem);
-                }
-            }
-        }
-        else
-        {
-            rootItem.Items.Add(CreateInfoMenuItem("尚未同步考表与成绩数据"));
-        }
-
-        rootItem.Items.Add(CreateSeparator());
-        var openExamItem = CreateStyledMenuItem("📝 打开考试安排面板...", null);
-        openExamItem.Click += (_, _) => AcademicWindow.Shared.ShowWindow(0);
-        rootItem.Items.Add(openExamItem);
-
-        var openGradeItem = CreateStyledMenuItem("🏆 打开成绩与绩点面板...", null);
-        openGradeItem.Click += (_, _) => AcademicWindow.Shared.ShowWindow(1);
-        rootItem.Items.Add(openGradeItem);
-
-        var syncAcadItem = CreateStyledMenuItem("🔄 立即同步考表与成绩", null);
-        syncAcadItem.Click += (_, _) => AcademicService.Shared.SyncAll(silent: false);
-        rootItem.Items.Add(syncAcadItem);
-
-        return rootItem;
-    }
-
-    private MenuItem BuildEmptyClassroomMenuItem()
-    {
-        var currentSelection = SettingsManager.Shared.CurrentStudyRoom;
-        var currentRoomItem = EmptyClassroomService.Shared.CurrentStudyRoomItem();
-        int nowMin = EmptyClassroomService.CurrentMinutesOfDay();
-
-        string header;
-        if (currentSelection != null && currentRoomItem != null)
-        {
-            var status = currentRoomItem.StudyStatus(nowMin);
-            header = $"🏫 自习教室：{currentSelection.RoomName} ({status.SubLabel})";
-        }
-        else if (currentSelection != null)
-        {
-            header = $"🏫 自习教室：{currentSelection.RoomName}";
-        }
-        else
-        {
-            header = "🏫 自习教室：点击查询空教室与推荐";
-        }
-
-        var rootItem = CreateStyledMenuItem(header, null);
-
-        // Current study room status & switch recommendations
-        if (currentSelection != null)
-        {
-            if (currentRoomItem != null)
-            {
-                var st = currentRoomItem.StudyStatus(nowMin);
-                rootItem.Items.Add(CreateInfoMenuItem($"当前登记：{currentSelection.BuildingName} · {currentSelection.RoomName} ({st.SubLabel})"));
-
-                if (st.ShouldRecommendSwitch && st.OccupiedPeriod != null)
-                {
-                    var switches = EmptyClassroomService.Shared.NearbySwitchRecommendations(
-                        currentRoomItem, st.OccupiedPeriod.StartUnit, nowMin, limit: 4);
-                    if (switches.Count > 0)
-                    {
-                        rootItem.Items.Add(CreateInfoMenuItem("⚠️ 即将有课，同楼层/同楼换教室推荐："));
-                        foreach (var rec in switches)
-                        {
-                            var recStatus = rec.StudyStatus(nowMin);
-                            var switchItem = CreateStyledMenuItem($"  👉 切换至 {rec.NameZh} ({recStatus.SubLabel})", null);
-                            switchItem.Click += (_, _) =>
-                            {
-                                EmptyClassroomService.Shared.SetCurrentStudyRoom(
-                                    rec,
-                                    EmptyClassroomService.Shared.InferCampus(rec),
-                                    currentSelection.BuildingCode,
-                                    currentSelection.BuildingName);
-                            };
-                            rootItem.Items.Add(switchItem);
-                        }
-                    }
-                }
-            }
-            else
-            {
-                rootItem.Items.Add(CreateInfoMenuItem($"当前登记：{currentSelection.RoomName}"));
-            }
-
-            var clearCurrentItem = CreateStyledMenuItem("✖ 取消当前登记自习室", null);
-            clearCurrentItem.Click += (_, _) => EmptyClassroomService.Shared.ClearCurrentStudyRoom();
-            rootItem.Items.Add(clearCurrentItem);
-            rootItem.Items.Add(CreateSeparator());
-        }
-
-        // Today all-day free rooms
-        var allDayRooms = EmptyClassroomService.Shared.RecommendedTodayAllDayFreeRooms(limit: 4);
-        if (allDayRooms.Count > 0)
-        {
-            rootItem.Items.Add(CreateInfoMenuItem("🌟 今日余下时段全空教室推荐："));
-            foreach (var r in allDayRooms)
-            {
-                string bName = !string.IsNullOrEmpty(r.BuildingName) ? r.BuildingName : "教学楼";
-                var rItem = CreateStyledMenuItem($"  {bName} · {r.NameZh} ({r.SeatsForSection ?? 0}座)", null);
-                rItem.Click += (_, _) =>
-                {
-                    EmptyClassroomService.Shared.SetCurrentStudyRoom(
-                        r,
-                        EmptyClassroomService.Shared.InferCampus(r),
-                        r.BuildingCode,
-                        bName);
-                };
-                rootItem.Items.Add(rItem);
-            }
-            rootItem.Items.Add(CreateSeparator());
-        }
-
-        // Tomorrow recommendation
-        var tomorrowPlan = EmptyClassroomService.Shared.BuildTomorrowRecommendation(limit: 3);
-        if (tomorrowPlan != null && tomorrowPlan.RecommendedRooms.Count > 0)
-        {
-            rootItem.Items.Add(CreateInfoMenuItem($"🌅 明日自习推荐 ({tomorrowPlan.Reason})："));
-            foreach (var r in tomorrowPlan.RecommendedRooms)
-            {
-                var rItem = CreateStyledMenuItem($"  [设为明日自习室] {r.NameZh} ({r.SeatsForSection ?? 0}座)", null);
-                rItem.Click += (_, _) =>
-                {
-                    EmptyClassroomService.Shared.SetNextDayStudyRoom(
-                        r,
-                        EmptyClassroomService.Shared.InferCampus(r),
-                        tomorrowPlan.TargetBuildingCode,
-                        tomorrowPlan.TargetBuildingName,
-                        tomorrowPlan.DateString);
-                };
-                rootItem.Items.Add(rItem);
-            }
-            rootItem.Items.Add(CreateSeparator());
-        }
-
-        var openRoomWindowItem = CreateStyledMenuItem("🔍 打开空教室查询与自习规划窗口...", null);
-        openRoomWindowItem.Click += (_, _) => EmptyClassroomWindow.Shared.ShowWindowAndSync(selectTomorrow: false);
-        rootItem.Items.Add(openRoomWindowItem);
-
-        var openTomorrowWindowItem = CreateStyledMenuItem("📅 规划明日自习教室...", null);
-        openTomorrowWindowItem.Click += (_, _) => EmptyClassroomWindow.Shared.ShowWindowAndSync(selectTomorrow: true);
-        rootItem.Items.Add(openTomorrowWindowItem);
-
-        return rootItem;
-    }
-
-    private MenuItem BuildDisplayAndRefreshSubmenu()
-    {
-        var rootItem = CreateStyledMenuItem("🖥️ 显示与刷新选项", null);
-
-        // Toggle Desktop Widget visibility
-        var showWidgetItem = CreateStyledMenuItem("显示桌面小组件", null);
-        showWidgetItem.IsCheckable = true;
-        showWidgetItem.IsChecked = SettingsManager.Shared.ShowDesktopWidget;
-        showWidgetItem.Click += (_, _) =>
-        {
-            bool next = !SettingsManager.Shared.ShowDesktopWidget;
-            DesktopWidgetWindow.Shared.SetWidgetVisible(next);
-        };
-        rootItem.Items.Add(showWidgetItem);
-
-        // Toggle Pin to Desktop (Win+D resident)
-        var pinWidgetItem = CreateStyledMenuItem("小组件嵌入桌面层 (不遮挡窗口，Win+D驻留)", null);
-        pinWidgetItem.IsCheckable = true;
-        pinWidgetItem.IsChecked = SettingsManager.Shared.WidgetPinToDesktop;
-        pinWidgetItem.Click += (_, _) =>
-        {
-            bool next = !SettingsManager.Shared.WidgetPinToDesktop;
-            DesktopWidgetWindow.Shared.UpdatePinLevel(next);
-        };
-        rootItem.Items.Add(pinWidgetItem);
-
-        rootItem.Items.Add(CreateSeparator());
-
-        // Refresh interval choices
-        rootItem.Items.Add(CreateInfoMenuItem("数据自动刷新间隔："));
-        double currentRefresh = SettingsManager.Shared.RefreshInterval;
-        (string label, double sec)[] intervals =
-        {
-            ("每 30 秒", 30),
-            ("每 1 分钟 (推荐)", 60),
-            ("每 3 分钟", 180),
-            ("每 5 分钟", 300),
-            ("每 10 分钟", 600)
-        };
-
-        foreach (var (label, sec) in intervals)
-        {
-            var intervalItem = CreateStyledMenuItem(label, null);
-            intervalItem.IsCheckable = true;
-            intervalItem.IsChecked = Math.Abs(currentRefresh - sec) < 1.0;
-            intervalItem.Click += (_, _) =>
-            {
-                SettingsManager.Shared.RefreshInterval = sec;
-                SettingsManager.Shared.Save();
-                CampusNetworkClient.Shared.UpdateInterval(sec);
-            };
-            rootItem.Items.Add(intervalItem);
-        }
-
-        return rootItem;
-    }
-
-    private MenuItem BuildLibraryMenuItem()
-    {
-        var mgr = LibraryBorrowManager.Shared;
-        var current = mgr.CurrentLoans;
-        var nearest = mgr.NearestDueBook;
-
-        string header;
-        if (current.Count > 0 && nearest != null)
-        {
-            var badge = nearest.StatusBadgeText;
-            header = $"📚 图书馆：借阅中 {current.Count} 册 ({badge})";
-        }
-        else if (current.Count > 0)
-        {
-            header = $"📚 图书馆：借阅中 {current.Count} 册";
-        }
-        else
-        {
-            header = "📚 图书馆与馆藏借阅中心...";
-        }
-
-        var rootItem = CreateStyledMenuItem(header, null);
-        rootItem.Click += (_, _) =>
-        {
-            LibraryWindow.Shared.Show();
-            LibraryWindow.Shared.Activate();
-        };
-
-        if (current.Count > 0)
-        {
-            rootItem.Items.Add(CreateInfoMenuItem($"当前在借图书 ({current.Count} 册)："));
-            foreach (var b in current.Take(5))
-            {
-                var bookItem = CreateStyledMenuItem($"  📖 《{b.Title}》 · {b.StatusBadgeText}", null);
-                bookItem.Click += (_, _) =>
-                {
-                    LibraryWindow.Shared.Show();
-                    LibraryWindow.Shared.Activate();
-                };
-                rootItem.Items.Add(bookItem);
-            }
-            if (current.Count > 5)
-            {
-                rootItem.Items.Add(CreateInfoMenuItem($"  ... 其余 {current.Count - 5} 册图书请在借阅面板查看"));
-            }
-            rootItem.Items.Add(CreateSeparator());
-        }
-
-        var openWinItem = CreateStyledMenuItem("🔍 打开图书馆与检索中心...", null);
-        openWinItem.Click += (_, _) =>
-        {
-            LibraryWindow.Shared.Show();
-            LibraryWindow.Shared.Activate();
-        };
-        rootItem.Items.Add(openWinItem);
-
-        var syncItem = CreateStyledMenuItem("🔄 立即同步借阅记录 (CAS SSO)", null);
-        syncItem.Click += async (_, _) =>
-        {
-            await LibraryBorrowManager.Shared.SyncWithRemoteAsync(forceSSO: true);
-        };
-        rootItem.Items.Add(syncItem);
-
-        var portalItem = CreateStyledMenuItem("🌐 访问图书馆官方网站 ↗", null);
-        portalItem.Click += (_, _) =>
-        {
-            try { Process.Start(new ProcessStartInfo("https://lib.hfut.edu.cn") { UseShellExecute = true }); } catch { }
-        };
-        rootItem.Items.Add(portalItem);
-
-        return rootItem;
-    }
-
     public void RefreshAllDataNow()
     {
-        CampusNetworkClient.Shared.FetchData();
-        CampusNetworkClient.Shared.FetchOnlineDevices();
-        ElectricityService.Shared.FetchData();
-        CampusCardService.Shared.FetchData();
-        if (SettingsManager.Shared.CourseTableEnabled)
-        {
-            CourseScheduleService.Shared.TryBackgroundLogin();
-        }
-        AcademicService.Shared.SyncAll(silent: true);
-        EmptyClassroomService.Shared.SyncTodayAndTomorrowStudyRooms(forceRefresh: true);
-        _ = LibraryBorrowManager.Shared.SyncWithRemoteAsync();
-        _ = StudentPortraitEatService.Shared.SyncAsync();
-    }
-
-    /// <summary>
-    /// 关于与开源鸣谢对话框（对齐 macOS 端 MenubarController.showAboutAction）
-    /// </summary>
-    private void ShowAboutDialog()
-    {
-        const string repoUrl = "https://github.com/Junpgle/HFUTCampusNet";
-        string text =
-            $"HFUT 校园网与生活助手\n" +
-            $"版本：v{UpdateChecker.Shared.CurrentVersion} (Windows x64)\n" +
-            $"专为合肥工业大学学子打造的桌面效率伴侣。\n\n" +
-            $"【特别鸣谢参考的开源项目】\n" +
-            $"• Chiu-xaH/HFUT-Schedule (聚在工大)\n" +
-            $"  提供教务、CAS 统一认证与慧新生活服务协议与业务设计的重要参考\n" +
-            $"• elonzh/hfut\n" +
-            $"  提供合工大教务系统 (EAMS) 接口封装与会话维持机制的重要参考\n" +
-            $"• drcom-generic 与校园网自动登录开源实现\n" +
-            $"  提供 Dr.COM 网关认证与掉线自动重连的重要思路\n\n" +
-            $"开源协议：MIT License\n" +
-            $"项目主页：{repoUrl}\n\n" +
-            $"是否打开项目主页？";
-
-        var res = MessageBox.Show(text, "关于 HFUTCampusNet", MessageBoxButton.YesNo, MessageBoxImage.Information);
-        if (res == MessageBoxResult.Yes)
-        {
-            try { Process.Start(new ProcessStartInfo(repoUrl) { UseShellExecute = true }); } catch { }
-        }
-    }
-
-    private void CheckSoftwareUpdateManually()
-    {
-        UpdateChecker.Shared.CheckForUpdates(manual: true, (release, err) =>
-        {
-            AppEvents.InvokeOnUI(() =>
-            {
-                if (release != null)
-                {
-                    var res = MessageBox.Show(
-                        $"发现新版本 {release.Version} (当前版本 v{UpdateChecker.Shared.CurrentVersion})\n\n更新内容：\n{release.Body}\n\n是否立即前往下载页面？",
-                        "发现新版本",
-                        MessageBoxButton.YesNo,
-                        MessageBoxImage.Information);
-                    if (res == MessageBoxResult.Yes && !string.IsNullOrWhiteSpace(release.HtmlUrl))
-                    {
-                        try
-                        {
-                            Process.Start(new ProcessStartInfo(release.HtmlUrl) { UseShellExecute = true });
-                        }
-                        catch { }
-                    }
-                }
-                else if (!string.IsNullOrWhiteSpace(err))
-                {
-                    MessageBox.Show($"检查更新失败：{err}", "检查更新", MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
-                else
-                {
-                    MessageBox.Show($"当前已是最新版本 (v{UpdateChecker.Shared.CurrentVersion})！", "检查更新", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-            });
-        });
+        CampusAppStore.Shared.RefreshAll();
     }
 
     private static MenuItem CreateStyledMenuItem(string header, string? gestureText)

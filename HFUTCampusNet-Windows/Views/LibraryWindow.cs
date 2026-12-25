@@ -18,6 +18,9 @@ public sealed class LibraryWindow : Window
     private static LibraryWindow? _shared;
     public static LibraryWindow Shared => _shared ??= new LibraryWindow();
 
+    public void ShowWindow() => CampusMainWindow.Shared.ShowLibrary();
+    public new void Show() => CampusMainWindow.Shared.ShowLibrary();
+
     private int _currentMode = 0; // 0: 我的借阅与历史, 1: 馆藏图书检索
     private bool _isSyncing = false;
     private bool _isSearching = false;

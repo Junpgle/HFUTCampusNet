@@ -205,8 +205,11 @@ public sealed class DesktopWidgetWindow : Window
             UpdateCourseDisplay();
             RenderBottomLabel();
         });
+        AppEvents.PowerModeConfigChanged += () => Dispatcher.BeginInvoke(UpdatePowerSavingSpeedDisplay);
+        AppEvents.PowerSourceChanged += () => Dispatcher.BeginInvoke(UpdatePowerSavingSpeedDisplay);
 
-        NetworkSpeedMonitor.Shared.Start();
+        NetworkSpeedMonitor.Shared.EvaluateState();
+        UpdatePowerSavingSpeedDisplay();
         StartSpeedCarousel();
     }
 
@@ -902,6 +905,11 @@ public sealed class DesktopWidgetWindow : Window
     {
         var menu = new ContextMenu();
 
+        var openMainItem = new MenuItem { Header = "打开主控制台..." };
+        openMainItem.Click += (_, _) => CampusMainWindow.Shared.ShowSection(CampusMainSection.Dashboard);
+        menu.Items.Add(openMainItem);
+        menu.Items.Add(new Separator());
+
         var refreshItem = new MenuItem { Header = "立即刷新全部数据" };
         refreshItem.Click += (_, _) => RefreshClicked();
         menu.Items.Add(refreshItem);
@@ -987,8 +995,28 @@ public sealed class DesktopWidgetWindow : Window
         RenderBottomLabel();
     }
 
+    private void UpdatePowerSavingSpeedDisplay()
+    {
+        if (SettingsManager.Shared.ShouldHideSpeedNow || !NetworkSpeedMonitor.Shared.IsStarted)
+        {
+            if (_speedBadgeLabel != null)
+            {
+                _speedBadgeLabel.Text = "🔋 省电休眠";
+            }
+            if (_carouselIndex == 0 && _updateTimeLabel != null)
+            {
+                _updateTimeLabel.Text = "省电模式：网速采样已休眠";
+            }
+        }
+        else if (_speedBadgeLabel != null)
+        {
+            _speedBadgeLabel.Text = _currentSpeedString;
+        }
+    }
+
     public void SpeedMonitorDidUpdate(string download, string upload, string compact)
     {
+        if (SettingsManager.Shared.ShouldHideSpeedNow) return;
         _currentSpeedString = $"↓ {download}   ↑ {upload}";
         if (_speedBadgeLabel != null)
         {

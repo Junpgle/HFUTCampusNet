@@ -273,6 +273,12 @@ public class CourseScheduleWindow : Window
 
     public void ShowWindow()
     {
+        CampusMainWindow.Shared.ShowCourseSchedule();
+        return;
+    }
+
+    private void LegacyShowWindow()
+    {
         ApplyTheme();
         if (!IsVisible)
         {

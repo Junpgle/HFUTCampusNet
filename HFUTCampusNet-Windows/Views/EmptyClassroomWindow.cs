@@ -730,6 +730,12 @@ public sealed class EmptyClassroomWindow : Window
 
     public void ShowWindowAndSync(bool selectTomorrow = false)
     {
+        CampusMainWindow.Shared.ShowEmptyClassroom(selectTomorrow);
+        return;
+    }
+
+    private void LegacyShowWindowAndSync(bool selectTomorrow = false)
+    {
         ApplyThemeStyles();
         _isViewingTomorrow = selectTomorrow;
         UpdateDateTabs();
@@ -1556,8 +1562,8 @@ public sealed class ClassroomSemesterScheduleWindow : Window
         };
 
         var barGrid = new Grid();
-        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         // 左侧：教室标题、校区徽章与状态说明
@@ -1599,7 +1605,8 @@ public sealed class ClassroomSemesterScheduleWindow : Window
             Text = "正在加载教室排课...",
             FontSize = 11.5,
             Foreground = new SolidColorBrush(Color.FromRgb(115, 126, 145)),
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
         titleStack.Children.Add(_statusLabel);
 
