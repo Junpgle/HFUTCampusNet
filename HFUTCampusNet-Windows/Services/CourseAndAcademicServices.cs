@@ -245,105 +245,94 @@ public sealed class CourseScheduleService
         return null;
     }
 
-    public async Task<string?> ExchangeCasTicketForEamsSessionAsync(string tgc)
+    public async Task<string?> ExchangeCasTicketForEamsSessionAsync(string tgc, bool triggerBackgroundSync = false)
     {
         try
         {
+            var cleanTgc = CampusDiagnosticsRunner.NormalizeTgcValue(tgc);
+            if (string.IsNullOrEmpty(cleanTgc)) return null;
+
             var cookieContainer = new CookieContainer();
-            cookieContainer.Add(new Cookie("CASTGC", tgc, "/", "cas.hfut.edu.cn"));
-            cookieContainer.Add(new Cookie("TGC", tgc, "/cas", "cas.hfut.edu.cn"));
+            cookieContainer.Add(new Cookie("CASTGC", cleanTgc, "/", "cas.hfut.edu.cn"));
+            cookieContainer.Add(new Cookie("TGC", cleanTgc, "/cas", "cas.hfut.edu.cn"));
 
             var handler = new HttpClientHandler
             {
                 CookieContainer = cookieContainer,
                 UseCookies = true,
-                AllowAutoRedirect = false, // 手动处理跨协议 (https -> http) 302 重定向
+                AllowAutoRedirect = false, // 手动处理跨协议 (https -> http) 与多跳重定向
                 AutomaticDecompression = DecompressionMethods.All,
                 ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
             };
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
-            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
 
-            // 1. 请求 CAS SSO 获取服务 Ticket
-            var ssoUrl = "https://cas.hfut.edu.cn/cas/login?service=http%3A%2F%2Fjxglstu.hfut.edu.cn%2Feams5-student%2Fneusoft-sso%2Flogin";
-            using var req1 = new HttpRequestMessage(HttpMethod.Get, ssoUrl);
-            using var res1 = await client.SendAsync(req1);
-
-            Uri? redirectUrl = null;
-            if (res1.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.Moved or HttpStatusCode.Found or HttpStatusCode.SeeOther)
+            // 1. 请求 CAS SSO 并走完完整跨协议多跳重定向链 (cas -> neusoft-sso/login?ticket=... -> /eams5-student/...)
+            var ssoUri = new Uri("https://cas.hfut.edu.cn/cas/login?service=http%3A%2F%2Fjxglstu.hfut.edu.cn%2Feams5-student%2Fneusoft-sso%2Flogin");
+            var (ssoRes, ssoFinalUri) = await SendFollowingRedirectsAsync(client, ssoUri, maxRedirects: 10).ConfigureAwait(false);
+            using (ssoRes)
             {
-                redirectUrl = res1.Headers.Location;
-            }
-
-            if (redirectUrl == null)
-            {
-                return null;
-            }
-
-            // 2. 跟随重定向到教务系统 (http://jxglstu.hfut.edu.cn/eams5-student/neusoft-sso/login?ticket=ST-...)
-            using var req2 = new HttpRequestMessage(HttpMethod.Get, redirectUrl);
-            using var res2 = await client.SendAsync(req2);
-
-            // 检查教务系统的 Set-Cookie（涵盖带 path 的完整 URL）
-            string? sess = null;
-            string? srv = null;
-            var cookieUrls = new[] { redirectUrl, new Uri("http://jxglstu.hfut.edu.cn/eams5-student/"), new Uri("http://jxglstu.hfut.edu.cn/") };
-            foreach (var curUri in cookieUrls)
-            {
-                var jxCookies = cookieContainer.GetCookies(curUri);
-                foreach (Cookie c in jxCookies)
+                if (ssoRes == null
+                    || !string.Equals(ssoFinalUri.Host, "jxglstu.hfut.edu.cn", StringComparison.OrdinalIgnoreCase)
+                    || ssoFinalUri.AbsolutePath.Contains("/login", StringComparison.OrdinalIgnoreCase)
+                    || (!ssoFinalUri.AbsolutePath.Equals("/eams5-student", StringComparison.OrdinalIgnoreCase)
+                        && !ssoFinalUri.AbsolutePath.StartsWith("/eams5-student/", StringComparison.OrdinalIgnoreCase)))
                 {
-                    if (c.Name.Equals("SESSION", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.Value)) sess = c.Value;
-                    if (c.Name.Equals("SRVID", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.Value)) srv = c.Value;
-                }
-                if (!string.IsNullOrEmpty(sess)) break;
-            }
-
-            // 从 Header 兜底查找
-            if (string.IsNullOrEmpty(sess))
-            {
-                IEnumerable<string> rawHeaders = res2.Headers.TryGetValues("Set-Cookie", out var h) ? h : Array.Empty<string>();
-                foreach (var header in rawHeaders)
-                {
-                    if (header.Contains("SESSION="))
-                    {
-                        var m = Regex.Match(header, @"SESSION=([^;]+)");
-                        if (m.Success) sess = m.Groups[1].Value;
-                    }
-                    if (header.Contains("SRVID="))
-                    {
-                        var m = Regex.Match(header, @"SRVID=([^;]+)");
-                        if (m.Success) srv = m.Groups[1].Value;
-                    }
+                    return null;
                 }
             }
 
-            if (!string.IsNullOrEmpty(sess))
+            // 2. 用同一会话访问 /for-std/course-table 并跟随重定向，刷新 SESSION/SRVID 并提取 stdId/semId/bizId
+            var tableUri = new Uri("http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
+            var (tableRes, tableFinalUri) = await SendFollowingRedirectsAsync(client, tableUri, maxRedirects: 10).ConfigureAwait(false);
+            string tableHtml = string.Empty;
+            using (tableRes)
             {
-                var cookieHeader = !string.IsNullOrEmpty(srv) ? $"SESSION={sess}; SRVID={srv}" : $"SESSION={sess}";
-                SettingsManager.Shared.CourseSessionCookie = cookieHeader;
-                SettingsManager.Shared.Save();
-
-                // 3. 顺便访问 /for-std/course-table 自动发现真实 studentId
-                try
+                if (tableRes == null || tableFinalUri.AbsolutePath.Contains("/login", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(tableFinalUri.Host, "cas.hfut.edu.cn", StringComparison.OrdinalIgnoreCase))
                 {
-                    using var tableReq = new HttpRequestMessage(HttpMethod.Get, "http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
-                    tableReq.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-                    using var tableRes = await client.SendAsync(tableReq);
-                    if (tableRes.IsSuccessStatusCode)
-                    {
-                        var html = await tableRes.Content.ReadAsStringAsync();
-                        var match = Regex.Match(html, @"/for-std/course-table/info/(\d+)");
-                        if (match.Success)
-                        {
-                            SettingsManager.Shared.CourseStudentId = match.Groups[1].Value;
-                            SettingsManager.Shared.Save();
-                        }
-                    }
+                    return null;
                 }
-                catch { }
+                if (tableRes.IsSuccessStatusCode)
+                {
+                    tableHtml = await tableRes.Content.ReadAsStringAsync().ConfigureAwait(false);
+                }
+            }
 
-                // 4. 联动推导 UniApp 密码并全量同步
+            // 3. 严格从 jxglstu.hfut.edu.cn 域名提取专属 SESSION / SRVID（绝不混入 cas 的同名 SESSION）
+            var cookieHeader = ExtractJxglstuCookieHeader(cookieContainer, tableFinalUri, ssoFinalUri);
+            if (string.IsNullOrEmpty(cookieHeader)) return null;
+
+            SettingsManager.Shared.CourseSessionCookie = cookieHeader;
+
+            var stdMatch = Regex.Match(tableFinalUri.AbsolutePath, @"/for-std/course-table/info/(\d+)");
+            if (!stdMatch.Success && !string.IsNullOrEmpty(tableHtml))
+                stdMatch = Regex.Match(tableHtml, @"var\s+studentId\s*=\s*(\d+)");
+            if (!stdMatch.Success && !string.IsNullOrEmpty(tableHtml))
+                stdMatch = Regex.Match(tableHtml, @"/for-std/course-table/info/(\d+)");
+            if (stdMatch.Success)
+                SettingsManager.Shared.CourseStudentId = stdMatch.Groups[1].Value;
+
+            if (!string.IsNullOrEmpty(tableHtml))
+            {
+                var bizMatch = Regex.Match(tableHtml, @"bizTypeId\s*[:=]\s*[""']?(\d+)");
+                if (bizMatch.Success)
+                {
+                    var biz = bizMatch.Groups[1].Value;
+                    SettingsManager.Shared.CourseBizTypeId = (string.IsNullOrEmpty(biz) || biz == "2") ? "23" : biz;
+                }
+                if (!SettingsManager.Shared.CourseSemesterIdManuallySelected)
+                {
+                    var semMatch = Regex.Match(tableHtml, @"'fileInfoAssoc'\s*:\s*null\s*,\s*'id'\s*:\s*(\d+)");
+                    if (!semMatch.Success) semMatch = Regex.Match(tableHtml, @"semesterId\s*[:=]\s*[""']?(\d+)");
+                    if (semMatch.Success)
+                        SettingsManager.Shared.CourseSemesterId = semMatch.Groups[1].Value;
+                }
+            }
+            SettingsManager.Shared.Save();
+
+            if (triggerBackgroundSync)
+            {
                 _ = Task.Run(async () =>
                 {
                     try
@@ -354,33 +343,104 @@ public sealed class CourseScheduleService
                     }
                     catch { }
                 });
-
-                return cookieHeader;
             }
+
+            return cookieHeader;
         }
         catch { }
         return null;
+    }
+
+    internal static async Task<(HttpResponseMessage? Response, Uri FinalUri)> SendFollowingRedirectsAsync(
+        HttpClient client,
+        Uri initialUri,
+        int maxRedirects = 10)
+    {
+        var currentUri = initialUri;
+        for (int i = 0; i <= maxRedirects; i++)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, currentUri);
+            var res = await client.SendAsync(req).ConfigureAwait(false);
+            if (res.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found
+                or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect
+                or HttpStatusCode.PermanentRedirect)
+            {
+                var loc = res.Headers.Location;
+                if (loc == null)
+                    return (res, currentUri);
+
+                var nextUri = loc.IsAbsoluteUri ? loc : new Uri(currentUri, loc);
+                res.Dispose();
+                currentUri = nextUri;
+                continue;
+            }
+            return (res, currentUri);
+        }
+        return (null, currentUri);
+    }
+
+    private static string? ExtractJxglstuCookieHeader(CookieContainer container, params Uri[] extraUris)
+    {
+        string? sess = null;
+        string? srv = null;
+        var probeUris = new List<Uri>();
+        foreach (var u in extraUris)
+        {
+            if (u != null && string.Equals(u.Host, "jxglstu.hfut.edu.cn", StringComparison.OrdinalIgnoreCase))
+                probeUris.Add(u);
+        }
+        probeUris.Add(new Uri("http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table"));
+        probeUris.Add(new Uri("http://jxglstu.hfut.edu.cn/eams5-student/"));
+        probeUris.Add(new Uri("http://jxglstu.hfut.edu.cn/"));
+
+        foreach (var uri in probeUris)
+        {
+            var cookies = container.GetCookies(uri);
+            foreach (Cookie c in cookies)
+            {
+                if (c.Name.Equals("SESSION", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.Value))
+                    sess = c.Value;
+                if (c.Name.Equals("SRVID", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.Value))
+                    srv = c.Value;
+            }
+            if (!string.IsNullOrEmpty(sess)) break;
+        }
+
+        if (string.IsNullOrEmpty(sess)) return null;
+        return !string.IsNullOrEmpty(srv) ? $"SESSION={sess}; SRVID={srv}" : $"SESSION={sess}";
     }
 
     private async Task<CourseScheduleData?> FetchFromEamsAsync(string sessionCookie)
     {
         try
         {
-            var semId = SettingsManager.Shared.CourseSemesterId;
-            var stdId = SettingsManager.Shared.CourseStudentId;
-            var bizId = SettingsManager.Shared.CourseBizTypeId;
+            var cleanCookie = sessionCookie.Contains("SESSION=", StringComparison.OrdinalIgnoreCase)
+                ? sessionCookie
+                : $"SESSION={sessionCookie}";
+            var semId = (SettingsManager.Shared.CourseSemesterId ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(semId)) semId = CourseCalendarHelper.InferSemesterId().ToString();
+            var stdId = (SettingsManager.Shared.CourseStudentId ?? string.Empty).Trim();
+            var bizId = (SettingsManager.Shared.CourseBizTypeId ?? string.Empty).Trim();
             if (string.IsNullOrEmpty(bizId) || bizId == "2") bizId = "23";
 
             // 1. 如果没有真实 stdId 则先请求 /for-std/course-table 自动提取
             if (string.IsNullOrEmpty(stdId) || stdId == "178506")
             {
                 using var pageReq = new HttpRequestMessage(HttpMethod.Get, "http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
-                pageReq.Headers.TryAddWithoutValidation("Cookie", sessionCookie);
+                pageReq.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
                 pageReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
                 using var pageRes = await _client.SendAsync(pageReq);
+                var finalPageUrl = pageRes.RequestMessage?.RequestUri?.ToString() ?? string.Empty;
+                if (finalPageUrl.Contains("/login", StringComparison.OrdinalIgnoreCase)
+                    || finalPageUrl.Contains("cas.hfut.edu.cn", StringComparison.OrdinalIgnoreCase)
+                    || pageRes.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                {
+                    return null;
+                }
                 var pageHtml = await pageRes.Content.ReadAsStringAsync();
 
-                var stdMatch = Regex.Match(pageHtml, @"/for-std/course-table/info/(\d+)");
+                var stdMatch = Regex.Match(finalPageUrl, @"/for-std/course-table/info/(\d+)");
+                if (!stdMatch.Success) stdMatch = Regex.Match(pageHtml, @"/for-std/course-table/info/(\d+)");
                 if (!stdMatch.Success) stdMatch = Regex.Match(pageHtml, @"var\s+studentId\s*=\s*(\d+)");
                 if (!stdMatch.Success) stdMatch = Regex.Match(pageHtml, @"/for-std/course-table/get-data\?.*dataId=(\d+)");
                 if (stdMatch.Success)
@@ -409,10 +469,16 @@ public sealed class CourseScheduleService
             // 2. 第一步：请求 get-data 获取 lessonIds 数组
             var getDataUrl = $"http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table/get-data?bizTypeId={bizId}&semesterId={semId}&dataId={stdId}";
             using var getReq = new HttpRequestMessage(HttpMethod.Get, getDataUrl);
-            getReq.Headers.TryAddWithoutValidation("Cookie", sessionCookie);
+            getReq.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
             getReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
             getReq.Headers.TryAddWithoutValidation("Accept", "application/json, text/javascript, */*; q=0.01");
             using var getResp = await _client.SendAsync(getReq);
+            var finalGetUrl = getResp.RequestMessage?.RequestUri?.ToString() ?? string.Empty;
+            if (finalGetUrl.Contains("/login", StringComparison.OrdinalIgnoreCase)
+                || finalGetUrl.Contains("cas.hfut.edu.cn", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
             var getJson = await getResp.Content.ReadAsStringAsync();
 
             var lessonIds = new List<int>();
@@ -433,7 +499,7 @@ public sealed class CourseScheduleService
             // 3. 第二步：请求 ws/schedule-table/datum 获取真实课程与排期
             var datumUrl = "http://jxglstu.hfut.edu.cn/eams5-student/ws/schedule-table/datum";
             using var datumReq = new HttpRequestMessage(HttpMethod.Post, datumUrl);
-            datumReq.Headers.TryAddWithoutValidation("Cookie", sessionCookie);
+            datumReq.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
             datumReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
             int.TryParse(stdId, out int stdIdInt);
             var datumBody = JsonSerializer.Serialize(new
@@ -604,15 +670,22 @@ public sealed class CourseScheduleService
     {
         try
         {
-            var cleanCookie = cookie.Contains("SESSION=") ? cookie : $"SESSION={cookie}";
+            var cleanCookie = cookie.Contains("SESSION=", StringComparison.OrdinalIgnoreCase) ? cookie : $"SESSION={cookie}";
             using var tableReq = new HttpRequestMessage(HttpMethod.Get, "http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
             tableReq.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
             tableReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
             using var tableRes = await _client.SendAsync(tableReq);
+            var finalUrl = tableRes.RequestMessage?.RequestUri?.ToString() ?? string.Empty;
+            if (finalUrl.Contains("/login", StringComparison.OrdinalIgnoreCase)
+                || finalUrl.Contains("cas.hfut.edu.cn", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
             if (tableRes.IsSuccessStatusCode)
             {
                 var html = await tableRes.Content.ReadAsStringAsync();
-                var m = Regex.Match(html, @"/for-std/course-table/info/(\d+)");
+                var m = Regex.Match(finalUrl, @"/for-std/course-table/info/(\d+)");
+                if (!m.Success) m = Regex.Match(html, @"/for-std/course-table/info/(\d+)");
                 if (!m.Success) m = Regex.Match(html, @"var\s+studentId\s*=\s*(\d+)");
                 if (!m.Success) m = Regex.Match(html, @"/for-std/course-table/get-data\?.*dataId=(\d+)");
                 if (m.Success)
@@ -988,36 +1061,121 @@ public sealed class AcademicService
         return (grades, exams, needRetry);
     }
 
-    // MARK: - 通道 2：树维 EAMS 网页端数据拉取
+    // MARK: - 通道 2：树维 EAMS 网页端数据拉取（含会话过期自动换票重试）
+
+    private sealed class EamsWebBundle
+    {
+        public List<GradeItem> Grades { get; init; } = new();
+        public List<ExamItem> Exams { get; init; } = new();
+        public ProgramCompletionSummary? Program { get; init; }
+        public List<CourseTextbookItem> Books { get; init; } = new();
+        public List<LessonSurveyItem> Surveys { get; init; } = new();
+        public bool SessionExpired { get; init; }
+    }
+
+    private static HttpClient CreateNoRedirectEamsClient()
+    {
+        var handler = new HttpClientHandler
+        {
+            UseCookies = false,
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
+        };
+        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
+    }
+
+    private static readonly Lazy<HttpClient> EamsNoRedirectClient = new(CreateNoRedirectEamsClient);
+
+    private static string NormalizeEamsCookieHeader(string rawCookie)
+    {
+        var trimmed = (rawCookie ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(trimmed)) return string.Empty;
+        return trimmed.Contains("SESSION=", StringComparison.OrdinalIgnoreCase) ? trimmed : $"SESSION={trimmed}";
+    }
+
+    private static async Task<(string? Body, bool SessionExpired)> SendEamsGetAsync(string url, string cookieHeader)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+            using var res = await EamsNoRedirectClient.Value.SendAsync(req).ConfigureAwait(false);
+            int code = (int)res.StatusCode;
+            if (code is 301 or 302 or 303 or 307 or 308)
+            {
+                var loc = res.Headers.Location?.ToString() ?? string.Empty;
+                if (loc.Contains("/login", StringComparison.OrdinalIgnoreCase)
+                    || loc.Contains("cas.hfut.edu.cn", StringComparison.OrdinalIgnoreCase)
+                    || loc.Contains("neusoft-sso", StringComparison.OrdinalIgnoreCase))
+                {
+                    return (null, true);
+                }
+                return (null, true);
+            }
+            if (code is 401 or 403)
+                return (null, true);
+            if (!res.IsSuccessStatusCode)
+                return (null, false);
+
+            var body = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+            if (body.Contains("/login", StringComparison.OrdinalIgnoreCase)
+                && (body.Contains("name=\"password\"", StringComparison.OrdinalIgnoreCase)
+                    || body.Contains("id=\"fm1\"", StringComparison.OrdinalIgnoreCase)))
+            {
+                return (null, true);
+            }
+            return (body, false);
+        }
+        catch
+        {
+            return (null, false);
+        }
+    }
 
     private async Task<(List<GradeItem> Grades, List<ExamItem> Exams, ProgramCompletionSummary? Program, List<CourseTextbookItem> Books, List<LessonSurveyItem> Surveys)> FetchFromEamsWebAsync()
     {
         try
         {
-            var cookie = await CourseScheduleService.Shared.EnsureSessionAsync();
-            if (string.IsNullOrEmpty(cookie))
+            var cookie = await CourseScheduleService.Shared.EnsureSessionAsync().ConfigureAwait(false);
+            var stdId = (SettingsManager.Shared.CourseStudentId ?? string.Empty).Trim();
+            var tgc = CampusDiagnosticsRunner.NormalizeTgcValue(SettingsManager.Shared.CasTgcCookie);
+
+            if ((string.IsNullOrEmpty(cookie) || string.IsNullOrEmpty(stdId) || stdId == "178506") && !string.IsNullOrEmpty(tgc))
             {
-                return (new(), new(), null, new(), new());
+                cookie = await CourseScheduleService.Shared.ExchangeCasTicketForEamsSessionAsync(tgc, triggerBackgroundSync: false).ConfigureAwait(false);
+                stdId = (SettingsManager.Shared.CourseStudentId ?? string.Empty).Trim();
             }
 
-            var stdId = SettingsManager.Shared.CourseStudentId;
+            if (string.IsNullOrEmpty(cookie))
+                return (new(), new(), null, new(), new());
+
             if (string.IsNullOrEmpty(stdId) || stdId == "178506")
             {
-                stdId = await CourseScheduleService.Shared.DiscoverStudentIdAsync(cookie) ?? "178506";
+                stdId = await CourseScheduleService.Shared.DiscoverStudentIdAsync(cookie).ConfigureAwait(false) ?? stdId;
+            }
+            if (string.IsNullOrEmpty(stdId))
+                return (new(), new(), null, new(), new());
+
+            var bundle = await RequestEamsWebBundleAsync(cookie, stdId).ConfigureAwait(false);
+
+            bool allEmpty = bundle.Grades.Count == 0 && bundle.Exams.Count == 0
+                && bundle.Program == null && bundle.Books.Count == 0 && bundle.Surveys.Count == 0;
+            if ((bundle.SessionExpired || allEmpty) && !string.IsNullOrEmpty(tgc))
+            {
+                var freshCookie = await CourseScheduleService.Shared.ExchangeCasTicketForEamsSessionAsync(tgc, triggerBackgroundSync: false).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(freshCookie))
+                {
+                    var freshStd = (SettingsManager.Shared.CourseStudentId ?? string.Empty).Trim();
+                    if (string.IsNullOrEmpty(freshStd) || freshStd == "178506")
+                        freshStd = await CourseScheduleService.Shared.DiscoverStudentIdAsync(freshCookie).ConfigureAwait(false) ?? stdId;
+                    if (!string.IsNullOrEmpty(freshStd))
+                        bundle = await RequestEamsWebBundleAsync(freshCookie, freshStd).ConfigureAwait(false);
+                }
             }
 
-            var gTask = FetchGradesHtmlAsync(cookie, stdId);
-            var eTask = FetchExamsHtmlAsync(cookie, stdId);
-            var pTask = FetchProgramCompletionAsync(cookie, stdId);
-
-            var semId = SettingsManager.Shared.CourseSemesterId;
-            var bizId = SettingsManager.Shared.CourseBizTypeId;
-            var bTask = FetchTextbooksAsync(cookie, semId, bizId, stdId);
-            var sTask = FetchSurveysAsync(cookie, semId, stdId);
-
-            await Task.WhenAll(gTask, eTask, pTask, bTask, sTask);
-
-            return (await gTask, await eTask, await pTask, await bTask, await sTask);
+            return (bundle.Grades, bundle.Exams, bundle.Program, bundle.Books, bundle.Surveys);
         }
         catch
         {
@@ -1025,17 +1183,52 @@ public sealed class AcademicService
         }
     }
 
+    private async Task<EamsWebBundle> RequestEamsWebBundleAsync(string cookie, string stdId)
+    {
+        var cookieHeader = NormalizeEamsCookieHeader(cookie);
+        var semId = (SettingsManager.Shared.CourseSemesterId ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(semId)) semId = CourseCalendarHelper.InferSemesterId().ToString();
+        var bizId = (SettingsManager.Shared.CourseBizTypeId ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(bizId) || bizId == "2") bizId = "23";
+
+        var gTask = FetchGradesHtmlAsync(cookieHeader, stdId);
+        var eTask = FetchExamsHtmlAsync(cookieHeader, stdId);
+        var pTask = FetchProgramCompletionAsync(cookieHeader, stdId);
+        var bTask = FetchTextbooksAsync(cookieHeader, semId, bizId, stdId);
+        var sTask = FetchSurveysAsync(cookieHeader, semId, stdId);
+
+        await Task.WhenAll(gTask, eTask, pTask, bTask, sTask).ConfigureAwait(false);
+
+        var (grades, gExp) = await gTask;
+        var (exams, eExp) = await eTask;
+        var (program, pExp) = await pTask;
+        var (books, bExp) = await bTask;
+        var (surveys, sExp) = await sTask;
+
+        return new EamsWebBundle
+        {
+            Grades = grades,
+            Exams = exams,
+            Program = program,
+            Books = books,
+            Surveys = surveys,
+            SessionExpired = gExp || eExp || pExp || bExp || sExp
+        };
+    }
+
     // MARK: - 数据合并算法
 
     private static List<GradeItem> MergeGrades(List<GradeItem> primary, List<GradeItem> secondary)
     {
-        if (primary.Count == 0) return secondary;
-        if (secondary.Count == 0) return primary;
+        var cleanPrimary = SanitizeGrades(primary);
+        var cleanSecondary = SanitizeGrades(secondary);
+        if (cleanPrimary.Count == 0) return cleanSecondary;
+        if (cleanSecondary.Count == 0) return cleanPrimary;
 
-        var result = new List<GradeItem>(primary);
-        var existingKeys = new HashSet<string>(primary.Select(g => $"{g.TermName}|{g.CourseName}"));
+        var result = new List<GradeItem>(cleanPrimary);
+        var existingKeys = new HashSet<string>(cleanPrimary.Select(g => $"{g.TermName}|{g.CourseName}"));
 
-        foreach (var sec in secondary)
+        foreach (var sec in cleanSecondary)
         {
             var key = $"{sec.TermName}|{sec.CourseName}";
             if (!existingKeys.Contains(key))
@@ -1046,9 +1239,50 @@ public sealed class AcademicService
         }
 
         // 按学期降序排序
-        return result.OrderByDescending(g => g.SemesterId ?? 0)
-                     .ThenByDescending(g => g.TermName)
-                     .ToList();
+        return SanitizeGrades(result);
+    }
+
+    public static bool IsValidSemesterName(string? termName)
+    {
+        var trimmed = (termName ?? string.Empty).Trim();
+        if (trimmed.Length == 0) return false;
+        return trimmed.Contains("学年", StringComparison.Ordinal)
+            || trimmed.Contains("学期", StringComparison.Ordinal)
+            || Regex.IsMatch(trimmed, @"\d{4}-\d{4}");
+    }
+
+    /// <summary>
+    /// 清洗历史脏成绩记录（过滤旧版 ParseGradesHtml 将课程名误写入 TermName 的脏数据），
+    /// 并按 TermName|CourseName 去重，优先保留带 SemesterId 或 MajorRank 的更完整记录。
+    /// </summary>
+    public static List<GradeItem> SanitizeGrades(List<GradeItem> grades)
+    {
+        if (grades == null || grades.Count == 0) return new List<GradeItem>();
+
+        var valid = grades.Where(g => IsValidSemesterName(g.TermName)).ToList();
+        var source = valid.Count > 0 ? valid : grades;
+
+        var byKey = new Dictionary<string, GradeItem>(StringComparer.Ordinal);
+        foreach (var g in source)
+        {
+            var key = $"{g.TermName}|{g.CourseName}";
+            if (!byKey.TryGetValue(key, out var existing))
+            {
+                byKey[key] = g;
+                continue;
+            }
+            int existingScore = (existing.SemesterId.HasValue ? 2 : 0) + (!string.IsNullOrEmpty(existing.MajorRank) ? 1 : 0);
+            int candidateScore = (g.SemesterId.HasValue ? 2 : 0) + (!string.IsNullOrEmpty(g.MajorRank) ? 1 : 0);
+            if (candidateScore > existingScore)
+            {
+                byKey[key] = g;
+            }
+        }
+
+        return byKey.Values
+            .OrderByDescending(g => g.SemesterId ?? 0)
+            .ThenByDescending(g => g.TermName, StringComparer.Ordinal)
+            .ToList();
     }
 
     private static List<ExamItem> MergeExams(List<ExamItem> uniExams, List<ExamItem> webExams)
@@ -1201,7 +1435,7 @@ public sealed class AcademicService
             var prevSnapshot = LatestData;
             var mergedGrades = webGrades != null && webGrades.Count > 0
                 ? MergeGrades(prevSnapshot?.AllGrades ?? new(), webGrades)
-                : (prevSnapshot?.AllGrades ?? new());
+                : SanitizeGrades(prevSnapshot?.AllGrades ?? new());
             var mergedExams = webExams != null && webExams.Count > 0
                 ? MergeExams(prevSnapshot?.Exams ?? new(), webExams)
                 : (prevSnapshot?.Exams ?? new());
@@ -1245,71 +1479,128 @@ public sealed class AcademicService
     }
 
     /// <summary>
-    /// 解析 EAMS 成绩页。返回 null 表示「页面不是成绩表」（登录失效页、错误页、改版页），
-    /// 调用方据此保留旧快照，避免用空结果覆盖已有成绩。
-    /// 与 macOS parseEamsGradeHTMLIfAvailable 等价，但放宽为「有数据即认可」，
-    /// 这样学校改版导致 class 名变化时不会反而把数据全部挡掉。
+    /// 1:1 复刻 macOS AcademicService.parseEamsGradeHTML：
+    /// 按 &lt;h3&gt;学期名&lt;/h3&gt; ... &lt;table class="student-grade-table..."&gt; 分块提取成绩。
+    /// 返回 null 表示「页面不是成绩表」（登录失效页、错误页、改版页），避免用空结果覆盖已有成绩。
     /// </summary>
     public static List<GradeItem>? ParseGradesHtml(string html)
     {
+        if (string.IsNullOrWhiteSpace(html)) return null;
+        bool hasGradeTable = Regex.IsMatch(html, @"<table\b[^>]*\bstudent-grade-table\b", RegexOptions.IgnoreCase);
+        if (!hasGradeTable) return null;
+
         var list = new List<GradeItem>();
         try
         {
-            var trMatches = Regex.Matches(html, @"<tr[^>]*>(.*?)</tr>", RegexOptions.Singleline);
-            foreach (Match tr in trMatches)
-            {
-                var tdMatches = Regex.Matches(tr.Groups[1].Value, @"<td[^>]*>(.*?)</td>", RegexOptions.Singleline);
-                if (tdMatches.Count >= 7)
-                {
-                    var term = CleanHtml(tdMatches[0].Groups[1].Value);
-                    var code = CleanHtml(tdMatches[1].Groups[1].Value);
-                    var name = CleanHtml(tdMatches[2].Groups[1].Value);
-                    double.TryParse(CleanHtml(tdMatches[3].Groups[1].Value), NumberStyles.Float, CultureInfo.InvariantCulture, out double credits);
-                    double.TryParse(CleanHtml(tdMatches[4].Groups[1].Value), NumberStyles.Float, CultureInfo.InvariantCulture, out double gpa);
-                    var score = CleanHtml(tdMatches[5].Groups[1].Value);
+            var blockMatches = Regex.Matches(
+                html,
+                @"<h3>\s*([^<]+?)\s*</h3>[\s\S]*?<table[^>]*student-grade-table[^>]*>([\s\S]*?)</table>",
+                RegexOptions.IgnoreCase);
 
-                    if (!string.IsNullOrEmpty(name) && name != "课程名称")
+            foreach (Match block in blockMatches)
+            {
+                var termName = CleanHtml(block.Groups[1].Value);
+                if (!IsValidSemesterName(termName)) continue;
+
+                var tableBody = block.Groups[2].Value;
+                var trMatches = Regex.Matches(tableBody, @"<tr[^>]*>([\s\S]*?)</tr>", RegexOptions.IgnoreCase);
+                foreach (Match tr in trMatches)
+                {
+                    var tdMatches = Regex.Matches(tr.Groups[1].Value, @"<td[^>]*>([\s\S]*?)</td>", RegexOptions.IgnoreCase);
+                    if (tdMatches.Count < 6) continue;
+
+                    var courseName = CleanHtml(tdMatches[0].Groups[1].Value);
+                    var courseCode = CleanHtml(tdMatches[1].Groups[1].Value);
+                    var lessonCode = CleanHtml(tdMatches[2].Groups[1].Value);
+                    double.TryParse(CleanHtml(tdMatches[3].Groups[1].Value), NumberStyles.Float, CultureInfo.InvariantCulture, out double credits);
+                    var gpaText = CleanHtml(tdMatches[4].Groups[1].Value);
+                    bool hasGpa = double.TryParse(gpaText, NumberStyles.Float, CultureInfo.InvariantCulture, out double gpa);
+                    var scoreText = CleanHtml(tdMatches[5].Groups[1].Value);
+
+                    if (string.IsNullOrWhiteSpace(courseName) || courseName == "课程名称") continue;
+
+                    list.Add(new GradeItem
                     {
-                        list.Add(new GradeItem
-                        {
-                            Id = $"{term}|{code}|{name}",
-                            TermName = term,
-                            CourseCode = code,
-                            CourseName = name,
-                            Credits = credits,
-                            Gpa = gpa > 0 ? gpa : null,
-                            ScoreText = score
-                        });
-                    }
+                        Id = $"{termName}|{courseCode}|{courseName}",
+                        TermName = termName,
+                        CourseCode = courseCode,
+                        LessonCode = lessonCode,
+                        CourseName = courseName,
+                        Credits = credits,
+                        Gpa = hasGpa ? gpa : null,
+                        ScoreText = scoreText
+                    });
                 }
             }
         }
         catch { }
-        if (list.Count > 0) return list;
-        return Regex.IsMatch(html, @"<table\b[^>]*\bstudent-grade-table\b", RegexOptions.IgnoreCase) ? list : null;
+        return list;
     }
 
-    /// <summary>解析 EAMS 考试安排页；返回 null 语义同 ParseGradesHtml。</summary>
+    /// <summary>
+    /// 解析 EAMS 考试安排页（1:1 对齐 macOS parseEamsExamHTML 5 列格式，并兼容旧版 6 列格式）。
+    /// 返回 null 表示页面不是考试表。
+    /// </summary>
     public static List<ExamItem>? ParseExamsHtml(string html)
     {
+        if (string.IsNullOrWhiteSpace(html)) return null;
+        bool hasExamTable = Regex.IsMatch(html, @"<table\b[^>]*\bid=[""']exams[""']", RegexOptions.IgnoreCase);
+
         var list = new List<ExamItem>();
         try
         {
-            var trMatches = Regex.Matches(html, @"<tr[^>]*>(.*?)</tr>", RegexOptions.Singleline);
+            string targetHtml = html;
+            var tbodyMatch = Regex.Match(
+                html,
+                @"<table[^>]*id=[""']exams[""'][^>]*>[\s\S]*?<tbody>([\s\S]*?)</tbody>",
+                RegexOptions.IgnoreCase);
+            if (tbodyMatch.Success)
+                targetHtml = tbodyMatch.Groups[1].Value;
+
+            var trMatches = Regex.Matches(targetHtml, @"<tr[^>]*>([\s\S]*?)</tr>", RegexOptions.IgnoreCase);
             foreach (Match tr in trMatches)
             {
-                var tdMatches = Regex.Matches(tr.Groups[1].Value, @"<td[^>]*>(.*?)</td>", RegexOptions.Singleline);
+                var tdMatches = Regex.Matches(tr.Groups[1].Value, @"<td[^>]*>([\s\S]*?)</td>", RegexOptions.IgnoreCase);
+                if (tdMatches.Count < 3) continue;
+
+                // 优先：EAMS 5.0 / macOS 标准 5 列格式 (课程名 | 日期时间 | 考场 | 教学楼 | 校区)
+                var col1 = CleanHtml(tdMatches[1].Groups[1].Value);
+                if (Regex.IsMatch(col1, @"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}~\d{2}:\d{2}$"))
+                {
+                    var name = CleanHtml(tdMatches[0].Groups[1].Value);
+                    var place = CleanHtml(tdMatches[2].Groups[1].Value);
+                    var parts = col1.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (!string.IsNullOrEmpty(name) && parts.Length == 2)
+                    {
+                        var datePart = parts[0];
+                        var times = parts[1].Split('~');
+                        list.Add(new ExamItem
+                        {
+                            Id = $"{name}|{col1}",
+                            CourseName = name,
+                            ExamType = "教务排考",
+                            DateTimeString = col1,
+                            DateString = datePart,
+                            StartTimeString = times[0],
+                            EndTimeString = times.Length > 1 ? times[1] : "",
+                            Place = place
+                        });
+                    }
+                    continue;
+                }
+
+                // 兼容兜底：旧版 6 列格式
                 if (tdMatches.Count >= 6)
                 {
                     var name = CleanHtml(tdMatches[1].Groups[1].Value);
                     var type = CleanHtml(tdMatches[2].Groups[1].Value);
-                    var dtStr = CleanHtml(tdMatches[3].Groups[1].Value); // 2026-11-05 08:30~10:30
+                    var dtStr = CleanHtml(tdMatches[3].Groups[1].Value);
                     var place = CleanHtml(tdMatches[4].Groups[1].Value);
                     var seat = CleanHtml(tdMatches[5].Groups[1].Value);
 
                     if (!string.IsNullOrEmpty(name) && dtStr.Contains('~'))
                     {
-                        var parts = dtStr.Split(' ');
+                        var parts = dtStr.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                         var datePart = parts[0];
                         var times = parts.Length > 1 ? parts[1].Split('~') : new[] { "08:00", "10:00" };
 
@@ -1331,148 +1622,252 @@ public sealed class AcademicService
         }
         catch { }
         if (list.Count > 0) return list;
-        return Regex.IsMatch(html, @"<table\b[^>]*\bid=[""']exams[""']", RegexOptions.IgnoreCase) ? list : null;
+        return hasExamTable ? list : null;
     }
 
-    private async Task<List<GradeItem>> FetchGradesHtmlAsync(string cookie, string stdId)
+    private async Task<(List<GradeItem> Items, bool Expired)> FetchGradesHtmlAsync(string cookie, string stdId)
+    {
+        var url = $"{EamsBaseUrl}/for-std/grade/sheet/info/{stdId}?semester=";
+        var (html, expired) = await SendEamsGetAsync(url, NormalizeEamsCookieHeader(cookie)).ConfigureAwait(false);
+        if (expired || string.IsNullOrEmpty(html)) return (new List<GradeItem>(), expired);
+        return (ParseGradesHtml(html) ?? new List<GradeItem>(), false);
+    }
+
+    private async Task<(List<ExamItem> Items, bool Expired)> FetchExamsHtmlAsync(string cookie, string stdId)
+    {
+        var url = $"{EamsBaseUrl}/for-std/exam-arrange/info/{stdId}";
+        var (html, expired) = await SendEamsGetAsync(url, NormalizeEamsCookieHeader(cookie)).ConfigureAwait(false);
+        if (expired || string.IsNullOrEmpty(html)) return (new List<ExamItem>(), expired);
+        return (ParseExamsHtml(html) ?? new List<ExamItem>(), false);
+    }
+
+    private async Task<(ProgramCompletionSummary? Summary, bool Expired)> FetchProgramCompletionAsync(string cookie, string stdId)
+    {
+        var url = $"{EamsBaseUrl}/for-std/program-completion-preview/json/{stdId}";
+        var (json, expired) = await SendEamsGetAsync(url, NormalizeEamsCookieHeader(cookie)).ConfigureAwait(false);
+        if (expired || string.IsNullOrEmpty(json)) return (null, expired);
+        return (ParseProgramCompletionJson(json), false);
+    }
+
+    public static ProgramCompletionSummary? ParseProgramCompletionJson(string json)
     {
         try
         {
-            var cleanCookie = cookie.Contains("SESSION=") ? cookie : $"SESSION={cookie}";
-            var url = $"http://jxglstu.hfut.edu.cn/eams5-student/for-std/grade/sheet/info/{stdId}?semester=";
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
-            using var res = await _client.SendAsync(req);
-            if (res.IsSuccessStatusCode)
-            {
-                var html = await res.Content.ReadAsStringAsync();
-                return ParseGradesHtml(html) ?? new List<GradeItem>();
-            }
-        }
-        catch { }
-        return new List<GradeItem>();
-    }
-
-    private async Task<List<ExamItem>> FetchExamsHtmlAsync(string cookie, string stdId)
-    {
-        try
-        {
-            var cleanCookie = cookie.Contains("SESSION=") ? cookie : $"SESSION={cookie}";
-            var url = $"http://jxglstu.hfut.edu.cn/eams5-student/for-std/exam-arrange/info/{stdId}";
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
-            using var res = await _client.SendAsync(req);
-            if (res.IsSuccessStatusCode)
-            {
-                var html = await res.Content.ReadAsStringAsync();
-                return ParseExamsHtml(html) ?? new List<ExamItem>();
-            }
-        }
-        catch { }
-        return new List<ExamItem>();
-    }
-
-    private async Task<ProgramCompletionSummary?> FetchProgramCompletionAsync(string cookie, string stdId)
-    {
-        try
-        {
-            var url = $"http://jxglstu.hfut.edu.cn/eams5-student/for-std/program-completion-preview/json/{stdId}";
-            var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Add("Cookie", cookie);
-            var json = await (await _client.SendAsync(req)).Content.ReadAsStringAsync();
-
             using var doc = CourseScheduleService.SafeParseJson(json);
             if (doc == null) return null;
             var root = doc.RootElement;
-            var progName = root.TryGetProperty("program", out var p) && p.TryGetProperty("nameZh", out var nz) ? nz.GetString() ?? "" : "培养方案";
-            double reqCred = root.TryGetProperty("requireInfo", out var rq) && rq.TryGetProperty("credits", out var rc) ? rc.GetDouble() : 165;
-            double passCred = root.TryGetProperty("completionSummary", out var cs) && cs.TryGetProperty("passedCredits", out var pc) ? pc.GetDouble() : 0;
-            double takeCred = cs.TryGetProperty("takingCredits", out var tc) ? tc.GetDouble() : 0;
+            string progName = "本科专业培养方案";
+            string gradeYear = string.Empty;
+            if (root.TryGetProperty("program", out var p) && p.ValueKind == JsonValueKind.Object)
+            {
+                if (p.TryGetProperty("nameZh", out var nz) && nz.ValueKind == JsonValueKind.String)
+                    progName = nz.GetString() ?? progName;
+                if (p.TryGetProperty("grade", out var gy))
+                    gradeYear = gy.ValueKind == JsonValueKind.String ? gy.GetString() ?? "" : gy.ToString();
+            }
+            string auditDateTime = root.TryGetProperty("auditDateTime", out var ad) && ad.ValueKind == JsonValueKind.String
+                ? ad.GetString() ?? "" : "";
+
+            double reqCred = root.TryGetProperty("requireInfo", out var rq) && rq.ValueKind == JsonValueKind.Object
+                && rq.TryGetProperty("credits", out var rc) ? ReadJsonDouble(rc) : 0;
+
+            double passCred = 0, takeCred = 0;
+            int passCount = 0, takeCount = 0;
+            if (root.TryGetProperty("completionSummary", out var cs) && cs.ValueKind == JsonValueKind.Object)
+            {
+                if (cs.TryGetProperty("passedCredits", out var pc)) passCred = ReadJsonDouble(pc);
+                if (cs.TryGetProperty("takingCredits", out var tc)) takeCred = ReadJsonDouble(tc);
+                if (cs.TryGetProperty("passedCourseNum", out var pcn) && pcn.TryGetInt32(out int pNum)) passCount = pNum;
+                if (cs.TryGetProperty("takingCourseNum", out var tcn) && tcn.TryGetInt32(out int tNum)) takeCount = tNum;
+            }
+
+            double outerPass = 0, outerTake = 0;
+            if (root.TryGetProperty("outerCompletionSummary", out var ocs) && ocs.ValueKind == JsonValueKind.Object)
+            {
+                if (ocs.TryGetProperty("passedCredits", out var opc)) outerPass = ReadJsonDouble(opc);
+                if (ocs.TryGetProperty("takingCredits", out var otc)) outerTake = ReadJsonDouble(otc);
+            }
 
             var modules = new List<ProgramModuleItem>();
-            if (root.TryGetProperty("moduleList", out var ml))
+            if (root.TryGetProperty("moduleList", out var ml) && ml.ValueKind == JsonValueKind.Array)
             {
-                TraverseModules(ml, 0, modules);
+                TraverseModules(ml, 0, modules, string.Empty);
             }
 
             return new ProgramCompletionSummary
             {
                 ProgramName = progName,
+                GradeYear = gradeYear,
+                AuditDateTime = auditDateTime,
                 RequiredCredits = reqCred,
                 PassedCredits = passCred,
                 TakingCredits = takeCred,
+                PassedCourseCount = passCount,
+                TakingCourseCount = takeCount,
+                OuterPassedCredits = outerPass,
+                OuterTakingCredits = outerTake,
                 Modules = modules
             };
         }
         catch { return null; }
     }
 
-    private static void TraverseModules(JsonElement arr, int level, List<ProgramModuleItem> list)
+    private static void TraverseModules(JsonElement arr, int level, List<ProgramModuleItem> list, string parentPath)
     {
         foreach (var mod in arr.EnumerateArray())
         {
-            var name = mod.TryGetProperty("nameZh", out var nz) ? nz.GetString() ?? "" : "";
-            double req = mod.TryGetProperty("requireInfo", out var ri) && ri.TryGetProperty("credits", out var rc) ? rc.GetDouble() : 0;
-            double pass = mod.TryGetProperty("completionSummary", out var cs) && cs.TryGetProperty("passedCredits", out var pc) ? pc.GetDouble() : 0;
-            double take = cs.TryGetProperty("takingCredits", out var tc) ? tc.GetDouble() : 0;
+            var name = mod.TryGetProperty("nameZh", out var nz) && nz.ValueKind == JsonValueKind.String ? nz.GetString() ?? "课程模块" : "课程模块";
+            var path = string.IsNullOrEmpty(parentPath) ? name : $"{parentPath}/{name}";
+            double req = mod.TryGetProperty("requireInfo", out var ri) && ri.ValueKind == JsonValueKind.Object
+                && ri.TryGetProperty("credits", out var rc) ? ReadJsonDouble(rc) : 0;
+
+            double pass = 0, take = 0;
+            int passNum = 0, takeNum = 0;
+            if (mod.TryGetProperty("completionSummary", out var cs) && cs.ValueKind == JsonValueKind.Object)
+            {
+                if (cs.TryGetProperty("passedCredits", out var pc)) pass = ReadJsonDouble(pc);
+                if (cs.TryGetProperty("takingCredits", out var tc)) take = ReadJsonDouble(tc);
+                if (cs.TryGetProperty("passedCourseNum", out var pcn) && pcn.TryGetInt32(out int pn)) passNum = pn;
+                if (cs.TryGetProperty("takingCourseNum", out var tcn) && tcn.TryGetInt32(out int tn)) takeNum = tn;
+            }
 
             var takingNames = new List<string>();
             var unrepairedNames = new List<string>();
 
-            if (mod.TryGetProperty("courseList", out var cl))
+            if (mod.TryGetProperty("courseList", out var cl) && cl.ValueKind == JsonValueKind.Array)
             {
                 foreach (var c in cl.EnumerateArray())
                 {
-                    var cName = c.TryGetProperty("nameZh", out var cn) ? cn.GetString() ?? "" : "";
-                    var resType = c.TryGetProperty("resultType", out var rt) ? rt.GetString() ?? "" : "";
-                    double cr = c.TryGetProperty("credits", out var cd) ? cd.GetDouble() : 0;
-                    if (resType == "TAKING") takingNames.Add($"{cName}({cr}分)");
-                    else if (resType == "UNREPAIRED") unrepairedNames.Add($"{cName}({cr}分)");
+                    var cName = c.TryGetProperty("nameZh", out var cn) && cn.ValueKind == JsonValueKind.String ? (cn.GetString() ?? "").Trim() : "";
+                    if (string.IsNullOrEmpty(cName)) continue;
+                    var resType = c.TryGetProperty("resultType", out var rt) && rt.ValueKind == JsonValueKind.String ? rt.GetString() ?? "" : "";
+                    double cr = c.TryGetProperty("credits", out var cd) ? ReadJsonDouble(cd) : 0;
+                    if (resType == "TAKING") takingNames.Add($"{cName}({cr:G}分)");
+                    else if (resType == "UNREPAIRED" && level <= 1) unrepairedNames.Add($"{cName}({cr:G}分)");
                 }
             }
 
             list.Add(new ProgramModuleItem
             {
-                Id = $"{level}-{name}-{list.Count}",
+                Id = path,
                 Name = name,
                 Level = level,
                 RequiredCredits = req,
                 PassedCredits = pass,
                 TakingCredits = take,
+                PassedCourseCount = passNum,
+                TakingCourseCount = takeNum,
                 TakingCourseNames = takingNames,
                 UnrepairedCourseNames = unrepairedNames
             });
 
             if (mod.TryGetProperty("children", out var ch) && ch.ValueKind == JsonValueKind.Array)
             {
-                TraverseModules(ch, level + 1, list);
+                TraverseModules(ch, level + 1, list, path);
             }
         }
     }
 
-    private async Task<List<CourseTextbookItem>> FetchTextbooksAsync(string cookie, string semId, string bizId, string stdId)
+    private async Task<(List<CourseTextbookItem> Items, bool Expired)> FetchTextbooksAsync(string cookie, string semId, string bizId, string stdId)
+    {
+        var url = $"{EamsBaseUrl}/for-std/lesson-textbook/get-data?bizTypeId={bizId}&semesterId={semId}&dataId={stdId}";
+        var (json, expired) = await SendEamsGetAsync(url, NormalizeEamsCookieHeader(cookie)).ConfigureAwait(false);
+        if (expired || string.IsNullOrEmpty(json)) return (new List<CourseTextbookItem>(), expired);
+        return (ParseTextbooksJson(json), false);
+    }
+
+    /// <summary>
+    /// 解析 EAMS 5.0 教材清单 JSON（1:1 复刻 macOS AcademicService.parseTextbooksJSON）。
+    /// 支持嵌套 lessons[].course + textbookAssignMap[courseId] 真实结构，并保留扁平结构兜底。
+    /// </summary>
+    public static List<CourseTextbookItem> ParseTextbooksJson(string json)
     {
         var list = new List<CourseTextbookItem>();
         try
         {
-            var url = $"http://jxglstu.hfut.edu.cn/eams5-student/for-std/lesson-textbook/get-data?bizTypeId={bizId}&semesterId={semId}&dataId={stdId}";
-            var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Add("Cookie", cookie);
-            var json = await (await _client.SendAsync(req)).Content.ReadAsStringAsync();
-
             using var doc = CourseScheduleService.SafeParseJson(json);
-            if (doc != null && doc.RootElement.TryGetProperty("lessons", out var lessons))
+            if (doc == null || !doc.RootElement.TryGetProperty("lessons", out var lessons) || lessons.ValueKind != JsonValueKind.Array)
+                return list;
+
+            JsonElement tbMap = default;
+            bool hasTbMap = doc.RootElement.TryGetProperty("textbookAssignMap", out tbMap) && tbMap.ValueKind == JsonValueKind.Object;
+
+            foreach (var l in lessons.EnumerateArray())
             {
-                foreach (var l in lessons.EnumerateArray())
+                if (l.ValueKind != JsonValueKind.Object) continue;
+
+                // 真实 EAMS 5.0 嵌套结构：lessons[].course
+                if (l.TryGetProperty("course", out var course) && course.ValueKind == JsonValueKind.Object)
                 {
-                    var cName = l.TryGetProperty("courseName", out var cn) ? cn.GetString() ?? "" : "";
-                    var cCode = l.TryGetProperty("courseCode", out var cc) ? cc.GetString() ?? "" : "";
-                    var lCode = l.TryGetProperty("lessonCode", out var lc) ? lc.GetString() ?? "" : "";
-                    double cred = l.TryGetProperty("credits", out var cr) ? cr.GetDouble() : 0;
-                    var type = l.TryGetProperty("courseType", out var ct) ? ct.GetString() ?? "" : "";
-                    var exam = l.TryGetProperty("examMode", out var em) ? em.GetString() ?? "考试" : "考试";
-                    var dept = l.TryGetProperty("department", out var dp) ? dp.GetString() ?? "" : "";
-                    var book = l.TryGetProperty("textbook", out var tb) ? tb.GetString() ?? "" : "";
+                    var cName = GetJsonString(course, "nameZh").Trim();
+                    if (string.IsNullOrEmpty(cName)) continue;
+
+                    string courseIdStr = string.Empty;
+                    if (course.TryGetProperty("id", out var cidProp))
+                    {
+                        courseIdStr = cidProp.ValueKind == JsonValueKind.Number
+                            ? cidProp.GetRawText()
+                            : (cidProp.GetString() ?? string.Empty);
+                    }
+
+                    var cCode = GetJsonString(course, "code");
+                    var lCode = GetJsonString(l, "code");
+                    double cred = course.TryGetProperty("credits", out var cr) ? ReadJsonDouble(cr) : 0;
+
+                    var courseType = GetNestedNameZh(course, "courseType");
+                    if (string.IsNullOrEmpty(courseType)) courseType = "专业/通识课";
+
+                    var examMode = GetNestedNameZh(l, "examMode");
+                    if (string.IsNullOrEmpty(examMode)) examMode = GetNestedNameZh(course, "defaultExamMode");
+                    if (string.IsNullOrEmpty(examMode)) examMode = "考试";
+
+                    var dept = GetNestedNameZh(l, "openDepartment");
+                    if (string.IsNullOrEmpty(dept)) dept = GetNestedNameZh(course, "defaultOpenDepart");
+
+                    string rawTb = string.Empty;
+                    string rawSpecial = string.Empty;
+                    if (hasTbMap && !string.IsNullOrEmpty(courseIdStr)
+                        && tbMap.TryGetProperty(courseIdStr, out var tbEntry) && tbEntry.ValueKind == JsonValueKind.Object)
+                    {
+                        rawTb = StripHtml(GetJsonString(tbEntry, "textbook"));
+                        rawSpecial = StripHtml(GetJsonString(tbEntry, "specialTextbook"));
+                    }
+
+                    string rawSched = string.Empty;
+                    if (l.TryGetProperty("scheduleText", out var st) && st.ValueKind == JsonValueKind.Object
+                        && st.TryGetProperty("dateTimePlacePersonText", out var dtp) && dtp.ValueKind == JsonValueKind.Object)
+                    {
+                        rawSched = StripHtml(GetJsonString(dtp, "textZh"));
+                    }
+
+                    list.Add(new CourseTextbookItem
+                    {
+                        Id = $"{cCode}-{lCode}",
+                        CourseName = cName,
+                        CourseCode = cCode,
+                        LessonCode = lCode,
+                        Credits = cred,
+                        CourseType = courseType,
+                        ExamMode = examMode,
+                        Department = dept,
+                        TextbookName = rawTb,
+                        ReferenceBookName = rawSpecial,
+                        ScheduleSummary = rawSched
+                    });
+                }
+                else
+                {
+                    // 扁平字段兜底
+                    var cName = GetJsonString(l, "courseName").Trim();
+                    if (string.IsNullOrEmpty(cName)) continue;
+                    var cCode = GetJsonString(l, "courseCode");
+                    var lCode = GetJsonString(l, "lessonCode");
+                    double cred = l.TryGetProperty("credits", out var cr) ? ReadJsonDouble(cr) : 0;
+                    var type = GetJsonString(l, "courseType");
+                    var exam = GetJsonString(l, "examMode");
+                    if (string.IsNullOrEmpty(exam)) exam = "考试";
+                    var dept = GetJsonString(l, "department");
+                    var book = StripHtml(GetJsonString(l, "textbook"));
 
                     list.Add(new CourseTextbookItem
                     {
@@ -1493,39 +1888,111 @@ public sealed class AcademicService
         return list;
     }
 
-    private async Task<List<LessonSurveyItem>> FetchSurveysAsync(string cookie, string semId, string stdId)
+    private async Task<(List<LessonSurveyItem> Items, bool Expired)> FetchSurveysAsync(string cookie, string semId, string stdId)
+    {
+        var url = $"{EamsBaseUrl}/for-std/lesson-survey/{semId}/search/{stdId}";
+        var (json, expired) = await SendEamsGetAsync(url, NormalizeEamsCookieHeader(cookie)).ConfigureAwait(false);
+        if (expired || string.IsNullOrEmpty(json)) return (new List<LessonSurveyItem>(), expired);
+        return (ParseLessonSurveysJson(json), false);
+    }
+
+    /// <summary>
+    /// 解析 EAMS 5.0 评教任务 JSON（1:1 复刻 macOS AcademicService.parseLessonSurveysJSON）。
+    /// </summary>
+    public static List<LessonSurveyItem> ParseLessonSurveysJson(string json)
     {
         var list = new List<LessonSurveyItem>();
         try
         {
-            var url = $"http://jxglstu.hfut.edu.cn/eams5-student/for-std/lesson-survey/{semId}/search/{stdId}";
-            var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Add("Cookie", cookie);
-            var json = await (await _client.SendAsync(req)).Content.ReadAsStringAsync();
-
             using var doc = CourseScheduleService.SafeParseJson(json);
-            if (doc != null && doc.RootElement.TryGetProperty("forStdLessonSurveySearchVms", out var vms))
+            if (doc == null || !doc.RootElement.TryGetProperty("forStdLessonSurveySearchVms", out var vms) || vms.ValueKind != JsonValueKind.Array)
+                return list;
+
+            foreach (var vm in vms.EnumerateArray())
             {
-                foreach (var vm in vms.EnumerateArray())
+                if (vm.ValueKind != JsonValueKind.Object) continue;
+
+                var lCode = GetJsonString(vm, "code");
+                if (string.IsNullOrEmpty(lCode)) lCode = GetJsonString(vm, "lessonCode");
+
+                var cName = GetNestedNameZh(vm, "course");
+                if (string.IsNullOrEmpty(cName)) cName = GetJsonString(vm, "courseName");
+                if (string.IsNullOrEmpty(cName)) cName = "未命名课程";
+
+                var openEnd = GetJsonString(vm, "openEndTimeContent");
+                var pending = new List<string>();
+                var completed = new List<string>();
+
+                if (vm.TryGetProperty("lessonSurveyTasks", out var tasks) && tasks.ValueKind == JsonValueKind.Array)
                 {
-                    var cName = vm.TryGetProperty("courseName", out var cn) ? cn.GetString() ?? "" : "";
-                    var lCode = vm.TryGetProperty("lessonCode", out var lc) ? lc.GetString() ?? "" : "";
-                    list.Add(new LessonSurveyItem
+                    foreach (var t in tasks.EnumerateArray())
                     {
-                        Id = lCode,
-                        LessonCode = lCode,
-                        CourseName = cName
-                    });
+                        if (t.ValueKind != JsonValueKind.Object) continue;
+                        bool submitted = t.TryGetProperty("submitted", out var sub) && sub.ValueKind == JsonValueKind.True;
+                        string tName = "任课教师";
+                        if (t.TryGetProperty("teacher", out var teacher) && teacher.ValueKind == JsonValueKind.Object)
+                        {
+                            var pn = GetNestedNameZh(teacher, "person");
+                            if (!string.IsNullOrEmpty(pn)) tName = pn;
+                        }
+                        if (submitted) completed.Add(tName);
+                        else pending.Add(tName);
+                    }
                 }
+
+                list.Add(new LessonSurveyItem
+                {
+                    Id = lCode,
+                    LessonCode = lCode,
+                    CourseName = cName,
+                    OpenEndTimeText = openEnd,
+                    PendingTeachers = pending,
+                    CompletedTeachers = completed
+                });
             }
         }
         catch { }
         return list;
     }
 
+    private static string GetJsonString(JsonElement obj, string prop)
+    {
+        if (obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(prop, out var val))
+        {
+            if (val.ValueKind == JsonValueKind.String) return val.GetString() ?? string.Empty;
+        }
+        return string.Empty;
+    }
+
+    private static string GetNestedNameZh(JsonElement obj, string prop)
+    {
+        if (obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(prop, out var nested) && nested.ValueKind == JsonValueKind.Object)
+            return GetJsonString(nested, "nameZh");
+        return string.Empty;
+    }
+
+    private static double ReadJsonDouble(JsonElement elem)
+    {
+        if (elem.ValueKind == JsonValueKind.Number && elem.TryGetDouble(out var d)) return d;
+        if (elem.ValueKind == JsonValueKind.String && double.TryParse(elem.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sd)) return sd;
+        return 0.0;
+    }
+
+    private static string StripHtml(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return string.Empty;
+        var s = Regex.Replace(input, @"<br\s*/?>", " · ", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"<[^>]+>", string.Empty);
+        s = System.Net.WebUtility.HtmlDecode(s).Replace('\u00A0', ' ');
+        var lines = s.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim())
+            .Where(line => line.Length > 0);
+        return string.Join(" ", lines).Trim(' ', '·');
+    }
+
     private static string CleanHtml(string html)
     {
-        return Regex.Replace(html, "<.*?>", "").Trim();
+        return StripHtml(html);
     }
 
     private void SaveCache()
@@ -1556,6 +2023,17 @@ public sealed class AcademicService
         // 与 macOS 一致：已缓存的成绩/考试视为已知，避免升级或重启后把历史数据当新出分刷屏
         var snapshot = LatestData;
         if (snapshot == null) return;
+
+        // 自愈清洗旧版 ParseGradesHtml 遗留在缓存中的非学期脏分组记录
+        if (snapshot.AllGrades.Count > 0)
+        {
+            var cleaned = SanitizeGrades(snapshot.AllGrades);
+            if (cleaned.Count != snapshot.AllGrades.Count)
+            {
+                snapshot.AllGrades = cleaned;
+                SaveCache();
+            }
+        }
 
         if (SettingsManager.Shared.NotifiedGradeIds.Count == 0 && snapshot.AllGrades.Count > 0)
         {

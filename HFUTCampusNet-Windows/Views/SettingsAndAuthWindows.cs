@@ -138,6 +138,13 @@ public class SettingsWindow : Window
 
     public void ShowWindow()
     {
+        CampusMainWindow.Shared.ShowSettings();
+    }
+
+    public void ShowSettings() => CampusMainWindow.Shared.ShowSettings();
+
+    private void LegacyShowWindow()
+    {
         ThemeManager.Shared.ApplyWindowTheme(this);
         LoadSettings();
         if (WindowState == WindowState.Minimized)
@@ -145,8 +152,6 @@ public class SettingsWindow : Window
         Show();
         Activate();
     }
-
-    public void ShowSettings() => ShowWindow();
 
     private UIElement BuildContent()
     {
@@ -1305,7 +1310,51 @@ public class UnifiedLoginWebWindow : Window
         }
     }
 
-    public void ShowLoginWindow(string serviceName = "统一身份认证", string? targetUrl = null, Action<bool, string>? callback = null)
+    public async Task ClearCasLoginCookiesAsync()
+    {
+        try
+        {
+            if (_webView.CoreWebView2 == null) return;
+            var cookieManager = _webView.CoreWebView2.CookieManager;
+            var targetUrls = new[]
+            {
+                "https://cas.hfut.edu.cn/cas/login",
+                "https://cas.hfut.edu.cn/cas/",
+                "https://cas.hfut.edu.cn/",
+                "https://hfut.edu.cn/",
+                "http://jxglstu.hfut.edu.cn/eams5-student/",
+                "http://jxglstu.hfut.edu.cn/"
+            };
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var url in targetUrls)
+            {
+                try
+                {
+                    var cookies = await cookieManager.GetCookiesAsync(url);
+                    if (cookies == null) continue;
+                    foreach (var c in cookies)
+                    {
+                        var dom = (c.Domain ?? string.Empty).Trim().TrimStart('.').ToLowerInvariant();
+                        var name = (c.Name ?? string.Empty).ToUpperInvariant();
+                        bool isCasCookie = (dom == "cas.hfut.edu.cn" || dom == "hfut.edu.cn") && (name == "CASTGC" || name == "TGC");
+                        bool isEamsCookie = dom.Contains("jxglstu.hfut.edu.cn") && (name == "SESSION" || name == "SRVID");
+                        if (!isCasCookie && !isEamsCookie) continue;
+
+                        var key = $"{c.Name}|{c.Domain}|{c.Path}";
+                        if (seen.Add(key))
+                        {
+                            cookieManager.DeleteCookie(c);
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    public async void ShowLoginWindow(string serviceName = "统一身份认证", string? targetUrl = null, Action<bool, string>? callback = null)
     {
         Title = $"{serviceName} - 合工大校园助手";
         _statusText.Text = $"正在加载 {serviceName}...";
@@ -1319,11 +1368,8 @@ public class UnifiedLoginWebWindow : Window
         }
         else if (_webView.CoreWebView2 != null)
         {
-            var cur = _webView.Source?.ToString() ?? "";
-            if (string.IsNullOrEmpty(cur) || cur == "about:blank")
-            {
-                _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login?service=https%3A%2F%2Fcas.hfut.edu.cn%2Fcas%2Flogin");
-            }
+            await ClearCasLoginCookiesAsync();
+            _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login");
         }
     }
 
@@ -1362,7 +1408,8 @@ public class UnifiedLoginWebWindow : Window
         Activate();
 
         await _webView.EnsureCoreWebView2Async();
-        _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login?service=https%3A%2F%2Fcas.hfut.edu.cn%2Fcas%2Flogin");
+        await ClearCasLoginCookiesAsync();
+        _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login");
     }
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
@@ -1452,6 +1499,40 @@ public class UnifiedLoginWebWindow : Window
 
         try
         {
+            string currentUrl = _webView.Source?.ToString() ?? "";
+
+            // 0. 非手动强制检测时，先校验页面 DOM：若仍停留在可见密码输入框登录页，绝不误抓残留旧 Cookie
+            bool hasSuccessText = false;
+            if (!force)
+            {
+                bool hasPwdInput = TrustedLoginPage.IsCasLogin(currentUrl);
+                try
+                {
+                    var domCheckJs = @"(function() {
+                        var pwd = document.querySelector('input[type=""password""], #pwd');
+                        var hasPwd = !!(pwd && pwd.offsetParent !== null);
+                        var bodyText = document.body ? document.body.innerText : '';
+                        var hasSuccess = bodyText.indexOf('登录成功') !== -1 || bodyText.indexOf('Log In Successful') !== -1 || bodyText.indexOf('退出') !== -1 || bodyText.indexOf('注销') !== -1;
+                        return JSON.stringify({ hasPwd: hasPwd, hasSuccess: hasSuccess });
+                    })()";
+                    var domRes = await _webView.ExecuteScriptAsync(domCheckJs);
+                    if (!string.IsNullOrWhiteSpace(domRes) && domRes != "null")
+                    {
+                        string domJson = domRes;
+                        if (domJson.StartsWith("\"") && domJson.EndsWith("\""))
+                            domJson = JsonSerializer.Deserialize<string>(domRes) ?? domRes;
+                        using var domDoc = JsonDocument.Parse(domJson);
+                        if (domDoc.RootElement.TryGetProperty("hasPwd", out var hp))
+                            hasPwdInput = hp.GetBoolean();
+                        if (domDoc.RootElement.TryGetProperty("hasSuccess", out var hs))
+                            hasSuccessText = hs.GetBoolean();
+                    }
+                }
+                catch { }
+
+                if (hasPwdInput) return;
+            }
+
             // 1. 收集 WebView2 中的所有可用 Cookie（涵盖空字符串全局查询与多域名探针）
             var allCookies = new List<CoreWebView2Cookie>();
             try
@@ -1462,7 +1543,6 @@ public class UnifiedLoginWebWindow : Window
             }
             catch { }
 
-            string currentUrl = _webView.Source?.ToString() ?? "";
             string[] probeUrls = new[]
             {
                 "https://cas.hfut.edu.cn",
@@ -1501,40 +1581,40 @@ public class UnifiedLoginWebWindow : Window
                 catch { }
             }
 
-            // 2. 匹配 CAS TGC 凭证（同时兼容 CASTGC、TGC、包含 TGC 字样、或者包含 TGT- 票据值的 Cookie）
-            var tgcCookie = allCookies.FirstOrDefault(c =>
+            static bool IsCookieNotExpired(CoreWebView2Cookie c)
+            {
+                if (c.IsSession) return true;
+                var exp = c.Expires;
+                if (exp == DateTime.MinValue || exp.Year <= 1970) return true;
+                return exp.ToUniversalTime() > DateTime.UtcNow;
+            }
+
+            // 2. 匹配未过期的 CAS TGC 凭证（优先 cas.hfut.edu.cn 精确匹配 CASTGC / TGC）
+            var validCookies = allCookies.Where(c => !string.IsNullOrWhiteSpace(c.Value) && IsCookieNotExpired(c)).ToList();
+            var tgcCookie = validCookies.FirstOrDefault(c =>
+                (c.Name.Equals("CASTGC", StringComparison.OrdinalIgnoreCase) ||
+                 c.Name.Equals("TGC", StringComparison.OrdinalIgnoreCase)) &&
+                c.Domain.Contains("cas.hfut.edu.cn", StringComparison.OrdinalIgnoreCase) &&
+                c.Value.Length > 8);
+
+            tgcCookie ??= validCookies.FirstOrDefault(c =>
                 (c.Name.Equals("CASTGC", StringComparison.OrdinalIgnoreCase) ||
                  c.Name.Equals("TGC", StringComparison.OrdinalIgnoreCase) ||
                  c.Name.IndexOf("CASTGC", StringComparison.OrdinalIgnoreCase) >= 0 ||
                  c.Name.IndexOf("TGC", StringComparison.OrdinalIgnoreCase) >= 0) &&
                 c.Domain.Contains("hfut.edu.cn", StringComparison.OrdinalIgnoreCase) &&
-                !string.IsNullOrWhiteSpace(c.Value) &&
                 c.Value.Length > 8);
 
-            // 兜底：如果未按名字匹配到，检查 Value 中是否包含标准 CAS TGT 票据头 "TGT-"
-            if (tgcCookie == null)
-            {
-                tgcCookie = allCookies.FirstOrDefault(c =>
-                    !string.IsNullOrWhiteSpace(c.Value) &&
-                    (c.Value.StartsWith("TGT-", StringComparison.OrdinalIgnoreCase) || c.Value.Contains("TGT-")));
-            }
+            // 兜底：检查 Value 中是否包含标准 CAS TGT 票据头 "TGT-"
+            tgcCookie ??= validCookies.FirstOrDefault(c =>
+                c.Value.StartsWith("TGT-", StringComparison.OrdinalIgnoreCase) || c.Value.Contains("TGT-"));
 
-            // 3. 同时提取教务系统的 SESSION 与 SRVID Cookie
-            var jxSessionCookie = allCookies.FirstOrDefault(c =>
-                c.Name.Equals("SESSION", StringComparison.OrdinalIgnoreCase) &&
-                c.Domain.Contains("jxglstu.hfut.edu.cn", StringComparison.OrdinalIgnoreCase));
-            var jxSrvidCookie = allCookies.FirstOrDefault(c =>
-                c.Name.Equals("SRVID", StringComparison.OrdinalIgnoreCase) &&
-                c.Domain.Contains("jxglstu.hfut.edu.cn", StringComparison.OrdinalIgnoreCase));
-
-            if (jxSessionCookie != null && !string.IsNullOrWhiteSpace(jxSessionCookie.Value))
-            {
-                var cookieHeader = jxSrvidCookie != null && !string.IsNullOrWhiteSpace(jxSrvidCookie.Value)
-                    ? $"SESSION={jxSessionCookie.Value}; SRVID={jxSrvidCookie.Value}"
-                    : $"SESSION={jxSessionCookie.Value}";
-                SettingsManager.Shared.CourseSessionCookie = cookieHeader;
-                SettingsManager.Shared.Save();
-            }
+            // 3. 若未确认认证页面特征，非强制模式下暂不触发（等待页面跳转或成功文案）
+            bool isAuthenticatedServiceHost = currentUrl.Contains("one.hfut.edu.cn", StringComparison.OrdinalIgnoreCase)
+                || currentUrl.Contains("i.hfut.edu.cn", StringComparison.OrdinalIgnoreCase)
+                || currentUrl.Contains("jxglstu.hfut.edu.cn", StringComparison.OrdinalIgnoreCase);
+            bool authContextConfirmed = force || hasSuccessText || isAuthenticatedServiceHost || tgcCookie != null;
+            if (!authContextConfirmed) return;
 
             // 4. 从当前页面 DOM 中尝试提取学生信息（学号 10 位，例如 2024218441）
             try
@@ -1577,6 +1657,7 @@ public class UnifiedLoginWebWindow : Window
                     await Task.Delay(400);
                     var retryCookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync("https://cas.hfut.edu.cn/cas/login");
                     tgcCookie = retryCookies?.FirstOrDefault(c =>
+                        IsCookieNotExpired(c) &&
                         (c.Name.Equals("CASTGC", StringComparison.OrdinalIgnoreCase) ||
                          c.Name.Equals("TGC", StringComparison.OrdinalIgnoreCase) ||
                          c.Name.IndexOf("tgc", StringComparison.OrdinalIgnoreCase) >= 0) &&
@@ -1585,13 +1666,16 @@ public class UnifiedLoginWebWindow : Window
                 catch { }
             }
 
-            // 6. 命中 TGC 凭证：立即启动后台全量服务刷新链路
+            // 6. 命中 TGC 凭证：立即启动后台全量服务刷新链路（优先用新 TGC 换取全新教务 SESSION）
             if (tgcCookie != null && !string.IsNullOrWhiteSpace(tgcCookie.Value))
             {
                 _hasInterceptedAuth = true;
-                SettingsManager.Shared.CasTgcCookie = tgcCookie.Value;
+                var normalizedTgc = CampusDiagnosticsRunner.NormalizeTgcValue(tgcCookie.Value);
+                SettingsManager.Shared.CasTgcCookie = normalizedTgc;
                 SettingsManager.Shared.Save();
                 AppEvents.RaiseAuthStatusUpdated();
+                CampusAppStore.Shared.SyncAllSnapshots();
+                _ = CampusAppStore.Shared.CheckLoginValidityAsync(showToastOnFinish: false);
 
                 _statusText.Text = "✅ 已捕获统一认证凭证！正在换取慧新生活与教务授权...";
                 _statusDetailText.Text = $"凭证: {tgcCookie.Name} · 校园服务正在后台同步，完成后此窗口会自动关闭";
@@ -1607,7 +1691,7 @@ public class UnifiedLoginWebWindow : Window
                         await ElectricityService.Shared.ObtainHuiXinTokenAsync();
                         ElectricityService.Shared.FetchData();
                         CampusCardService.Shared.FetchData();
-                        await CourseScheduleService.Shared.ExchangeCasTicketForEamsSessionAsync(tgcCookie.Value);
+                        await CourseScheduleService.Shared.ExchangeCasTicketForEamsSessionAsync(normalizedTgc, triggerBackgroundSync: false);
                         AppEvents.InvokeOnUI(() =>
                         {
                             UpdateStep(1, StepStatus.Success);
@@ -1620,6 +1704,11 @@ public class UnifiedLoginWebWindow : Window
                         _ = StudentPortraitEatService.Shared.SyncAsync();
                         _ = LibraryBorrowManager.Shared.SyncWithRemoteAsync(forceSSO: true);
                         AppEvents.RaiseAuthStatusUpdated();
+                        AppEvents.InvokeOnUI(() =>
+                        {
+                            CampusAppStore.Shared.SyncAllSnapshots();
+                            _ = CampusAppStore.Shared.CheckLoginValidityAsync(showToastOnFinish: false);
+                        });
                     }
                     catch { }
 
