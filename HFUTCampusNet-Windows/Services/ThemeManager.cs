@@ -45,6 +45,8 @@ public sealed class ThemeManager
 
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    private const int DWMWCP_ROUND = 2;
 
     public bool IsDarkTheme { get; private set; } = true;
     public event Action? ThemeChanged;
@@ -127,6 +129,9 @@ public sealed class ThemeManager
                 // 回退到早期 Win10 的属性 19
                 DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref isDark, sizeof(int));
             }
+            // Win11 原生圆角窗口（Win10 上会静默返回非零值并忽略）
+            int cornerPref = DWMWCP_ROUND;
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int));
         }
 
         if (window.IsLoaded)
@@ -233,6 +238,81 @@ public sealed class ThemeManager
     public Brush TableGridLineBrush => IsDarkTheme
         ? new SolidColorBrush(Color.FromArgb(35, 255, 255, 255))
         : new SolidColorBrush(Color.FromArgb(25, 0, 0, 0));
+
+    // --- Liquid Glass 3.0 专属语义画刷与色板 ---
+
+    public Brush SidebarBackground => FrozenBrush(IsDarkTheme
+        ? Color.FromArgb(235, 28, 30, 38)
+        : Color.FromArgb(232, 240, 242, 247));
+
+    public Brush GlassCardBackground => FrozenBrush(IsDarkTheme
+        ? Color.FromArgb(215, 38, 41, 52)
+        : Color.FromArgb(232, 255, 255, 255));
+
+    public Brush GlassCardHoverBackground => FrozenBrush(IsDarkTheme
+        ? Color.FromArgb(235, 48, 52, 66)
+        : Color.FromArgb(248, 255, 255, 255));
+
+    public Brush GlassCardBorder => FrozenBrush(IsDarkTheme
+        ? Color.FromArgb(42, 255, 255, 255)
+        : Color.FromArgb(22, 0, 0, 0));
+
+    public Brush ContentCardBackground => FrozenBrush(IsDarkTheme
+        ? Color.FromArgb(145, 44, 48, 60)
+        : Color.FromArgb(185, 255, 255, 255));
+
+    public Brush ContentCardBorder => FrozenBrush(IsDarkTheme
+        ? Color.FromArgb(28, 255, 255, 255)
+        : Color.FromArgb(18, 0, 0, 0));
+
+    public Brush PillBackground => FrozenBrush(IsDarkTheme
+        ? Color.FromArgb(34, 255, 255, 255)
+        : Color.FromArgb(16, 0, 0, 0));
+
+    public Brush SegmentTrackBackground => FrozenBrush(IsDarkTheme
+        ? Color.FromArgb(45, 255, 255, 255)
+        : Color.FromArgb(20, 0, 0, 0));
+
+    public Brush SegmentActiveBackground => FrozenBrush(IsDarkTheme
+        ? Color.FromRgb(64, 69, 86)
+        : Color.FromRgb(255, 255, 255));
+
+    public Brush AmbientOverlayBrush
+    {
+        get
+        {
+            var brush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 1)
+            };
+            brush.GradientStops.Add(new GradientStop(
+                IsDarkTheme ? Color.FromArgb(28, 10, 132, 255) : Color.FromArgb(20, 0, 122, 255), 0.0));
+            brush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 0.52));
+            brush.GradientStops.Add(new GradientStop(
+                IsDarkTheme ? Color.FromArgb(20, 48, 176, 199) : Color.FromArgb(14, 48, 176, 199), 1.0));
+            brush.Freeze();
+            return brush;
+        }
+    }
+
+    public Color ColorBlue => IsDarkTheme ? Color.FromRgb(10, 132, 255) : Color.FromRgb(0, 122, 255);
+    public Color ColorIndigo => IsDarkTheme ? Color.FromRgb(94, 92, 230) : Color.FromRgb(88, 86, 214);
+    public Color ColorPurple => IsDarkTheme ? Color.FromRgb(191, 90, 242) : Color.FromRgb(175, 82, 222);
+    public Color ColorOrange => IsDarkTheme ? Color.FromRgb(255, 159, 10) : Color.FromRgb(255, 149, 0);
+    public Color ColorTeal => IsDarkTheme ? Color.FromRgb(64, 200, 224) : Color.FromRgb(48, 176, 199);
+    public Color ColorGreen => IsDarkTheme ? Color.FromRgb(48, 209, 88) : Color.FromRgb(52, 199, 89);
+    public Color ColorRed => IsDarkTheme ? Color.FromRgb(255, 69, 58) : Color.FromRgb(255, 59, 48);
+    public Color ColorBrown => IsDarkTheme ? Color.FromRgb(172, 142, 104) : Color.FromRgb(162, 132, 94);
+    public Color ColorCyan => IsDarkTheme ? Color.FromRgb(100, 210, 255) : Color.FromRgb(50, 173, 230);
+    public Color ColorPink => IsDarkTheme ? Color.FromRgb(255, 55, 95) : Color.FromRgb(255, 45, 85);
+
+    private static SolidColorBrush FrozenBrush(Color color)
+    {
+        var b = new SolidColorBrush(color);
+        b.Freeze();
+        return b;
+    }
 
     private void UpdateApplicationThemeResources()
     {
