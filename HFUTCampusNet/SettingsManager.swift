@@ -74,6 +74,7 @@ public class SettingsManager {
         static let powerSaverStudyRoomSec = "campus_power_saver_studyroom_sec"
         static let powerSaverPauseCarousel = "campus_power_saver_pause_carousel"        // 暂停状态栏轮播
         static let powerSaverPauseScreenSleep = "campus_power_saver_pause_screen_sleep" // 息屏/睡眠时暂停监测
+        static let hasCompletedOnboarding = "campus_has_completed_onboarding"
     }
 
     private init() {
@@ -248,6 +249,19 @@ public class SettingsManager {
     public var autoLoginPortal: Bool {
         get { defaults.bool(forKey: Keys.autoLoginPortal) }
         set { defaults.set(newValue, forKey: Keys.autoLoginPortal) }
+    }
+
+    public var hasCompletedOnboarding: Bool {
+        get { defaults.bool(forKey: Keys.hasCompletedOnboarding) }
+        set { defaults.set(newValue, forKey: Keys.hasCompletedOnboarding) }
+    }
+
+    public var isFirstLaunchNeedingOnboarding: Bool {
+        if hasCompletedOnboarding { return false }
+        let noCookie = (sessionCookie == nil || sessionCookie?.isEmpty == true)
+            && (casTgcCookie == nil || casTgcCookie?.isEmpty == true)
+        let noPassword = portalPassword.isEmpty && casPassword.isEmpty
+        return noCookie && noPassword
     }
 
     public var courseStudentId: String {

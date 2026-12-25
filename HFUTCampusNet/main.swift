@@ -28,9 +28,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, CampusNetworkClientDelegate 
         AcademicService.shared.startMonitoring()
         EmptyClassroomService.shared.startMonitoring()
 
+        if ProcessInfo.processInfo.arguments.contains("--show-main") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                CampusMainWindowController.shared.show(section: .dashboard)
+            }
+        }
+
         if ProcessInfo.processInfo.arguments.contains("--show-settings") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 SettingsWindowController.shared.showSettings()
+            }
+        }
+
+        if ProcessInfo.processInfo.arguments.contains("--show-onboarding") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                CampusOnboardingWindowController.shared.showOnboarding()
             }
         }
 
@@ -41,19 +53,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, CampusNetworkClientDelegate 
             }
         }
 
-        // 如果既没有自服务 Cookie，也没有配置密码，延迟 1 秒提示打开设置
-        let noCookie = SettingsManager.shared.sessionCookie == nil || SettingsManager.shared.sessionCookie?.isEmpty == true
-        let noPassword = SettingsManager.shared.portalPassword.isEmpty && SettingsManager.shared.casPassword.isEmpty
-        if noCookie && noPassword {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                SettingsWindowController.shared.showSettings()
+        // 初次启动且尚未配置账号/会话时，打开苹果风分步新手引导
+        if SettingsManager.shared.isFirstLaunchNeedingOnboarding {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                CampusOnboardingWindowController.shared.showOnboarding()
             }
+        } else if !SettingsManager.shared.hasCompletedOnboarding {
+            SettingsManager.shared.hasCompletedOnboarding = true
         }
     }
 
     func clientDidUpdate(data: CampusNetworkData) {
         MenubarController.shared.updateData(data)
         DesktopWidgetController.shared.updateData(data)
+        CampusMainWindowController.shared.updateNetworkData(data)
     }
 
     func clientDidFail(error: String) {
@@ -61,6 +74,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CampusNetworkClientDelegate 
         data.errorMessage = error
         MenubarController.shared.updateData(data)
         DesktopWidgetController.shared.updateData(data)
+        CampusMainWindowController.shared.updateNetworkData(data)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
