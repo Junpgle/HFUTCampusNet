@@ -465,6 +465,12 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
             self.clearPreviousAccountDataIfNeeded()
             if let confirmedTGC {
                 SettingsManager.shared.casTgcCookie = confirmedTGC
+                if #available(macOS 13.0, *) {
+                    Task { @MainActor in
+                        CampusAppStore.shared.syncAllSnapshots()
+                        CampusAppStore.shared.checkLoginValidity(showToastOnFinish: false)
+                    }
+                }
             }
             self.startAccountDataRefresh(cookies: cookies, sessionToken: sessionToken)
         }
@@ -703,6 +709,13 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
                 subtitle: electricitySyncFailure == nil ? "课表、宿舍电费、校园网与历史统计已自动刷新" : (electricitySyncFailure ?? "电费查询失败"),
                 body: electricitySyncFailure == nil ? "可在顶部状态栏、桌面组件及历史分析窗口中查看全部数据。" : "请在设置中检查校区、楼栋、房间号与端口；错误：\(electricitySyncFailure ?? "未知错误")"
             )
+
+            if #available(macOS 13.0, *) {
+                Task { @MainActor in
+                    CampusAppStore.shared.syncAllSnapshots()
+                    CampusAppStore.shared.checkLoginValidity(showToastOnFinish: false)
+                }
+            }
 
             // 3 秒后自动关闭并打开桌面组件
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
