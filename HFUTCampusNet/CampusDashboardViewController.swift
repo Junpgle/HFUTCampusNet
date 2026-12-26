@@ -292,7 +292,32 @@ public struct CampusDashboardView: View {
                     store.openStudentPortrait()
                 }
                 .campusStaggeredAppear(index: 7, yOffset: 10)
+
+                ai4sTile
+                    .campusStaggeredAppear(index: 7, yOffset: 10)
             }
+        }
+    }
+
+    private var ai4sTile: some View {
+        let val: String
+        let detail: String
+        if let snap = store.ai4sSnapshot {
+            val = "\(snap.apiKeys.count) 个 Key"
+            let tokens = AI4SNumberFormatter.formatTokens(snap.usageSummary30d.totalTokens)
+            detail = "\(snap.allSelectableModelIds.count) 个可用模型 · 30天 \(tokens) tok"
+        } else {
+            val = "模型与 API"
+            detail = "API Key 管理 · 模型广场 · 试验场"
+        }
+        return BentoCardButton(
+            title: "AI4S 模型",
+            symbol: "cpu",
+            accent: .mint,
+            value: val,
+            detail: detail
+        ) {
+            store.openAI4SModels()
         }
     }
 

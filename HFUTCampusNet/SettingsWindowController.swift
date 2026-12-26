@@ -1041,6 +1041,8 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
         SettingsManager.shared.sessionCookie = nil
         SettingsManager.shared.courseSessionCookie = nil
         SettingsManager.shared.casTgcCookie = nil
+        SettingsManager.shared.ai4sSessionCookie = nil
+        AI4SModelService.shared.clearCache()
         if !preserveUnifiedLoginSession {
             UnifiedLoginWebViewController.invalidateAccountSession()
         }

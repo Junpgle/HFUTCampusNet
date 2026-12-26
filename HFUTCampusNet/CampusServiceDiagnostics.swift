@@ -13,6 +13,7 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
     case oneForm
     case ehallPortrait
     case library
+    case ai4sModels
 
     public var id: String { rawValue }
 
@@ -27,6 +28,7 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
         case .oneForm: return "一表通排名服务"
         case .ehallPortrait: return "EHALL 综合画像"
         case .library: return "图书馆与 OPAC"
+        case .ai4sModels: return "AI4S 科研模型平台"
         }
     }
 
@@ -41,6 +43,7 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
         case .oneForm: return URL(string: "https://oneform.hfut.edu.cn/")!
         case .ehallPortrait: return URL(string: "https://ehall.hfut.edu.cn/")!
         case .library: return URL(string: "https://lib.hfut.edu.cn/")!
+        case .ai4sModels: return URL(string: "http://172.31.243.207/auth/config")!
         }
     }
 
@@ -63,6 +66,7 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
         case .oneForm: return "chart.bar.doc.horizontal"
         case .ehallPortrait: return "person.text.rectangle.fill"
         case .library: return "books.vertical.fill"
+        case .ai4sModels: return "cpu"
         }
     }
 
@@ -77,6 +81,7 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
         case .oneForm: return .mint
         case .ehallPortrait: return .teal
         case .library: return .brown
+        case .ai4sModels: return .mint
         }
     }
 
@@ -104,6 +109,8 @@ public enum CampusDiagnosticServiceID: String, CaseIterable, Identifiable, Hasha
             return [.jwglApp, .eamsCourse, .casSSO]
         case .library:
             return [.library, .casSSO]
+        case .ai4sModels:
+            return [.ai4sModels, .casSSO]
         }
     }
 }
@@ -286,6 +293,14 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
         _ service: CampusDiagnosticServiceID,
         completion: @escaping (CampusDiagnosticItemResult) -> Void
     ) {
+        diagnoseAttempt(service, remainingRetries: service == .ai4sModels ? 1 : 0, completion: completion)
+    }
+
+    private func diagnoseAttempt(
+        _ service: CampusDiagnosticServiceID,
+        remainingRetries: Int,
+        completion: @escaping (CampusDiagnosticItemResult) -> Void
+    ) {
         let start = CFAbsoluteTimeGetCurrent()
 
         if service == .casSSO {
@@ -405,7 +420,7 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
             request.setValue(courseCookie, forHTTPHeaderField: "Cookie")
         }
 
-        let task = probeSession.dataTask(with: request) { data, response, error in
+        let task = probeSession.dataTask(with: request) { [weak self] data, response, error in
             let ms = max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
             let http = response as? HTTPURLResponse
             let statusCode = http?.statusCode
@@ -417,6 +432,12 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
 
             let result: CampusDiagnosticItemResult
             if let error = error {
+                if service == .ai4sModels && remainingRetries > 0 && AI4SModelService.isRetryableEmptyResponse(error: error, response: http) {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        self?.diagnoseAttempt(service, remainingRetries: remainingRetries - 1, completion: completion)
+                    }
+                    return
+                }
                 result = CampusDiagnosticItemResult(
                     id: service,
                     status: .failed,
@@ -644,6 +665,32 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
                     summary: hasToken ? "图书馆服务可达，借阅凭证已就绪" : "图书馆服务可达（馆藏可检索），借阅需先统一认证",
                     checkedAt: now,
                     quickFix: hasToken ? .none : .openUnifiedSSO
+                )
+            }
+
+        case .ai4sModels:
+            if (200...499).contains(statusCode) {
+                let hasSession = !(s.ai4sSessionCookie ?? "").isEmpty
+                let hasCas = !(s.casTgcCookie ?? "").isEmpty
+                if hasSession || hasCas {
+                    return CampusDiagnosticItemResult(
+                        id: service,
+                        status: .healthy,
+                        latencyMs: latencyMs,
+                        httpStatusCode: statusCode,
+                        summary: hasSession ? "AI4S 平台可达，会话凭证已就绪" : "AI4S 平台可达，可通过统一认证自动换票登录",
+                        checkedAt: now,
+                        quickFix: .none
+                    )
+                }
+                return CampusDiagnosticItemResult(
+                    id: service,
+                    status: .warning,
+                    latencyMs: latencyMs,
+                    httpStatusCode: statusCode,
+                    summary: "AI4S 平台可达，但尚未登录统一身份认证",
+                    checkedAt: now,
+                    quickFix: .openUnifiedSSO
                 )
             }
 

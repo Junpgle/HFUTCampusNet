@@ -6,9 +6,11 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
+    private var networkQuotaCardView: MenubarQuotaCardView!
+    private var ai4sQuotaCardView: MenubarQuotaCardView!
 
     private var networkStatusMenuItem: NSMenuItem!
-    private var networkSummaryMenuItem: NSMenuItem!
+    private var networkSummaryMenuItem: NSMenuItem?
     private var usedFlowMenuItem: NSMenuItem?
     private var availFlowMenuItem: NSMenuItem?
     private var protMenuItem: NSMenuItem?
@@ -31,7 +33,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
     private var currentUploadSpeed: String = "0 B/s"
 
     private var carouselTimer: Timer?
-    private var carouselToggle: Bool = false
+    private var carouselPhase: Int = 0 // 0: 校园网流量, 1: AI4S 每日 Token 监测条, 2: 实时网速
     private var isMenuOpen: Bool = false
     private var isPausedForSleep: Bool = false
 
@@ -122,6 +124,22 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
             name: .historyStatsDidUpdate,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onAI4SModelsUpdated),
+            name: .ai4sModelsDidUpdate,
+            object: nil
+        )
+    }
+
+    @objc private func onAI4SModelsUpdated() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let display = AI4SMenubarQuotaDisplay(snapshot: AI4SModelService.shared.latestSnapshot)
+            self.ai4sQuotaCardView?.updateAI4S(display: display)
+            self.startCarousel()
+            self.renderTitle()
+        }
     }
 
     @objc private func onHistoryStatsUpdated() {
@@ -133,6 +151,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
                 : String(format: "%.0f MB", todayMB)
             self.availFlowMenuItem?.title = "今日已用：\(todayStr) / 30 GB (单日限额)"
             self.renderTitle()
+            self.updateNetworkQuotaCard()
             self.quotaMenuCardView?.refresh(mode: 0)
         }
     }
@@ -207,12 +226,35 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
         menu.addItem(NSMenuItem.separator())
 
-        // 3. 三行紧凑速览（无多级子菜单，点击直达主控制台对应模块）
-        networkSummaryMenuItem = NSMenuItem(title: "校园网：检测中...", action: #selector(openHistoryStatsAction), keyEquivalent: "")
-        networkSummaryMenuItem.image = symbolImage("wifi")
-        networkSummaryMenuItem.target = self
-        menu.addItem(networkSummaryMenuItem)
+        // 3. 校园网本月免费流量配额进度卡片（与 AI4S 保持统一视觉）
+        let netCardItem = NSMenuItem()
+        let netCard = MenubarQuotaCardView(frame: NSRect(x: 0, y: 0, width: 296, height: 112))
+        netCard.onClick = { [weak self] in
+            self?.menu.cancelTracking()
+            HistoryStatsWindowController.shared.showWindow(mode: 0)
+        }
+        netCardItem.view = netCard
+        menu.addItem(netCardItem)
+        networkQuotaCardView = netCard
+        updateNetworkQuotaCard()
 
+        menu.addItem(NSMenuItem.separator())
+
+        // 4. AI4S 每日 Token 配额监测卡片（与校园网保持统一视觉）
+        let ai4sCardItem = NSMenuItem()
+        let ai4sCard = MenubarQuotaCardView(frame: NSRect(x: 0, y: 0, width: 296, height: 112))
+        ai4sCard.onClick = { [weak self] in
+            self?.menu.cancelTracking()
+            CampusMainWindowController.shared.showAI4SModels(tab: 0)
+        }
+        ai4sCard.updateAI4S(display: AI4SMenubarQuotaDisplay(snapshot: AI4SModelService.shared.latestSnapshot))
+        ai4sCardItem.view = ai4sCard
+        menu.addItem(ai4sCardItem)
+        ai4sQuotaCardView = ai4sCard
+
+        menu.addItem(NSMenuItem.separator())
+
+        // 5. 两行紧凑速览（电费/一卡通、课表/自习）
         dormElectricityMenuItem = NSMenuItem(title: "电费 / 一卡通：加载中...", action: #selector(openElectricityStatsAction), keyEquivalent: "")
         dormElectricityMenuItem.image = symbolImage("bolt")
         dormElectricityMenuItem.target = self
@@ -255,17 +297,105 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         }
     }
 
+    // MARK: - AI4S 每日 Token 监测条图标
+
+    private func activeCarouselPhases() -> [Int] {
+        var phases: [Int] = [0]
+        let aiDisplay = AI4SMenubarQuotaDisplay(snapshot: AI4SModelService.shared.latestSnapshot)
+        if SettingsManager.shared.showAI4SMenubarItem && aiDisplay.severity != .unavailable {
+            phases.append(1)
+        }
+        if !SettingsManager.shared.shouldHideSpeedNow {
+            phases.append(2)
+        }
+        return phases
+    }
+
+    private func makeAI4SMenubarIcon(display: AI4SMenubarQuotaDisplay, iconOnly: Bool) -> NSImage {
+        let height: CGFloat = 16
+        let barWidth: CGFloat = iconOnly ? 25 : 20
+        let width: CGFloat = 16 + barWidth + 2
+        let useTemplate = (display.severity == .normal || display.severity == .unlimited || display.severity == .unavailable)
+        let tintColor: NSColor = {
+            switch display.severity {
+            case .warning: return .systemOrange
+            case .critical: return .systemRed
+            case .normal, .unlimited, .unavailable: return .black
+            }
+        }()
+
+        let img = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
+            // 1. 左侧 cpu 图标
+            if let cpu = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium)) {
+                let cpuRect = NSRect(x: 0.5, y: (height - 13) / 2.0, width: 13, height: 13)
+                tintColor.set()
+                cpu.isTemplate = true
+                if useTemplate {
+                    cpu.draw(in: cpuRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                } else {
+                    let tinted = NSImage(size: cpuRect.size, flipped: false) { r in
+                        cpu.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1.0)
+                        tintColor.set()
+                        r.fill(using: .sourceAtop)
+                        return true
+                    }
+                    tinted.draw(in: cpuRect)
+                }
+            }
+
+            // 2. 右侧电池风格水平剩余额度监测条
+            let barHeight: CGFloat = 9.5
+            let barX: CGFloat = 16
+            let barY: CGFloat = (height - barHeight) / 2.0
+            let outerRect = NSRect(x: barX, y: barY, width: barWidth, height: barHeight)
+            let outerPath = NSBezierPath(roundedRect: outerRect.insetBy(dx: 0.55, dy: 0.55), xRadius: 2.5, yRadius: 2.5)
+            outerPath.lineWidth = 1.1
+            tintColor.withAlphaComponent(display.severity == .unavailable ? 0.55 : 0.92).setStroke()
+            outerPath.stroke()
+
+            let inset: CGFloat = 1.8
+            let innerMaxRect = outerRect.insetBy(dx: inset, dy: inset)
+            if display.severity == .unavailable {
+                let placeholder = NSBezierPath(roundedRect: innerMaxRect, xRadius: 1.2, yRadius: 1.2)
+                tintColor.withAlphaComponent(0.22).setFill()
+                placeholder.fill()
+            } else {
+                let clamped = max(0.0, min(1.0, display.remainingRatio))
+                if clamped > 0 {
+                    let fillWidth = max(1.5, innerMaxRect.width * CGFloat(clamped))
+                    let fillRect = NSRect(
+                        x: innerMaxRect.minX,
+                        y: innerMaxRect.minY,
+                        width: fillWidth,
+                        height: innerMaxRect.height
+                    )
+                    let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 1.2, yRadius: 1.2)
+                    tintColor.setFill()
+                    fillPath.fill()
+                }
+            }
+            return true
+        }
+        img.isTemplate = useTemplate
+        return img
+    }
+
     public func startCarousel() {
         carouselTimer?.invalidate()
         carouselTimer = nil
 
-        // 电池供电且开启省电轮播、或隐藏网速、或状态栏不是智能轮播模式，都无需唤醒轮播定时器
-        if SettingsManager.shared.shouldHideSpeedNow
-            || SettingsManager.shared.shouldPauseCarouselNow
+        let phases = activeCarouselPhases()
+        if SettingsManager.shared.shouldPauseCarouselNow
             || isPausedForSleep
-            || SettingsManager.shared.menubarStyle != 0 {
-            carouselToggle = false
+            || SettingsManager.shared.menubarStyle != 0
+            || phases.count <= 1 {
+            carouselPhase = 0
             return
+        }
+
+        if !phases.contains(carouselPhase) {
+            carouselPhase = phases[0]
         }
 
         let interval = SettingsManager.shared.carouselInterval
@@ -282,7 +412,17 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
     }
 
     private func carouselTick() {
-        carouselToggle.toggle()
+        let phases = activeCarouselPhases()
+        guard phases.count > 1 else {
+            carouselPhase = 0
+            renderTitle()
+            return
+        }
+        if let idx = phases.firstIndex(of: carouselPhase) {
+            carouselPhase = phases[(idx + 1) % phases.count]
+        } else {
+            carouselPhase = phases[0]
+        }
         renderTitle()
     }
 
@@ -313,7 +453,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         }
 
         let style = SettingsManager.shared.menubarStyle
-        if style == 2 || style == 3 || (style == 0 && carouselToggle) {
+        if style == 2 || style == 3 || (style == 0 && carouselPhase == 2) {
             renderTitle()
         }
     }
@@ -360,11 +500,20 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         NetworkSpeedMonitor.shared.evaluateState()
     }
 
+    private func updateNetworkQuotaCard() {
+        networkQuotaCardView?.updateCampusNetwork(
+            data: currentData,
+            todayFlowMB: CampusHistoryManager.shared.todayFlowDeltaMB,
+            monthlyHistoryUsedMB: CampusHistoryManager.shared.currentMonthUsedFlowMB
+        )
+    }
+
     public func updateData(_ data: CampusNetworkData) {
         currentData = data
         CampusMainWindowController.shared.updateNetworkData(data)
         renderTitle()
         updateTopStatusLine()
+        updateNetworkQuotaCard()
 
         let devCount = data.onlineDevices.count
         let devSuffix = devCount > 0 ? " (\(devCount) 台)" : ""
@@ -463,47 +612,77 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
         let style = SettingsManager.shared.menubarStyle
         let isOffline = !currentData.isLoggedIn
-        let hasFlowData = (currentData.usedFlow != "-- M" && !currentData.usedFlow.isEmpty)
         let flowTitle: String
 
         if isOffline {
-            flowTitle = hasFlowData ? " 离线 | 已用 \(currentData.formattedUsed)" : " 离线/未认证"
+            flowTitle = " 离线"
         } else {
             flowTitle = adaptiveTrafficSummary()
         }
 
         let wifiIcon = symbolImage(isOffline ? "wifi.slash" : "wifi", pointSize: 12.5, weight: .medium)
+        let aiDisplay = AI4SMenubarQuotaDisplay(snapshot: AI4SModelService.shared.latestSnapshot)
+        let showAI = SettingsManager.shared.showAI4SMenubarItem && aiDisplay.severity != .unavailable
+        let aiInline = showAI ? aiDisplay.inlineSummaryText() : nil
+        let aiStyle = min(2, max(0, SettingsManager.shared.ai4sMenubarStyle))
 
         if SettingsManager.shared.shouldHideSpeedNow {
-            // 电池模式且开启隐藏网速：统一显示流量与状态，彻底隐藏网速
-            button.image = wifiIcon
-            button.title = flowTitle
+            if style == 0 && !SettingsManager.shared.shouldPauseCarouselNow && showAI && carouselPhase == 1 {
+                button.image = makeAI4SMenubarIcon(display: aiDisplay, iconOnly: false)
+                button.title = aiDisplay.menubarTitle(style: aiStyle)
+                button.imagePosition = .imageLeading
+                button.toolTip = aiDisplay.tooltip
+            } else {
+                button.image = wifiIcon
+                button.title = aiInline.map { "\(flowTitle) · \($0)" } ?? flowTitle
+                button.imagePosition = .imageLeading
+                button.toolTip = showAI ? aiDisplay.tooltip : nil
+            }
             return
         }
 
         switch style {
         case 0:
-            if carouselToggle {
+            if carouselPhase == 1 && showAI {
+                button.image = makeAI4SMenubarIcon(display: aiDisplay, iconOnly: false)
+                button.title = aiDisplay.menubarTitle(style: aiStyle)
+                button.imagePosition = .imageLeading
+                button.toolTip = aiDisplay.tooltip
+            } else if carouselPhase == 2 {
                 button.image = nil
                 button.title = currentSpeedCompact
+                button.toolTip = showAI ? aiDisplay.tooltip : nil
             } else {
                 button.image = wifiIcon
                 button.title = flowTitle
+                button.imagePosition = .imageLeading
+                button.toolTip = showAI ? aiDisplay.tooltip : nil
             }
         case 1:
             button.image = wifiIcon
-            button.title = flowTitle
+            button.title = aiInline.map { "\(flowTitle) · \($0)" } ?? flowTitle
+            button.imagePosition = .imageLeading
+            button.toolTip = showAI ? aiDisplay.tooltip : nil
         case 2:
             button.image = nil
             button.title = currentSpeedCompact
+            button.toolTip = showAI ? aiDisplay.tooltip : nil
         case 3:
             button.image = wifiIcon
-            button.title = isOffline
-                ? " 离线 · \(currentSpeedCompact)"
-                : "\(flowTitle) · \(currentSpeedCompact)"
+            button.imagePosition = .imageLeading
+            if isOffline {
+                button.title = " 离线 · \(currentSpeedCompact)"
+            } else if let aiInline {
+                button.title = "\(flowTitle) · \(aiInline) · \(currentSpeedCompact)"
+            } else {
+                button.title = "\(flowTitle) · \(currentSpeedCompact)"
+            }
+            button.toolTip = showAI ? aiDisplay.tooltip : nil
         default:
             button.image = wifiIcon
             button.title = flowTitle
+            button.imagePosition = .imageLeading
+            button.toolTip = showAI ? aiDisplay.tooltip : nil
         }
     }
 
@@ -512,7 +691,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         let monthlyHistoryUsedMB = history.currentMonthUsedFlowMB
         let monthlyCandidates = [currentData.usedMB, monthlyHistoryUsedMB].compactMap { $0 }
         guard let monthlyUsedMB = monthlyCandidates.max(), monthlyUsedMB >= 0 else {
-            return " 已用 \(currentData.formattedUsed)"
+            return " \(currentData.formattedUsed)"
         }
 
         let dailyLimitMB = 30.0 * 1024.0
@@ -523,27 +702,26 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
         if monthlyUsedMB > monthlyFreeLimitMB {
             let overFreeGB = (monthlyUsedMB - monthlyFreeLimitMB) / 1024.0
-            var summary = " 本月超免费 \(String(format: "%.2f", overFreeGB))G"
-            let balance = currentData.balance.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !balance.isEmpty && balance != "-- 元" {
-                summary += " | \(balance)"
-            }
-            return summary
+            return " 超\(String(format: "%.1f", overFreeGB))G"
         }
 
         let dailyIsNearLimit = dailyProgress >= 0.8
         let monthlyIsNearLimit = monthlyProgress >= 0.8
         if dailyIsNearLimit && (!monthlyIsNearLimit || dailyProgress >= monthlyProgress) {
             let dailyRemainingGB = max(0.0, dailyLimitMB - dailyUsedMB) / 1024.0
-            return " 今日余 \(String(format: "%.1f", dailyRemainingGB))G"
+            return dailyRemainingGB < 10.0
+                ? String(format: " 日余%.1fG", dailyRemainingGB)
+                : String(format: " 日余%.0fG", dailyRemainingGB)
         }
 
         if monthlyIsNearLimit {
             let monthlyRemainingGB = max(0.0, monthlyFreeLimitMB - monthlyUsedMB) / 1024.0
-            return " 本月余 \(String(format: "%.1f", monthlyRemainingGB))G"
+            return monthlyRemainingGB < 10.0
+                ? String(format: " 余%.1fG", monthlyRemainingGB)
+                : String(format: " 余%.0fG", monthlyRemainingGB)
         }
 
-        return " 本月已用 \(String(format: "%.1f", monthlyProgress * 100.0))%"
+        return " \(Int((monthlyProgress * 100.0).rounded()))%"
     }
 
     public func menuWillOpen(_ menu: NSMenu) {
@@ -556,7 +734,16 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         updateEmptyClassroomSubmenu()
         updateDormElectricityMenu()
         updateCampusCardMenu()
+        updateNetworkQuotaCard()
         quotaMenuCardView?.refresh(mode: 0)
+        ai4sQuotaCardView?.updateAI4S(display: AI4SMenubarQuotaDisplay(snapshot: AI4SModelService.shared.latestSnapshot))
+        let lastAI4SSync = AI4SModelService.shared.latestSnapshot?.lastSyncTime
+        let isAI4SStale = lastAI4SSync.map { Date().timeIntervalSince($0) > 30 } ?? true
+        let hasAI4SAuth = !(SettingsManager.shared.casTgcCookie ?? "").isEmpty
+            || !(SettingsManager.shared.ai4sSessionCookie ?? "").isEmpty
+        if isAI4SStale && hasAI4SAuth {
+            AI4SModelService.shared.refreshQuotaQuick(completion: nil)
+        }
         CampusNetworkClient.shared.fetchOnlineDevices()
     }
 
@@ -1022,6 +1209,10 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
             CourseScheduleService.shared.syncSchedule { _ in }
         }
         EmptyClassroomService.shared.syncTodayAndTomorrowStudyRooms(forceRefresh: true) { _ in }
+        if !(SettingsManager.shared.casTgcCookie ?? "").isEmpty
+            || !(SettingsManager.shared.ai4sSessionCookie ?? "").isEmpty {
+            AI4SModelService.shared.refreshQuotaQuick(completion: nil)
+        }
     }
 
     @objc private func toggleWidgetAction() {
@@ -1461,5 +1652,227 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
     @objc private func quitAction() {
         NSApplication.shared.terminate(nil)
+    }
+}
+
+// MARK: - 菜单栏下拉统一配额进度卡片（校园网 & AI4S 共用，纯 AppKit 兼容 macOS 12+）
+
+private struct MenubarQuotaCardPayload {
+    let title: String
+    let badgeText: String
+    let headline: String
+    let detail: String
+    let ratio: Double
+    let accent: NSColor
+    let headlineColor: NSColor
+    let footerLeft: String
+    let footerRight: String
+}
+
+private final class AI4SMenubarQuotaProgressBar: NSView {
+    var ratio: Double = 0.0 { didSet { needsDisplay = true } }
+    var fillColor: NSColor = .systemMint { didSet { needsDisplay = true } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let trackRect = bounds
+        let radius = trackRect.height / 2.0
+        let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: radius, yRadius: radius)
+        NSColor.labelColor.withAlphaComponent(0.10).setFill()
+        trackPath.fill()
+
+        let clamped = max(0.0, min(1.0, ratio))
+        guard clamped > 0 else { return }
+        let fillWidth = max(trackRect.height, trackRect.width * CGFloat(clamped))
+        let fillRect = NSRect(x: trackRect.minX, y: trackRect.minY, width: fillWidth, height: trackRect.height)
+        let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: radius, yRadius: radius)
+        fillColor.setFill()
+        fillPath.fill()
+    }
+}
+
+private final class MenubarQuotaCardView: NSView {
+    var onClick: (() -> Void)?
+
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private let headlineLabel = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(labelWithString: "")
+    private let footerLeftLabel = NSTextField(labelWithString: "")
+    private let footerRightLabel = NSTextField(labelWithString: "")
+    private let progressBar = AI4SMenubarQuotaProgressBar()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupUI()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupUI() {
+        wantsLayer = true
+        layer?.cornerRadius = 10
+
+        let w = frame.width
+        let h = frame.height
+        let pad: CGFloat = 14
+
+        titleLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.frame = NSRect(x: pad, y: h - 26, width: 175, height: 16)
+        addSubview(titleLabel)
+
+        badgeLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        badgeLabel.alignment = .center
+        badgeLabel.wantsLayer = true
+        badgeLabel.layer?.cornerRadius = 8
+        badgeLabel.frame = NSRect(x: w - pad - 82, y: h - 27, width: 82, height: 18)
+        addSubview(badgeLabel)
+
+        headlineLabel.font = .monospacedDigitSystemFont(ofSize: 16.5, weight: .bold)
+        headlineLabel.textColor = .labelColor
+        headlineLabel.frame = NSRect(x: pad, y: h - 54, width: 145, height: 22)
+        addSubview(headlineLabel)
+
+        detailLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.alignment = .right
+        detailLabel.lineBreakMode = .byTruncatingMiddle
+        detailLabel.frame = NSRect(x: pad + 125, y: h - 50, width: w - pad * 2 - 125, height: 15)
+        addSubview(detailLabel)
+
+        progressBar.frame = NSRect(x: pad, y: h - 71, width: w - pad * 2, height: 7)
+        addSubview(progressBar)
+
+        footerLeftLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        footerLeftLabel.textColor = .tertiaryLabelColor
+        footerLeftLabel.lineBreakMode = .byTruncatingTail
+        footerLeftLabel.frame = NSRect(x: pad, y: 12, width: 188, height: 15)
+        addSubview(footerLeftLabel)
+
+        footerRightLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        footerRightLabel.textColor = .tertiaryLabelColor
+        footerRightLabel.alignment = .right
+        footerRightLabel.frame = NSRect(x: w - pad - 92, y: 12, width: 92, height: 15)
+        addSubview(footerRightLabel)
+    }
+
+    func update(_ payload: MenubarQuotaCardPayload) {
+        titleLabel.stringValue = payload.title
+        badgeLabel.stringValue = payload.badgeText
+        badgeLabel.textColor = payload.accent
+        badgeLabel.layer?.backgroundColor = payload.accent.withAlphaComponent(0.14).cgColor
+        headlineLabel.stringValue = payload.headline
+        headlineLabel.textColor = payload.headlineColor
+        detailLabel.stringValue = payload.detail
+        progressBar.ratio = payload.ratio
+        progressBar.fillColor = payload.ratio <= 0 && payload.accent == .secondaryLabelColor ? .tertiaryLabelColor : payload.accent
+        footerLeftLabel.stringValue = payload.footerLeft
+        footerRightLabel.stringValue = payload.footerRight
+    }
+
+    func updateAI4S(display: AI4SMenubarQuotaDisplay) {
+        let accent: NSColor = {
+            switch display.severity {
+            case .normal, .unlimited: return .systemGreen
+            case .warning: return .systemOrange
+            case .critical: return .systemRed
+            case .unavailable: return .secondaryLabelColor
+            }
+        }()
+        let footerRight: String = {
+            guard let date = display.lastSyncTime else { return "点击打开面板" }
+            let fmt = DateFormatter()
+            fmt.dateFormat = "HH:mm:ss"
+            return "更新于 \(fmt.string(from: date))"
+        }()
+        update(MenubarQuotaCardPayload(
+            title: display.cardTitle,
+            badgeText: display.cardBadgeText,
+            headline: display.cardHeadline,
+            detail: display.cardDetail,
+            ratio: display.remainingRatio,
+            accent: accent,
+            headlineColor: (display.severity == .critical) ? .systemRed : .labelColor,
+            footerLeft: display.footerHint,
+            footerRight: footerRight
+        ))
+    }
+
+    func updateCampusNetwork(data: CampusNetworkData, todayFlowMB: Double, monthlyHistoryUsedMB: Double?) {
+        let monthlyUsedMB = [data.usedMB, monthlyHistoryUsedMB].compactMap { $0 }.max()
+        let freeLimitMB = 200.0 * 1024.0
+        let hardCapMB = 400.0 * 1024.0
+
+        let todayStr = todayFlowMB >= 1024.0
+            ? String(format: "%.2fG", todayFlowMB / 1024.0)
+            : String(format: "%.0fM", max(0.0, todayFlowMB))
+        let balClean = data.balance.replacingOccurrences(of: " ", with: "")
+        let balPart = (!balClean.isEmpty && balClean != "--元") ? " · 余额 \(balClean)" : ""
+        let devCount = data.onlineDevices.count
+        let devPart = devCount > 0 ? " · \(devCount)台" : ""
+        let footerLeft = "今日 \(todayStr)\(balPart)\(devPart)"
+
+        let footerRight: String = {
+            guard let date = data.lastUpdated else { return "点击查看统计" }
+            let fmt = DateFormatter()
+            fmt.dateFormat = "HH:mm:ss"
+            return "更新于 \(fmt.string(from: date))"
+        }()
+
+        guard let usedMB = monthlyUsedMB, usedMB >= 0 else {
+            update(MenubarQuotaCardPayload(
+                title: "校园网本月免费流量",
+                badgeText: data.isLoggedIn ? "待同步" : "未认证",
+                headline: data.isLoggedIn ? "尚未同步流量" : "校园网未认证",
+                detail: "点击查看或刷新自服务",
+                ratio: 0.0,
+                accent: .secondaryLabelColor,
+                headlineColor: .labelColor,
+                footerLeft: footerLeft,
+                footerRight: footerRight
+            ))
+            return
+        }
+
+        if usedMB > freeLimitMB {
+            let overGB = (usedMB - freeLimitMB) / 1024.0
+            let usedGB = usedMB / 1024.0
+            let ratio = max(0.0, min(1.0, (hardCapMB - usedMB) / (hardCapMB - freeLimitMB)))
+            let accent: NSColor = usedMB >= 380.0 * 1024.0 ? .systemRed : .systemOrange
+            update(MenubarQuotaCardPayload(
+                title: "校园网本月流量",
+                badgeText: String(format: "超免 %.1fG", overGB),
+                headline: String(format: "超 %.2f GB", overGB),
+                detail: String(format: "已用 %.2f G / 封顶 400 G", usedGB),
+                ratio: ratio,
+                accent: accent,
+                headlineColor: accent,
+                footerLeft: footerLeft,
+                footerRight: footerRight
+            ))
+        } else {
+            let remMB = max(0.0, freeLimitMB - usedMB)
+            let remGB = remMB / 1024.0
+            let usedGB = usedMB / 1024.0
+            let ratio = max(0.0, min(1.0, remMB / freeLimitMB))
+            let accent: NSColor = ratio <= 0.05 ? .systemRed : (ratio <= 0.20 ? .systemOrange : .systemBlue)
+            update(MenubarQuotaCardPayload(
+                title: "校园网本月免费流量",
+                badgeText: String(format: "剩余 %.1f%%", ratio * 100.0),
+                headline: String(format: "余 %.2f GB", remGB),
+                detail: String(format: "已用 %.2f G / 限额 200 G", usedGB),
+                ratio: ratio,
+                accent: accent,
+                headlineColor: ratio <= 0.05 ? .systemRed : .labelColor,
+                footerLeft: footerLeft,
+                footerRight: footerRight
+            ))
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        onClick?()
     }
 }

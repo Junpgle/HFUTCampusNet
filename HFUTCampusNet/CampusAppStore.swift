@@ -14,6 +14,12 @@ public final class CampusAppStore: ObservableObject {
     @Published public var portraitDomain: Int = 0
     @Published public var academicTab: Int = 0
     @Published public var libraryTab: Int = 0
+    @Published public var ai4sTab: Int = 0
+    @Published public var ai4sSnapshot: AI4SDashboardSnapshot? = AI4SModelService.shared.latestSnapshot
+    @Published public var isSyncingAI4S: Bool = false
+    @Published public var ai4sPresentCreateKeySheet: Bool = false
+    @Published public var ai4sSelectedPlaygroundModel: String = ""
+    @Published public var ai4sLastError: String? = nil
     @Published public var courseWeek: Int = CourseScheduleService.shared.currentSchedule?.currentWeek() ?? 1
     @Published public var emptyRoomCampus: StudyCampus = EmptyClassroomService.shared.currentPreferredCampus
     @Published public var emptyRoomDateMode: Int = 0 // 0: 今天, 1: 明天, 2: 自定义
@@ -98,6 +104,7 @@ public final class CampusAppStore: ObservableObject {
             .dormElectricityDidUpdate,
             .campusCardDidUpdate,
             .academicDataDidUpdate,
+            .ai4sModelsDidUpdate,
             .historyStatsDidUpdate,
             .powerModeConfigDidChange,
             .powerSourceDidChange
@@ -140,6 +147,8 @@ public final class CampusAppStore: ObservableObject {
         historyLoans = LibraryBorrowManager.shared.historyLoans
         nearestDueBook = LibraryBorrowManager.shared.nearestDueBook
         portraitData = StudentPortraitEatService.shared.latestData
+        ai4sSnapshot = AI4SModelService.shared.latestSnapshot
+        ai4sLastError = AI4SModelService.shared.lastErrorMessage
 
         if selectedSection == .courseSchedule, let wk = courseSchedule?.currentWeek(), courseWeek <= 0 {
             courseWeek = wk
@@ -237,6 +246,9 @@ public final class CampusAppStore: ObservableObject {
         }
         if selectedSection == .emptyClassroom {
             emptyRoomRefreshToken &+= 1
+        }
+        if selectedSection == .ai4sModels {
+            syncAI4SModels(forceSSO: false)
         }
         checkLoginValidity(showToastOnFinish: false)
 
@@ -529,8 +541,8 @@ public final class CampusAppStore: ObservableObject {
             switch section {
             case .academic:
                 AcademicService.shared.markAllGradesAsRead()
-            case .dashboard, .historyStats, .studentPortrait, .courseSchedule, .emptyClassroom, .library, .settings:
-                break // 全部 8 个模块已统一为原生 SwiftUI Liquid Glass 视图
+            case .dashboard, .historyStats, .studentPortrait, .courseSchedule, .emptyClassroom, .library, .ai4sModels, .settings:
+                break // 全部 9 个模块已统一为原生 SwiftUI Liquid Glass 视图
             }
         }
     }
@@ -546,6 +558,8 @@ public final class CampusAppStore: ObservableObject {
 
     public func openStudentPortrait() {
         portraitData = StudentPortraitEatService.shared.latestData
+        ai4sSnapshot = AI4SModelService.shared.latestSnapshot
+        ai4sLastError = AI4SModelService.shared.lastErrorMessage
         selectedSection = .studentPortrait
     }
 
@@ -617,6 +631,39 @@ public final class CampusAppStore: ObservableObject {
 
     public func openLibrary() {
         selectedSection = .library
+    }
+
+    public func openAI4SModels(tab: Int = 0) {
+        ai4sTab = max(0, min(3, tab))
+        ai4sSnapshot = AI4SModelService.shared.latestSnapshot
+        selectedSection = .ai4sModels
+    }
+
+    public func syncAI4SModels(forceSSO: Bool = false) {
+        guard !isSyncingAI4S else { return }
+        isSyncingAI4S = true
+        ai4sLastError = nil
+        showToast("正在同步 AI4S 模型平台...")
+        AI4SModelService.shared.syncDashboard(forceSSO: forceSSO) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isSyncingAI4S = false
+                self.syncAllSnapshots()
+                switch result {
+                case .success(let snap):
+                    self.ai4sSnapshot = snap
+                    self.ai4sLastError = nil
+                    self.showToast("AI4S 已同步（\(snap.apiKeys.count) 个 Key · \(snap.allSelectableModelIds.count) 个模型）")
+                case .failure(let error):
+                    self.ai4sLastError = error.localizedDescription
+                    if (error as NSError).code == 401 {
+                        self.showToast("AI4S 会话或统一认证已过期，请重新登录统一身份认证", isError: true)
+                    } else {
+                        self.showToast("AI4S 同步失败：\(error.localizedDescription)", isError: true)
+                    }
+                }
+            }
+        }
     }
 
     public func openSettings() {

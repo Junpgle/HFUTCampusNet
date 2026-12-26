@@ -27,6 +27,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, CampusNetworkClientDelegate 
         }
         AcademicService.shared.startMonitoring()
         EmptyClassroomService.shared.startMonitoring()
+        if !(SettingsManager.shared.casTgcCookie ?? "").isEmpty
+            || !(SettingsManager.shared.ai4sSessionCookie ?? "").isEmpty {
+            AI4SModelService.shared.refreshQuotaQuick(completion: nil)
+        }
 
         if ProcessInfo.processInfo.arguments.contains("--show-main") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {

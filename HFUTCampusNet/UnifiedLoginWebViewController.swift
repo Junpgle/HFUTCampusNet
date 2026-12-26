@@ -514,6 +514,9 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
 
         // 3. 同步图书馆借阅中心 (CAS SSO)
         LibraryBorrowManager.shared.syncWithRemote(forceSSO: true, completion: nil)
+
+        // 4. 非阻塞尝试同步 AI4S 科研模型平台 (校外无 VPN 时不影响主同步计数完成)
+        AI4SModelService.shared.syncDashboard(forceSSO: true, completion: nil)
     }
 
     // MARK: - 1. 同步教务系统课表

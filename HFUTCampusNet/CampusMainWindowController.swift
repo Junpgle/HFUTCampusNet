@@ -11,6 +11,7 @@ public enum CampusMainSection: Int, CaseIterable, Identifiable, Hashable {
     case academic
     case emptyClassroom
     case library
+    case ai4sModels
     case settings
 
     public var id: Int { rawValue }
@@ -24,6 +25,7 @@ public enum CampusMainSection: Int, CaseIterable, Identifiable, Hashable {
         case .academic: return "教务学业"
         case .emptyClassroom: return "空教室"
         case .library: return "图书馆"
+        case .ai4sModels: return "AI4S 模型"
         case .settings: return "偏好设置"
         }
     }
@@ -37,6 +39,7 @@ public enum CampusMainSection: Int, CaseIterable, Identifiable, Hashable {
         case .academic: return "成绩单 · 排考校历 · 培养方案 · 教材评教"
         case .emptyClassroom: return "自习室空闲查询与推荐"
         case .library: return "借阅管理与馆藏检索"
+        case .ai4sModels: return "API Key 管理 · 模型广场 · 配额用量 · 试验场"
         case .settings: return "账号配置 · 省电策略 · 应用更新"
         }
     }
@@ -50,6 +53,7 @@ public enum CampusMainSection: Int, CaseIterable, Identifiable, Hashable {
         case .academic: return "graduationcap"
         case .emptyClassroom: return "building.2"
         case .library: return "books.vertical"
+        case .ai4sModels: return "cpu"
         case .settings: return "gearshape"
         }
     }
@@ -175,6 +179,7 @@ private struct CampusMainShellView: View {
                     sidebarRow(.academic, badge: store.upcomingExamBadgeCount)
                     sidebarRow(.emptyClassroom)
                     sidebarRow(.library)
+                    sidebarRow(.ai4sModels)
                 }
                 Section("系统") {
                     sidebarRow(.settings)
@@ -202,6 +207,8 @@ private struct CampusMainShellView: View {
                         CampusEmptyClassroomView(store: store)
                     case .library:
                         CampusLibraryView(store: store)
+                    case .ai4sModels:
+                        CampusAI4SView(store: store)
                     case .settings:
                         CampusSettingsView(store: store)
                     }
@@ -557,6 +564,34 @@ private struct CampusMainShellView: View {
                 .disabled(!store.librarySearchHasQuery || store.libraryIsSearching)
             }
 
+        case .ai4sModels:
+            diagnosticsToolbarButton()
+
+            Button {
+                NSWorkspace.shared.open(AI4SModelService.webModelsURL)
+            } label: {
+                Label("网页版", systemImage: "safari")
+            }
+            .help("在浏览器中打开 AI4S 科研一体化平台")
+
+            Button {
+                store.ai4sPresentCreateKeySheet = true
+            } label: {
+                Label("新建 API", systemImage: "plus")
+            }
+            .help("新建个人 API Key")
+
+            toolbarButton(
+                title: "刷新 AI4S",
+                systemImage: "arrow.clockwise",
+                isLoading: store.isSyncingAI4S,
+                helpText: "同步 AI4S 模型、配额与 API Key (⌘R)",
+                shortcut: "r"
+            ) {
+                store.syncAI4SModels(forceSSO: false)
+            }
+            .disabled(store.isSyncingAI4S)
+
         case .settings:
             toolbarButton(
                 title: "刷新状态",
@@ -698,6 +733,16 @@ private struct CampusMainShellView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
+        case .ai4sModels:
+            Picker("", selection: $store.ai4sTab) {
+                Text("API 管理").tag(0)
+                Text("模型广场").tag(1)
+                Text("用量配额").tag(2)
+                Text("试验场").tag(3)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
         default:
             EmptyView()
         }
@@ -713,6 +758,7 @@ private struct CampusMainShellView: View {
             case .academic: return "5"
             case .emptyClassroom: return "6"
             case .library: return "7"
+            case .ai4sModels: return "8"
             case .settings: return ","
             }
         }()
@@ -836,6 +882,15 @@ public final class CampusMainWindowController: NSWindowController, NSWindowDeleg
             CampusAppStore.shared.openLibrary()
         } else {
             LibraryWindowController.shared.prepareLibraryView()
+        }
+        bringWindowToFront()
+    }
+
+    public func showAI4SModels(tab: Int = 0) {
+        if #available(macOS 13.0, *) {
+            CampusAppStore.shared.openAI4SModels(tab: tab)
+        } else {
+            NSWorkspace.shared.open(AI4SModelService.webModelsURL)
         }
         bringWindowToFront()
     }

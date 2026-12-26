@@ -15,6 +15,8 @@ public class SettingsManager {
         static let widgetY = "campus_widget_y"
         static let widgetOpacity = "campus_widget_opacity"
         static let menubarStyle = "campus_menubar_style" // 0: 智能轮播, 1: 仅流量余额, 2: 仅实时网速, 3: 并排显示
+        static let showAI4SMenubarItem = "campus_show_ai4s_menubar_item"
+        static let ai4sMenubarStyle = "campus_ai4s_menubar_style" // 0: 监测条+剩余额度, 1: 监测条+已用/限额, 2: 监测条+剩余百分比, 3: 仅监测条图标
         static let carouselInterval = "campus_carousel_interval" // 轮播秒数 (默认 3.5s)
         static let hideSpeedOnBattery = "campus_hide_speed_on_battery" // 隐藏网速以省电
         static let portalUsername = "campus_portal_username"
@@ -30,6 +32,7 @@ public class SettingsManager {
         static let huixinAuthToken = "campus_huixin_auth_token"
         static let ehallAuthToken = "campus_ehall_auth_token"
         static let oneformAuthToken = "campus_oneform_auth_token"
+        static let ai4sSessionCookie = "campus_ai4s_session_cookie"
         static let casTgcCookie = "campus_cas_tgc_cookie"
         static let libraryToken = "campus_library_auth_token"
         static let libraryUserName = "campus_library_user_name"
@@ -95,6 +98,12 @@ public class SettingsManager {
         }
         if defaults.object(forKey: Keys.menubarStyle) == nil {
             defaults.set(0, forKey: Keys.menubarStyle) // 默认 0: 智能轮播！
+        }
+        if defaults.object(forKey: Keys.showAI4SMenubarItem) == nil {
+            defaults.set(true, forKey: Keys.showAI4SMenubarItem)
+        }
+        if defaults.object(forKey: Keys.ai4sMenubarStyle) == nil {
+            defaults.set(0, forKey: Keys.ai4sMenubarStyle)
         }
         if defaults.object(forKey: Keys.carouselInterval) == nil {
             defaults.set(3.5, forKey: Keys.carouselInterval)
@@ -224,6 +233,16 @@ public class SettingsManager {
         set { defaults.set(newValue, forKey: Keys.menubarStyle) }
     }
 
+    public var showAI4SMenubarItem: Bool {
+        get { defaults.object(forKey: Keys.showAI4SMenubarItem) == nil ? true : defaults.bool(forKey: Keys.showAI4SMenubarItem) }
+        set { defaults.set(newValue, forKey: Keys.showAI4SMenubarItem) }
+    }
+
+    public var ai4sMenubarStyle: Int {
+        get { defaults.integer(forKey: Keys.ai4sMenubarStyle) }
+        set { defaults.set(newValue, forKey: Keys.ai4sMenubarStyle) }
+    }
+
     public var carouselInterval: TimeInterval {
         get { defaults.double(forKey: Keys.carouselInterval) }
         set { defaults.set(newValue, forKey: Keys.carouselInterval) }
@@ -331,6 +350,12 @@ public class SettingsManager {
     public var oneformAuthToken: String? {
         get { defaults.string(forKey: Keys.oneformAuthToken) }
         set { defaults.set(newValue, forKey: Keys.oneformAuthToken) }
+    }
+
+    /// AI4S 科研一体化平台 (172.31.243.207) 独立会话 Cookie，不存储明文 API Key。
+    public var ai4sSessionCookie: String? {
+        get { defaults.string(forKey: Keys.ai4sSessionCookie) }
+        set { defaults.set(newValue, forKey: Keys.ai4sSessionCookie) }
     }
 
     public var casTgcCookie: String? {
@@ -716,4 +741,5 @@ extension Notification.Name {
     public static let campusCardDidUpdate = Notification.Name("cn.edu.hfut.campusCardDidUpdate")
     public static let powerModeConfigDidChange = Notification.Name("cn.edu.hfut.powerModeConfigDidChange")
     public static let powerSourceDidChange = Notification.Name("cn.edu.hfut.powerSourceDidChange")
+    public static let ai4sModelsDidUpdate = Notification.Name("cn.edu.hfut.ai4sModelsDidUpdate")
 }

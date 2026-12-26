@@ -50,6 +50,8 @@ SOURCES=(
     "HFUTCampusNet/CampusServiceDiagnostics.swift"
     "HFUTCampusNet/LibraryBorrowModels.swift"
     "HFUTCampusNet/LibrarySearchService.swift"
+    "HFUTCampusNet/AI4SModels.swift"
+    "HFUTCampusNet/AI4SModelService.swift"
     "HFUTCampusNet/CampusCalendarService.swift"
     "HFUTCampusNet/StudentPortraitEatService.swift"
     "HFUTCampusNet/CampusHistoryManager.swift"
@@ -89,6 +91,8 @@ SOURCES=(
     "HFUTCampusNet/CampusAcademicView.swift"
     "HFUTCampusNet/CampusEmptyClassroomView.swift"
     "HFUTCampusNet/CampusLibraryView.swift"
+    "HFUTCampusNet/CampusAI4SSheetsAndPlaygroundView.swift"
+    "HFUTCampusNet/CampusAI4SView.swift"
     "HFUTCampusNet/CampusSettingsView.swift"
     "HFUTCampusNet/CampusOnboardingView.swift"
     "HFUTCampusNet/CampusMainWindowController.swift"
@@ -154,6 +158,11 @@ cat << EOF > "$CONTENTS_DIR/Info.plist"
         <key>NSExceptionDomains</key>
         <dict>
             <key>121.251.19.62</key>
+            <dict>
+                <key>NSExceptionAllowsInsecureHTTPLoads</key>
+                <true/>
+            </dict>
+            <key>172.31.243.207</key>
             <dict>
                 <key>NSExceptionAllowsInsecureHTTPLoads</key>
                 <true/>

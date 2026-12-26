@@ -139,6 +139,10 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
             if pollCounter % divisor == 0 {
                 ElectricityService.shared.fetchData { _ in }
                 CampusCardService.shared.fetchData { _ in }
+                if !(SettingsManager.shared.casTgcCookie ?? "").isEmpty
+                    || !(SettingsManager.shared.ai4sSessionCookie ?? "").isEmpty {
+                    AI4SModelService.shared.refreshQuotaQuick(completion: nil)
+                }
             }
         }
         dTimer.tolerance = PowerSaver.tolerance(for: interval)

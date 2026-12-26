@@ -28,6 +28,8 @@ public struct CampusSettingsView: View {
 
     @State private var hideScoreInNotification: Bool = false
     @State private var menubarStyle: Int = 0
+    @State private var showAI4SMenubarItem: Bool = true
+    @State private var ai4sMenubarStyle: Int = 0
     @State private var refreshIntervalSec: Double = 300.0
     @State private var widgetPinToDesktop: Bool = true
     @State private var powerSaverEnabled: Bool = true
@@ -91,6 +93,16 @@ public struct CampusSettingsView: View {
             SettingsManager.shared.menubarStyle = val
             MenubarController.shared.applyDisplaySettingsChanged()
             store.syncAllSnapshots()
+        }
+        .onChange(of: showAI4SMenubarItem) { val in
+            guard isLoaded else { return }
+            SettingsManager.shared.showAI4SMenubarItem = val
+            MenubarController.shared.applyDisplaySettingsChanged()
+        }
+        .onChange(of: ai4sMenubarStyle) { val in
+            guard isLoaded else { return }
+            SettingsManager.shared.ai4sMenubarStyle = val
+            MenubarController.shared.applyDisplaySettingsChanged()
         }
         .onChange(of: refreshIntervalSec) { val in
             guard isLoaded else { return }
@@ -450,6 +462,20 @@ public struct CampusSettingsView: View {
                 .labelsHidden()
             }
 
+            Toggle("状态栏标题联动显示 AI4S 每日余量", isOn: $showAI4SMenubarItem)
+                .toggleStyle(.switch)
+
+            if showAI4SMenubarItem {
+                formRow("AI4S 轮播样式") {
+                    Picker("", selection: $ai4sMenubarStyle) {
+                        Text("余量（100M）").tag(0)
+                        Text("已用/限额（0/100M）").tag(1)
+                        Text("剩余百分比（100%）").tag(2)
+                    }
+                    .labelsHidden()
+                }
+            }
+
             formRow("数据刷新频率") {
                 Picker("", selection: $refreshIntervalSec) {
                     Text("1 分钟").tag(60.0)
@@ -604,6 +630,8 @@ public struct CampusSettingsView: View {
 
         hideScoreInNotification = s.hideScoreInNotification
         menubarStyle = s.menubarStyle
+        showAI4SMenubarItem = s.showAI4SMenubarItem
+        ai4sMenubarStyle = s.ai4sMenubarStyle
         refreshIntervalSec = s.refreshInterval
         widgetPinToDesktop = s.widgetPinToDesktop
         powerSaverEnabled = s.powerSaverEnabled
