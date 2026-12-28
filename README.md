@@ -1,7 +1,7 @@
 # 📶 HFUTCampusNet
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.0.0-brightgreen.svg?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v3.1.0-brightgreen.svg?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Platform-macOS%2012%2B%20(Liquid%20Glass)%20%7C%20Windows-blue.svg?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Language-Swift%20%7C%20SwiftUI%20%7C%20AppKit-orange.svg?style=flat-square" alt="Language">
   <img src="https://img.shields.io/badge/License-MIT-green.svg?style=flat-square" alt="License">
@@ -14,12 +14,12 @@
 
 ---
 
-## 📸 界面预览（v3.0.0）
+## 📸 界面预览（v3.1.0）
 
 ### 1. 主控制台总览与极简状态栏
 全新原生 SwiftUI `NavigationSplitView` + Liquid Glass 主控制台，**近期排考提醒**与**今日课表安排**置顶呈现，Hero 区域实时显示 **CAS 统一认证有效性** 与校园网状态，支持根据在线状态自动切换**「一键登录校园网」/「登出校园网」**；网速休眠时自动隐藏 `0B/s` 数值。
 
-全部配置、刷新频率、外观模式、自服务授权与关于信息已迁入主控制台，顶部状态栏菜单大幅精简为**零子菜单的 8 行清爽布局**。
+全部配置、刷新频率、外观模式、自服务授权与关于信息已迁入主控制台，顶部状态栏菜单精简为清爽直达布局，并新增**校园网本月免费流量与 AI4S 今日 Token 双配额监测卡片**。
 
 | 主控制台总览 | 极简状态栏菜单 |
 | :---: | :---: |
@@ -72,7 +72,14 @@
   <img src="docs/screenshots/library-search.jpg" width="840" alt="图书馆馆藏检索">
 </p>
 
-### 7. macOS 原生系统通知与弹窗提醒
+### 7. AI4S 科研模型平台
+统一接入合工大 AI4S 科研模型平台，支持 **API Key 管理**（按推理 / 管理 / MCP 分类筛选、一键复制、接入工具、监控与编辑）、**模型广场**、**近 30 天用量与日配额监测**（支持一键跳转提交调额申请）以及**试验场**：
+
+<p align="center">
+  <img src="docs/screenshots/ai4s-models.jpg" width="840" alt="AI4S 科研模型平台">
+</p>
+
+### 8. macOS 原生系统通知与弹窗提醒
 关键状态变化通过 macOS 通知中心静默触达，重要变动支持原生弹窗直达详情：
 
 | 系统通知中心推送 | 新考试安排原生弹窗 |
