@@ -700,6 +700,7 @@ public struct CampusDiningEstimate: Equatable {
     public var dinner: MealRushForecast
     public var hallEstimates: [DiningHallEstimate]
 
+    private static let observedPeaksLock = NSLock()
     private static var observedPeaks: [String: Int] = [:]
 
     public struct CampusZoneDefinition {
@@ -816,15 +817,19 @@ public struct CampusDiningEstimate: Equatable {
     }
 
     public static func semesterPeak(forKey key: String, baseline: Int) -> Int {
+        observedPeaksLock.lock()
         let observed = observedPeaks[key] ?? 0
+        observedPeaksLock.unlock()
         return max(baseline, observed)
     }
 
     public static func recordObservedPeak(_ peak: Int, forKey key: String, baseline: Int) {
+        observedPeaksLock.lock()
         let current = observedPeaks[key] ?? baseline
         if peak > current {
             observedPeaks[key] = peak
         }
+        observedPeaksLock.unlock()
     }
 
     public static func semesterPeak(for campus: StudyCampus) -> Int {

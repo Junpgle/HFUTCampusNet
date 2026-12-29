@@ -361,11 +361,50 @@ public struct AI4SAPIKeyEditorSheet: View {
             return
         }
 
-        let concurrency = Int(concurrencyText.trimmingCharacters(in: .whitespacesAndNewlines))
-        let rpm = Int(rpmText.trimmingCharacters(in: .whitespacesAndNewlines))
-        let tpm = Int(tpmText.trimmingCharacters(in: .whitespacesAndNewlines))
-        let budget = Double(budgetLimitText.trimmingCharacters(in: .whitespacesAndNewlines))
-        let tokenLimit = Int64(tokenLimitText.trimmingCharacters(in: .whitespacesAndNewlines))
+        func parseOptionalPositiveInt(_ raw: String, label: String) -> (ok: Bool, value: Int?) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return (true, nil) }
+            guard let v = Int(trimmed), v > 0 else {
+                errorMessage = "\(label)必须是大于 0 的整数（留空表示不限制）"
+                return (false, nil)
+            }
+            return (true, v)
+        }
+        func parseOptionalPositiveInt64(_ raw: String, label: String) -> (ok: Bool, value: Int64?) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return (true, nil) }
+            guard let v = Int64(trimmed), v > 0 else {
+                errorMessage = "\(label)必须是大于 0 的整数（留空表示不限制）"
+                return (false, nil)
+            }
+            return (true, v)
+        }
+        func parseOptionalPositiveDouble(_ raw: String, label: String) -> (ok: Bool, value: Double?) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return (true, nil) }
+            guard let v = Double(trimmed), v.isFinite, v > 0 else {
+                errorMessage = "\(label)必须是大于 0 的数字（留空表示不限制）"
+                return (false, nil)
+            }
+            return (true, v)
+        }
+
+        let concRes = parseOptionalPositiveInt(concurrencyText, label: "并发上限")
+        guard concRes.ok else { return }
+        let rpmRes = parseOptionalPositiveInt(rpmText, label: "RPM 上限")
+        guard rpmRes.ok else { return }
+        let tpmRes = parseOptionalPositiveInt(tpmText, label: "TPM 上限")
+        guard tpmRes.ok else { return }
+        let budgetRes = parseOptionalPositiveDouble(budgetLimitText, label: "预算上限")
+        guard budgetRes.ok else { return }
+        let tokenLimitRes = parseOptionalPositiveInt64(tokenLimitText, label: "Token 上限")
+        guard tokenLimitRes.ok else { return }
+
+        let concurrency = concRes.value
+        let rpm = rpmRes.value
+        let tpm = tpmRes.value
+        let budget = budgetRes.value
+        let tokenLimit = tokenLimitRes.value
         let cidrs = AI4SNumberFormatter.parseCIDRs(cidrsText)
         let desc = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -430,6 +469,116 @@ public struct AI4SAPIKeyEditorSheet: View {
     }
 }
 
+private enum AI4SAccessMode {
+    case direct, local
+
+    static var preferred: Self {
+        if AI4SLocalProxy.shared.ready { return .local }
+        return AI4SModelService.shared.usesWebVPN ? .local : .direct
+    }
+
+    func resolve(_ endpoints: AI4SEndpoints) -> AI4SEndpoints {
+        switch self {
+        case .direct: return endpoints
+        case .local: return AI4SLocalProxy.shared.endpoints
+        }
+    }
+}
+
+@available(macOS 13.0, *)
+struct AI4SProxyControl: View {
+    @ObservedObject private var proxy = AI4SLocalProxy.shared
+    @ObservedObject private var vpn = WebVPNQuery.shared
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Label("WebVPN 本地代理", systemImage: "network").font(.headline)
+                if proxy.ready {
+                    Text(vpn.hasSession ? "已启动" : "等待 WebVPN 登录")
+                        .foregroundStyle(vpn.hasSession ? Color.green : Color.orange).font(.caption)
+                }
+                Spacer()
+                if proxy.ready && !vpn.hasSession {
+                    Button("登录 WebVPN") { WebVPNWindow.shared.open(WebVPN.login) }
+                }
+                Toggle("启用 WebVPN 本地代理", isOn: Binding(get: { proxy.enabled }, set: proxy.setEnabled))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+            if let error = proxy.error {
+                Text(error).foregroundStyle(.orange).font(.caption)
+            } else if proxy.ready {
+                HStack {
+                    Text(proxy.endpoints.openAIBaseURL).textSelection(.enabled)
+                        .font(.system(size: 12, design: .monospaced)).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(copied ? "已复制" : "复制 Base URL") {
+                        ai4sCopyToClipboard(proxy.endpoints.openAIBaseURL)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                    }
+                }
+                Text("保持应用运行。第三方工具使用自己的 AI4S Key，通过本机转发到学校 WebVPN。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("让本机的第三方工具复用 WebVPN 登录状态。").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14).contentCardSurface(cornerRadius: 14)
+    }
+}
+
+@available(macOS 13.0, *)
+private struct AI4SAddressPicker: View {
+    let endpoints: AI4SEndpoints
+    @Binding var mode: AI4SAccessMode
+    let target: AI4SAgentIntegrationTarget
+    let onToast: (String, Bool) -> Void
+    @ObservedObject private var proxy = AI4SLocalProxy.shared
+    @ObservedObject private var vpn = WebVPNQuery.shared
+
+    var body: some View {
+        let selected = mode.resolve(endpoints)
+        let useRoot = [.claudeCode, .curlAnthropic, .cherryStudio].contains(target)
+        let address = useRoot ? selected.inferenceOrigin : selected.openAIBaseURL
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(useRoot ? "API 根地址" : "OpenAI Base URL").font(.caption.bold())
+                Picker("访问方式", selection: $mode) {
+                    Text("校内直连").tag(AI4SAccessMode.direct)
+                    Text("WebVPN 本地代理").tag(AI4SAccessMode.local)
+                }
+                .labelsHidden().pickerStyle(.segmented).frame(width: 270)
+                .onChange(of: mode) { selection in
+                    if selection == .local { proxy.setEnabled(true) }
+                }
+                Spacer()
+                Button("复制地址") {
+                    ai4sCopyToClipboard(address)
+                    onToast("已复制 API 地址", false)
+                }.buttonStyle(.link).disabled(mode == .local && !proxy.ready)
+            }
+            Text(address).font(.system(size: 11.5, design: .monospaced))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if mode == .local {
+                HStack {
+                    if !proxy.enabled {
+                        Text(proxy.error ?? "代理尚未启动").font(.caption).foregroundStyle(.secondary)
+                        Button("启动代理") { proxy.setEnabled(true) }
+                    } else if !proxy.ready {
+                        Text("正在启动代理…").font(.caption).foregroundStyle(.secondary)
+                    } else if !vpn.hasSession {
+                        Button("登录 WebVPN") { WebVPNWindow.shared.open(WebVPN.login) }
+                    } else {
+                        Text("代理已启动，请保持应用运行。").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - One-Time Created Key Sheet
 
 @available(macOS 13.0, *)
@@ -438,6 +587,8 @@ public struct AI4SAPIKeyCreatedSheet: View {
 
     let created: AI4SAPIKeyCreatedResponse
     let endpoints: AI4SEndpoints
+    @State private var mode = AI4SAccessMode.preferred
+    @ObservedObject private var proxy = AI4SLocalProxy.shared
     let defaultModel: String
     let onOpenAgentIntegration: (String) -> Void
     let onToast: (String, Bool) -> Void
@@ -445,7 +596,7 @@ public struct AI4SAPIKeyCreatedSheet: View {
     private var curlSnippet: String {
         AI4SAgentIntegrationGenerator.generate(
             target: .curlOpenAI,
-            endpoints: endpoints,
+            endpoints: mode.resolve(endpoints),
             apiKey: created.value,
             modelId: defaultModel
         ).snippet
@@ -497,17 +648,17 @@ public struct AI4SAPIKeyCreatedSheet: View {
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
             }
 
+            AI4SAddressPicker(endpoints: endpoints, mode: $mode, target: .curlOpenAI, onToast: onToast)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("OpenAI Base URL：\(endpoints.openAIBaseURL)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                    Text("cURL 示例").font(.caption)
                     Spacer()
                     Button("复制示例") {
                         ai4sCopyToClipboard(curlSnippet)
                         onToast("已复制 cURL 调用示例", false)
                     }
                     .buttonStyle(.link)
+                    .disabled(mode == .local && !proxy.ready)
                     .font(.system(size: 11.5))
                 }
                 ScrollView {
@@ -551,6 +702,8 @@ public struct AI4SExternalAgentSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let endpoints: AI4SEndpoints
+    @State private var mode = AI4SAccessMode.preferred
+    @ObservedObject private var proxy = AI4SLocalProxy.shared
     let sourceKey: AI4SAPIKey?
     let availableModels: [String]
     let onToast: (String, Bool) -> Void
@@ -579,7 +732,7 @@ public struct AI4SExternalAgentSheet: View {
     private var output: AI4SAgentIntegrationOutput {
         AI4SAgentIntegrationGenerator.generate(
             target: selectedTarget,
-            endpoints: endpoints,
+            endpoints: mode.resolve(endpoints),
             apiKey: apiKeyValue.trimmingCharacters(in: .whitespacesAndNewlines),
             modelId: selectedModel
         )
@@ -650,6 +803,8 @@ public struct AI4SExternalAgentSheet: View {
                 }
             }
 
+            AI4SAddressPicker(endpoints: endpoints, mode: $mode, target: selectedTarget, onToast: onToast)
+
             ScrollView {
                 Text(output.snippet)
                     .font(.system(size: 11.5, design: .monospaced))
@@ -657,11 +812,11 @@ public struct AI4SExternalAgentSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
             }
-            .frame(height: 230)
+            .frame(minHeight: 100, idealHeight: 180, maxHeight: 210)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
 
             HStack {
-                if let deepLink = output.deepLinkURL {
+                if let deepLink = output.deepLinkURL, mode != .local || proxy.ready {
                     Button {
                         NSWorkspace.shared.open(deepLink)
                     } label: {
@@ -678,6 +833,7 @@ public struct AI4SExternalAgentSheet: View {
                     Label("一键复制配置", systemImage: "doc.on.doc")
                 }
                 .liquidGlassButton(prominent: true)
+                .disabled(mode == .local && !proxy.ready)
             }
         }
         .padding(22)
@@ -859,6 +1015,8 @@ public struct AI4SModelDetailSheet: View {
 
     let model: AI4SModelItem
     let endpoints: AI4SEndpoints
+    @State private var mode = AI4SAccessMode.preferred
+    @ObservedObject private var proxy = AI4SLocalProxy.shared
     let onGoChat: (String) -> Void
     let onToast: (String, Bool) -> Void
 
@@ -867,7 +1025,7 @@ public struct AI4SModelDetailSheet: View {
     private var snippet: String {
         AI4SAgentIntegrationGenerator.generate(
             target: exampleTarget,
-            endpoints: endpoints,
+            endpoints: mode.resolve(endpoints),
             apiKey: "<YOUR_API_KEY>",
             modelId: model.modelId
         ).snippet
@@ -927,6 +1085,8 @@ public struct AI4SModelDetailSheet: View {
                 .frame(width: 280)
             }
 
+            AI4SAddressPicker(endpoints: endpoints, mode: $mode, target: exampleTarget, onToast: onToast)
+
             ScrollView {
                 Text(snippet)
                     .font(.system(size: 11.5, design: .monospaced))
@@ -953,6 +1113,7 @@ public struct AI4SModelDetailSheet: View {
                     Label("复制示例", systemImage: "chevron.left.forwardslash.chevron.right")
                 }
                 .liquidGlassButton(prominent: false)
+                .disabled(mode == .local && !proxy.ready)
 
                 Spacer()
 
@@ -1206,6 +1367,7 @@ public struct CampusAI4SPlaygroundView: View {
     @State private var inputText: String = ""
     @State private var isStreaming: Bool = false
     @State private var streamHandle: AI4SStreamHandle? = nil
+    @State private var activeStreamId: UUID? = nil
     @State private var expandedReasoningIds: Set<UUID> = []
     @State private var showCodeSheet: Bool = false
 
@@ -1507,6 +1669,8 @@ public struct CampusAI4SPlaygroundView: View {
 
         messages.append(userMsg)
         messages.append(assistantMsg)
+        let streamId = UUID()
+        activeStreamId = streamId
         isStreaming = true
 
         streamHandle = AI4SModelService.shared.streamChatCompletion(
@@ -1518,12 +1682,15 @@ public struct CampusAI4SPlaygroundView: View {
             disableThinking: disableThinking,
             apiKeyOverride: apiKeyOverride,
             onDelta: { event in
+                guard activeStreamId == streamId else { return }
                 guard let idx = messages.firstIndex(where: { $0.id == assistantId }) else { return }
                 if let c = event.contentDelta { messages[idx].content += c }
                 if let r = event.reasoningDelta { messages[idx].reasoning += r }
                 if let u = event.usage { messages[idx].usage = u }
             },
             onCompletion: { result in
+                guard activeStreamId == streamId else { return }
+                activeStreamId = nil
                 isStreaming = false
                 streamHandle = nil
                 switch result {
@@ -1545,6 +1712,7 @@ public struct CampusAI4SPlaygroundView: View {
     }
 
     private func stopStream() {
+        activeStreamId = nil
         streamHandle?.cancel()
         streamHandle = nil
         isStreaming = false

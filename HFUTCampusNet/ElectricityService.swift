@@ -13,9 +13,16 @@ private struct HuiXinSecureKeyboardResponse: Decodable {
 public class ElectricityService {
     public static let shared = ElectricityService()
 
-    public private(set) var latestData: ElectricityData?
+    private var _latestData: ElectricityData?
+    public var latestData: ElectricityData? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _latestData
+    }
     private let stateLock = NSLock()
     private var requestGeneration = 0
+    private var isFetching = false
+    private var pendingCompletions: [(Result<ElectricityData, Error>) -> Void] = []
 
     private let cacheURL: URL = {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -41,21 +48,22 @@ public class ElectricityService {
            cached.endNumber != SettingsManager.shared.dormEndNumber {
             return
         }
-        self.latestData = cached
-    }
-
-    private func beginFetchGeneration() -> Int {
         stateLock.lock()
-        requestGeneration &+= 1
-        let generation = requestGeneration
+        _latestData = cached
         stateLock.unlock()
-        return generation
     }
 
     public func cancelPendingRequests() {
         stateLock.lock()
         requestGeneration &+= 1
+        isFetching = false
+        let completions = pendingCompletions
+        pendingCompletions.removeAll()
         stateLock.unlock()
+        let err = Self.cancelledRequestError()
+        DispatchQueue.main.async {
+            completions.forEach { $0(.failure(err)) }
+        }
     }
 
     private func isCurrentGeneration(_ generation: Int) -> Bool {
@@ -64,11 +72,15 @@ public class ElectricityService {
         return requestGeneration == generation
     }
 
-    private func clearToken(generation: Int) -> Bool {
+    private func clearToken(failedToken: String, generation: Int) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard requestGeneration == generation else { return false }
-        SettingsManager.shared.huixinAuthToken = nil
+        let current = SettingsManager.shared.huixinAuthToken.map { Self.synjonesAuthHeaderValue(for: $0) }
+        let failed = Self.synjonesAuthHeaderValue(for: failedToken)
+        if current == nil || current == failed {
+            SettingsManager.shared.huixinAuthToken = nil
+        }
         return true
     }
 
@@ -82,7 +94,7 @@ public class ElectricityService {
               data.endNumber == SettingsManager.shared.dormEndNumber else {
             return false
         }
-        self.latestData = data
+        _latestData = data
         if let encoded = try? JSONEncoder().encode(data) {
             try? encoded.write(to: cacheURL, options: .atomic)
         }
@@ -105,8 +117,7 @@ public class ElectricityService {
     public func invalidateCacheIfDormChanged() {
         SettingsManager.shared.lastNotifiedLowElectricityDate = ""
         stateLock.lock()
-        requestGeneration &+= 1
-        if let cached = self.latestData,
+        if let cached = _latestData,
            SettingsManager.shared.isDormConfigured,
            cached.campus == SettingsManager.shared.dormCampus,
            cached.building == SettingsManager.shared.dormBuilding,
@@ -115,10 +126,18 @@ public class ElectricityService {
             stateLock.unlock()
             return
         }
-        let hadDataOrCache = (self.latestData != nil) || FileManager.default.fileExists(atPath: cacheURL.path)
-        self.latestData = nil
+        requestGeneration &+= 1
+        isFetching = false
+        let completions = pendingCompletions
+        pendingCompletions.removeAll()
+        let hadDataOrCache = (_latestData != nil) || FileManager.default.fileExists(atPath: cacheURL.path)
+        _latestData = nil
         try? FileManager.default.removeItem(at: cacheURL)
         stateLock.unlock()
+        let cancelledErr = Self.cancelledRequestError()
+        DispatchQueue.main.async {
+            completions.forEach { $0(.failure(cancelledErr)) }
+        }
         CampusHistoryManager.shared.activateElectricityHistory(
             campus: SettingsManager.shared.dormCampus,
             building: SettingsManager.shared.dormBuilding,
@@ -178,9 +197,23 @@ public class ElectricityService {
         }
     }
 
-    /// 查询宿舍电费信息（支持静默自动登录）
+    private func finishFetch(_ result: Result<ElectricityData, Error>, generation: Int) {
+        stateLock.lock()
+        guard requestGeneration == generation else {
+            stateLock.unlock()
+            return
+        }
+        isFetching = false
+        let completions = pendingCompletions
+        pendingCompletions.removeAll()
+        stateLock.unlock()
+        DispatchQueue.main.async {
+            completions.forEach { $0(result) }
+        }
+    }
+
+    /// 查询宿舍电费信息（支持静默自动登录，并发请求自动合并）
     public func fetchData(completion: ((Result<ElectricityData, Error>) -> Void)? = nil) {
-        let generation = beginFetchGeneration()
         guard SettingsManager.shared.isDormConfigured else {
             let err = NSError(domain: "cn.edu.hfut.electricity", code: 400, userInfo: [NSLocalizedDescriptionKey: "尚未配置宿舍楼栋与房间号，请在「设置」中填写您的宿舍信息"])
             DispatchQueue.main.async {
@@ -189,27 +222,42 @@ public class ElectricityService {
             return
         }
 
+        stateLock.lock()
+        if let completion {
+            pendingCompletions.append(completion)
+        }
+        if isFetching {
+            stateLock.unlock()
+            return
+        }
+        isFetching = true
+        let generation = requestGeneration
+        stateLock.unlock()
+
+        let done: (Result<ElectricityData, Error>) -> Void = { [weak self] result in
+            self?.finishFetch(result, generation: generation)
+        }
+
         if let token = SettingsManager.shared.huixinAuthToken, !token.isEmpty {
             self.executeFeeQuery(token: token, generation: generation) { [weak self] result in
                 guard let self, self.isCurrentGeneration(generation) else {
-                    completion?(.failure(Self.cancelledRequestError()))
                     return
                 }
                 switch result {
                 case .success(let data):
-                    completion?(.success(data))
+                    done(.success(data))
                 case .failure(let firstErr):
                     // 只有认证失败才刷新 Token；业务异常（例如未知异常/房间查询失败）不应触发重复登录和重复查询。
                     guard (firstErr as NSError).code == 401 else {
-                        completion?(.failure(firstErr))
+                        done(.failure(firstErr))
                         return
                     }
-                    self.loginHuiXinAndRetry(generation: generation, completion: completion)
+                    self.loginHuiXinAndRetry(generation: generation, completion: done)
                 }
             }
         } else {
             // 没有 Token，直接尝试通过已保存学号密码静默登录
-            self.loginHuiXinAndRetry(generation: generation, completion: completion)
+            self.loginHuiXinAndRetry(generation: generation, completion: done)
         }
     }
 
@@ -463,7 +511,7 @@ public class ElectricityService {
             .joined(separator: "&")
         request.httpBody = bodyString.data(using: .utf8)
 
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        let task = URLSession.shared.campusQuery(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
             guard self.isCurrentGeneration(generation) else {
                 DispatchQueue.main.async { completion?(.failure(Self.cancelledRequestError())) }
@@ -477,7 +525,7 @@ public class ElectricityService {
 
             let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? 200
             if httpStatus == 401 || httpStatus == 403 {
-                guard self.clearToken(generation: generation) else {
+                guard self.clearToken(failedToken: token, generation: generation) else {
                     DispatchQueue.main.async { completion?(.failure(Self.cancelledRequestError())) }
                     return
                 }
@@ -495,7 +543,7 @@ public class ElectricityService {
 
             // 检查是否有 401 权限问题
             if let code = jsonObject["code"] as? Int, code == 401 || code == 403 {
-                guard self.clearToken(generation: generation) else {
+                guard self.clearToken(failedToken: token, generation: generation) else {
                     DispatchQueue.main.async { completion?(.failure(Self.cancelledRequestError())) }
                     return
                 }
@@ -675,7 +723,7 @@ public class ElectricityService {
             let body = "feeitemid=417&type=IEC&level=0"
             request.httpBody = body.data(using: .utf8)
 
-            URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            URLSession.shared.campusQuery(with: request) { [weak self] data, response, _ in
                 guard isCurrentAccount() else {
                     completeWithoutResult()
                     return

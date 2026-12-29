@@ -425,19 +425,19 @@ public sealed class TrayMenuController : IDisposable
         }
 
         var elec = ElectricityService.Shared.LatestData;
-        if (elec != null && elec.IsSuccess && elec.RemainingKWh.HasValue)
+        if (elec != null && elec.IsSuccess && elec.BalanceRMB.HasValue)
         {
-            double kwh = elec.RemainingKWh.Value;
+            double bal = elec.BalanceRMB.Value;
             double threshold = SettingsManager.Shared.ElectricityLowWarningThreshold;
-            if (threshold > 0 && kwh <= threshold)
+            if (threshold > 0 && bal <= threshold)
             {
                 if (!_hasShownLowElectricityAlert)
                 {
                     _hasShownLowElectricityAlert = true;
-                    ShowNotification("宿舍电量低预警", $"{elec.RoomName} 剩余电量仅 {kwh:F1} 度，请及时充电。", WinForms.ToolTipIcon.Warning);
+                    ShowNotification("宿舍电费低预警", $"{elec.FormattedRoom} 剩余电费仅 {elec.DisplayBalance}，低于预警阈值 ¥{threshold:F0}。", WinForms.ToolTipIcon.Warning);
                 }
             }
-            else if (kwh > threshold + 2.0)
+            else if (bal > threshold + 2.0)
             {
                 _hasShownLowElectricityAlert = false;
             }
@@ -534,9 +534,9 @@ public sealed class TrayMenuController : IDisposable
 
         var candidates = new List<double>();
         var currentMB = ParseFlowToMB(net?.UsedFlow);
-        if (currentMB >= 0) candidates.Add(currentMB);
+        if (currentMB > 0) candidates.Add(currentMB);
         var monthHistoryMB = history.CurrentMonthUsedFlowMB;
-        if (monthHistoryMB >= 0) candidates.Add(monthHistoryMB);
+        if (monthHistoryMB > 0) candidates.Add(monthHistoryMB);
 
         if (candidates.Count == 0)
         {

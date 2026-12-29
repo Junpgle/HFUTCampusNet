@@ -26,6 +26,7 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
 
     private string _gatewayStatus = "未检测";
     private bool? _gatewayOnline;
+    private int _gatewayCheckGen;
     private bool _showCredits;
 
     // 表单控件引用（避免外部状态更新时清空用户未保存输入）
@@ -39,6 +40,12 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
     private TextBox _elecThresholdBox = null!;
     private TextBox _cardBudgetBox = null!;
     private TextBox _cardThresholdBox = null!;
+    private PasswordBox _cdtTokenBox = null!;
+    private TextBox _cdtAccountBox = null!;
+    private CheckBox _cdtAutoSyncCheck = null!;
+    private CheckBox _cdtBalanceCheck = null!;
+    private TextBlock _cdtStatusText = null!;
+    private bool _cdtFieldsLoading;
     private TextBlock _gatewayStatusText = null!;
     private Ellipse _gatewayStatusDot = null!;
     private StackPanel _ssoBadgesPanel = null!;
@@ -78,6 +85,7 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
     public void OnActivated()
     {
         SyncAuthBadges();
+        SyncCountDownTodoFieldsFromSettings();
         CheckGatewayStatus();
         _ = _store.CheckLoginValidityAsync(showToastOnFinish: false);
     }
@@ -85,6 +93,7 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
     public void RefreshView()
     {
         SyncAuthBadges();
+        SyncCountDownTodoFieldsFromSettings();
         if (_widgetToggle != null && _widgetToggle.IsChecked != _store.WidgetVisible)
         {
             _widgetToggle.IsChecked = _store.WidgetVisible;
@@ -96,9 +105,11 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
         _contentStack.Children.Clear();
         AddCard(BuildSsoCard());
         AddCard(BuildNetworkCard());
+        AddCard(BuildWebVPNCard());
         AddCard(BuildCourseCard());
         AddCard(BuildDormCard());
         AddCard(BuildCardBudgetCard());
+        AddCard(BuildCountDownTodoSyncCard());
         AddCard(BuildAppearanceAndRefreshCard());
         AddCard(BuildPowerAndUpdateCard());
         AddCard(BuildAboutCard());
@@ -290,6 +301,91 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
         return LiquidGlassUI.CreateContentCard(stack, cornerRadius: 16, padding: new Thickness(18));
     }
 
+    private Border BuildWebVPNCard()
+    {
+        var stack = new StackPanel();
+        var card = new StackPanel();
+        var header = new DockPanel();
+        var login = LiquidGlassUI.CreateGlassButton("登录 WebVPN", prominent: true, compact: true);
+        DockPanel.SetDock(login, Dock.Right);
+        header.Children.Add(login);
+        header.Children.Add(SectionTitle("\uE774", "校外访问 · WebVPN"));
+        card.Children.Add(header);
+        stack.Margin = new Thickness(0, 10, 0, 0);
+        card.Children.Add(stack);
+        var input = new TextBox { Height = 30, VerticalContentAlignment = VerticalAlignment.Center };
+        stack.Children.Add(input);
+        var services = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+        foreach (var (label, url) in new[]
+        {
+            ("校园门户", "https://one.hfut.edu.cn/"),
+            ("教务系统", "http://jxglstu.hfut.edu.cn/eams5-student/"),
+            ("图书馆", "https://lib.hfut.edu.cn/"),
+            ("校园网自服务", "https://xywzz.hfut.edu.cn:8443/Self/dashboard"),
+            ("软件正版化", "http://ms.hfut.edu.cn/"),
+            ("知网", "https://www.cnki.net/")
+        })
+        {
+            var button = LiquidGlassUI.CreateGlassButton(label, compact: true);
+            button.Margin = new Thickness(0, 0, 6, 4);
+            button.Click += (_, _) => input.Text = url;
+            services.Children.Add(button);
+        }
+        stack.Children.Add(services);
+        var output = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap, Foreground = ThemeManager.Shared.TextSecondary,
+            Margin = new Thickness(0, 4, 0, 8)
+        };
+        stack.Children.Add(output);
+        var actions = new WrapPanel();
+        var copy = LiquidGlassUI.CreateGlassButton("复制链接", compact: true);
+        var open = LiquidGlassUI.CreateGlassButton("通过 WebVPN 打开", compact: true);
+        copy.Margin = new Thickness(6, 0, 6, 0);
+        copy.IsEnabled = open.IsEnabled = false;
+        string? result = null;
+        input.TextChanged += (_, _) =>
+        {
+            result = WebVPN.ConvertAddress(input.Text);
+            output.Text = result ?? (input.Text.Length == 0 ? "" : "请输入有效的 HTTP、HTTPS 或工大 WebVPN 网址。");
+            copy.IsEnabled = open.IsEnabled = result != null;
+            open.Content = result != null && !result.StartsWith(WebVPN.Login, StringComparison.Ordinal)
+                ? "打开原网址" : "通过 WebVPN 打开";
+        };
+        login.Click += (_, _) => WebVPNWindow.Open(WebVPN.Login);
+        var clear = LiquidGlassUI.CreateGlassButton("清除会话", compact: true);
+        clear.Click += (_, _) => WebVPNWindow.ClearSession();
+        copy.Click += (_, _) =>
+        {
+            if (result == null) return;
+            try { System.Windows.Clipboard.SetText(result); }
+            catch (System.Runtime.InteropServices.ExternalException) { output.Text = "剪贴板正忙，请重试。 " + result; }
+        };
+        open.Click += (_, _) =>
+        {
+            if (result == null) return;
+            if (result.StartsWith(WebVPN.Login, StringComparison.Ordinal)) WebVPNWindow.Open(result);
+            else OpenUrl(result);
+        };
+        actions.Children.Add(clear);
+        actions.Children.Add(copy);
+        actions.Children.Add(open);
+        stack.Children.Add(actions);
+        void RefreshSession()
+        {
+            bool active = WebVPNWindow.Session != null;
+            stack.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            login.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
+            if (!active) input.Clear();
+        }
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        timer.Tick += (_, _) => RefreshSession();
+        card.Loaded += (_, _) => { WebVPNWindow.SessionChanged += RefreshSession; RefreshSession(); timer.Start(); };
+        card.Unloaded += (_, _) => { WebVPNWindow.SessionChanged -= RefreshSession; timer.Stop(); };
+        RefreshSession();
+        return LiquidGlassUI.CreateContentCard(card, cornerRadius: 16, padding: new Thickness(18));
+    }
+
     // MARK: - 3. 教务课表设置
 
     private Border BuildCourseCard()
@@ -463,6 +559,193 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
         stack.Children.Add(FormRow("余额预警红线 (元)", _cardThresholdBox));
 
         return LiquidGlassUI.CreateContentCard(stack, cornerRadius: 16, padding: new Thickness(18));
+    }
+
+    // MARK: - 5.5 CountDownTodo 账单云同步
+
+    private Border BuildCountDownTodoSyncCard()
+    {
+        var s = SettingsManager.Shared;
+        var stack = new StackPanel();
+        var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+
+        var btnPanel = new StackPanel { Orientation = Orientation.Horizontal };
+        var testBtn = LiquidGlassUI.CreateGlassButton("测试连接", compact: true);
+        testBtn.Margin = new Thickness(0, 0, 8, 0);
+        testBtn.Click += async (_, _) =>
+        {
+            var statusText = _cdtStatusText;
+            testBtn.IsEnabled = false;
+            SetGlassButtonLabel(testBtn, "测试中");
+            statusText.Text = string.Empty;
+            try
+            {
+                SaveCountDownTodoFields();
+                var (status, err) = await CountDownTodoSyncService.Shared.TestConnectionAsync(
+                    _cdtTokenBox.Password);
+                AppEvents.InvokeOnUI(() =>
+                {
+                    if (status != null)
+                    {
+                        var accountHint = !string.IsNullOrEmpty(status.MatchedAccountName)
+                            ? $" · 已匹配账户「{status.MatchedAccountName}」"
+                            : $" · 首次同步将自动创建「{SettingsManager.Shared.CdtAccountName}」";
+                        statusText.Text = $"连接成功：{status.Username}{accountHint}";
+                        statusText.Foreground = LiquidGlassUI.FrozenBrush(ThemeManager.Shared.ColorGreen);
+                    }
+                    else
+                    {
+                        statusText.Text = $"连接失败：{err ?? "未知错误"}";
+                        statusText.Foreground = LiquidGlassUI.FrozenBrush(ThemeManager.Shared.ColorOrange);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                AppEvents.InvokeOnUI(() =>
+                {
+                    statusText.Text = $"连接失败：{ex.Message}";
+                    statusText.Foreground = LiquidGlassUI.FrozenBrush(ThemeManager.Shared.ColorOrange);
+                });
+            }
+            finally
+            {
+                AppEvents.InvokeOnUI(() =>
+                {
+                    SetGlassButtonLabel(testBtn, "测试连接");
+                    testBtn.IsEnabled = true;
+                });
+            }
+        };
+
+        var saveBtn = LiquidGlassUI.CreateGlassButton("保存配置", compact: true);
+        saveBtn.Click += (_, _) =>
+        {
+            SaveCountDownTodoFields();
+            _store.ShowToast("已保存 CountDownTodo 云同步配置");
+        };
+        btnPanel.Children.Add(testBtn);
+        btnPanel.Children.Add(saveBtn);
+        DockPanel.SetDock(btnPanel, Dock.Right);
+        header.Children.Add(btnPanel);
+        header.Children.Add(SectionTitle("\uE753", "CountDownTodo 账单云同步"));
+        stack.Children.Add(header);
+        stack.Children.Add(Divider());
+
+        _cdtTokenBox = new PasswordBox
+        {
+            Password = s.CdtAuthToken,
+            Height = 30,
+            VerticalContentAlignment = VerticalAlignment.Center
+        };
+        _cdtAccountBox = new TextBox
+        {
+            Text = s.CdtAccountName,
+            Width = 200,
+            Height = 30,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalContentAlignment = VerticalAlignment.Center
+        };
+
+        stack.Children.Add(FormRow("同步 Token", _cdtTokenBox));
+        stack.Children.Add(FormRow("记账账户名", _cdtAccountBox));
+
+        _cdtAutoSyncCheck = new CheckBox
+        {
+            Content = "刷新一卡通流水后自动增量云同步",
+            IsChecked = s.CdtAutoSyncCardBills,
+            Margin = new Thickness(0, 6, 0, 6),
+            Foreground = ThemeManager.Shared.TextPrimary
+        };
+        _cdtAutoSyncCheck.Checked += (_, _) => { if (_cdtFieldsLoading) return; SettingsManager.Shared.CdtAutoSyncCardBills = true; SettingsManager.Shared.Save(); };
+        _cdtAutoSyncCheck.Unchecked += (_, _) => { if (_cdtFieldsLoading) return; SettingsManager.Shared.CdtAutoSyncCardBills = false; SettingsManager.Shared.Save(); };
+        stack.Children.Add(_cdtAutoSyncCheck);
+
+        _cdtBalanceCheck = new CheckBox
+        {
+            Content = "同步时更新 CountDownTodo 账户余额快照",
+            IsChecked = s.CdtSyncBalanceSnapshot,
+            Margin = new Thickness(0, 0, 0, 8),
+            Foreground = ThemeManager.Shared.TextPrimary
+        };
+        _cdtBalanceCheck.Checked += (_, _) => { if (_cdtFieldsLoading) return; SettingsManager.Shared.CdtSyncBalanceSnapshot = true; SettingsManager.Shared.Save(); };
+        _cdtBalanceCheck.Unchecked += (_, _) => { if (_cdtFieldsLoading) return; SettingsManager.Shared.CdtSyncBalanceSnapshot = false; SettingsManager.Shared.Save(); };
+        stack.Children.Add(_cdtBalanceCheck);
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = "在 CountDownTodo「设置 → 云端 MCP」创建读写 Token（关闭只读并勾选「个人记账」），按订单号自动幂等去重。",
+            FontSize = 11.5,
+            Foreground = ThemeManager.Shared.TextSecondary,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 6)
+        });
+
+        _cdtStatusText = new TextBlock
+        {
+            Text = string.IsNullOrEmpty(s.CdtLastSyncSummary) ? string.Empty : $"上次同步：{s.CdtLastSyncSummary}",
+            FontSize = 11.5,
+            Foreground = ThemeManager.Shared.TextSecondary,
+            TextWrapping = TextWrapping.Wrap
+        };
+        stack.Children.Add(_cdtStatusText);
+
+        return LiquidGlassUI.CreateContentCard(stack, cornerRadius: 16, padding: new Thickness(18));
+    }
+
+    private static void SetGlassButtonLabel(Button btn, string text)
+    {
+        if (btn.Content is Panel panel)
+        {
+            foreach (var child in panel.Children)
+            {
+                if (child is TextBlock tb)
+                {
+                    tb.Text = text;
+                    return;
+                }
+            }
+        }
+        btn.Content = text;
+    }
+
+    private void SyncCountDownTodoFieldsFromSettings()
+    {
+        if (_cdtTokenBox == null || _cdtAccountBox == null || _cdtStatusText == null)
+            return;
+        var s = SettingsManager.Shared;
+        _cdtFieldsLoading = true;
+        try
+        {
+            if (!_cdtTokenBox.IsKeyboardFocused && _cdtTokenBox.Password != s.CdtAuthToken)
+                _cdtTokenBox.Password = s.CdtAuthToken;
+            if (!_cdtAccountBox.IsKeyboardFocused && _cdtAccountBox.Text != s.CdtAccountName)
+                _cdtAccountBox.Text = s.CdtAccountName;
+            if (_cdtAutoSyncCheck != null && _cdtAutoSyncCheck.IsChecked != s.CdtAutoSyncCardBills)
+                _cdtAutoSyncCheck.IsChecked = s.CdtAutoSyncCardBills;
+            if (_cdtBalanceCheck != null && _cdtBalanceCheck.IsChecked != s.CdtSyncBalanceSnapshot)
+                _cdtBalanceCheck.IsChecked = s.CdtSyncBalanceSnapshot;
+            if (!string.IsNullOrEmpty(s.CdtLastSyncSummary) &&
+                !_cdtStatusText.Text.StartsWith("连接成功", StringComparison.Ordinal) &&
+                !_cdtStatusText.Text.StartsWith("连接失败", StringComparison.Ordinal))
+            {
+                _cdtStatusText.Text = $"上次同步：{s.CdtLastSyncSummary}";
+            }
+        }
+        finally
+        {
+            _cdtFieldsLoading = false;
+        }
+    }
+
+    private void SaveCountDownTodoFields()
+    {
+        var s = SettingsManager.Shared;
+        s.CdtAuthToken = (_cdtTokenBox.Password ?? string.Empty).Trim();
+        var acc = (_cdtAccountBox.Text ?? string.Empty).Trim();
+        s.CdtAccountName = acc.Length == 0 ? CountDownTodoBillMapper.DefaultAccountName : acc;
+        _cdtAccountBox.Text = s.CdtAccountName;
+        s.Save();
     }
 
     // MARK: - 6. 托盘、桌面小组件与刷新
@@ -763,7 +1046,13 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
     private void SaveAccountFields()
     {
         var s = SettingsManager.Shared;
-        s.PortalUsername = _portalUserBox.Text.Trim();
+        var prevUsername = (s.PortalUsername ?? string.Empty).Trim();
+        var newUsername = _portalUserBox.Text.Trim();
+        s.PortalUsername = newUsername;
+        if (!string.IsNullOrEmpty(prevUsername) && !string.Equals(prevUsername, newUsername, StringComparison.OrdinalIgnoreCase))
+        {
+            SettingsWindow.InvalidateAccountScopedData();
+        }
         s.PortalPassword = _portalPwdBox.Password;
         s.CasPassword = _casPwdBox.Password;
         s.Save();
@@ -784,12 +1073,14 @@ public sealed class CampusSettingsView : System.Windows.Controls.UserControl
 
     private void CheckGatewayStatus()
     {
+        int gen = ++_gatewayCheckGen;
         _ = PortalAuthService.Shared.CheckStatusAsync().ContinueWith(t =>
         {
             if (!t.IsCompletedSuccessfully) return;
             var res = t.Result;
             AppEvents.InvokeOnUI(() =>
             {
+                if (gen != _gatewayCheckGen) return;
                 if (res.Online)
                 {
                     _gatewayOnline = true;

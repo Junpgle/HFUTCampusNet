@@ -83,6 +83,7 @@ public static class Program
 
         // A. Initialize System Tray Controller (NotifyIcon, menus, alerts)
         TrayMenuController.Shared.Initialize();
+        WebVPNWindow.RestoreSession();
 
         // B. Initialize and show Desktop Widget if configured
         var widget = DesktopWidgetWindow.Shared;
@@ -169,8 +170,7 @@ public static class Program
         {
             SettingsManager.Shared.Save();
             TrayMenuController.Shared.Dispose();
-            CampusMainWindow.Shared.AllowRealClose();
-            CampusMainWindow.Shared.Close();
+            CampusMainWindow.CloseIfCreated();
             DesktopWidgetWindow.Shared.Close();
             NetworkSpeedMonitor.Shared.Stop();
             CampusNetworkClient.Shared.StopMonitoring();

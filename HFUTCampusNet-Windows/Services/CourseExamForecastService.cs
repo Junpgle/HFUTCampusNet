@@ -67,7 +67,6 @@ public static class CourseExamForecastService
             // 15 - ISO 周几（周一=1..周日=7）⇒ 落在「所在周之后第二周的周一」
             var daysUntilSecondNextMonday = 15 - CourseCalendarHelper.Weekday(last.Date);
             var predictedDate = last.Date.AddDays(daysUntilSecondNextMonday);
-            if (predictedDate < DateTime.Today) continue;
             if (predictedDate < (now ?? CourseCalendarHelper.BeijingNow).Date) continue;
 
             var course = last.Lesson;

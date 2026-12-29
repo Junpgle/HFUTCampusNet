@@ -19,7 +19,7 @@ public static class AtomicFile
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
 
-        var tempPath = path + ".tmp";
+        var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
             // Flush(true)：把数据真正落到磁盘，避免 replace 后内容还在系统写缓存里就断电

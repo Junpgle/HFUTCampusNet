@@ -22,6 +22,7 @@ public struct CampusStudentPortraitView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                WebVPNNotice(isAI4S: false)
                 if let d = data {
                     Group {
                         switch store.portraitDomain {
@@ -99,8 +100,8 @@ public struct CampusStudentPortraitView: View {
             ) {
                 LiquidGlassBarChartCard(
                     title: "金额排行",
-                    data: d.topMine.prefix(6).map {
-                        LiquidGlassBarDatum(label: shortLabel($0.place), value: $0.amountRMB, valueText: String(format: "%.0f元", $0.amountRMB))
+                    data: Array(d.topMine.prefix(6).enumerated()).map { idx, item in
+                        LiquidGlassBarDatum(id: "top-\(idx)-\(item.place)", label: shortLabel(item.place), value: item.amountRMB, valueText: String(format: "%.0f元", item.amountRMB))
                     },
                     tint: .orange
                 )
@@ -119,8 +120,8 @@ public struct CampusStudentPortraitView: View {
             ) {
                 LiquidGlassBarChartCard(
                     title: "刷卡次数分布",
-                    data: d.frequencyMine.prefix(6).map {
-                        LiquidGlassBarDatum(label: shortLabel($0.place), value: Double($0.count), valueText: "\($0.count)次")
+                    data: Array(d.frequencyMine.prefix(6).enumerated()).map { idx, item in
+                        LiquidGlassBarDatum(id: "freq-\(idx)-\(item.place)", label: shortLabel(item.place), value: Double(item.count), valueText: "\(item.count)次")
                     },
                     tint: .teal
                 )
@@ -214,8 +215,8 @@ public struct CampusStudentPortraitView: View {
                     }
                     LiquidGlassBarChartCard(
                         title: "各类课程平均分",
-                        data: stats.map {
-                            LiquidGlassBarDatum(label: shortLabel($0.categoryName), value: $0.averageScore, valueText: String(format: "%.1f", $0.averageScore))
+                        data: Array(stats.enumerated()).map { idx, item in
+                            LiquidGlassBarDatum(id: "course-\(idx)-\(item.categoryName)", label: shortLabel(item.categoryName), value: item.averageScore, valueText: String(format: "%.1f", item.averageScore))
                         },
                         tint: .blue
                     )
@@ -270,8 +271,8 @@ public struct CampusStudentPortraitView: View {
                     if !orgs.isEmpty {
                         LiquidGlassBarChartCard(
                             title: "志愿组织工时分布",
-                            data: orgs.prefix(6).map {
-                                LiquidGlassBarDatum(label: shortLabel($0.organization), value: $0.hours, valueText: String(format: "%.1fh", $0.hours))
+                            data: Array(orgs.prefix(6).enumerated()).map { idx, item in
+                                LiquidGlassBarDatum(id: "vol-\(idx)-\(item.organization)", label: shortLabel(item.organization), value: item.hours, valueText: String(format: "%.1fh", item.hours))
                             },
                             tint: .green
                         )

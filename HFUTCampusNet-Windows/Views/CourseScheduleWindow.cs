@@ -1136,8 +1136,7 @@ public class CourseScheduleWindow : Window
     private static List<DateTime?> GetDatesForWeek(CourseScheduleData schedule, int week)
     {
         var result = new List<DateTime?>();
-        if (!string.IsNullOrWhiteSpace(schedule.SemesterStartDateString) &&
-            DateTime.TryParse(schedule.SemesterStartDateString, out var startDate))
+        if (CampusCalendarService.ParseInvariantDate(schedule.SemesterStartDateString) is { } startDate)
         {
             var weekMonday = startDate.Date.AddDays((week - 1) * 7);
             for (int i = 0; i < 7; i++)

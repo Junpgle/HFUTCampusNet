@@ -72,10 +72,11 @@ public sealed class CampusMainWindow : Window
 
         // 右侧主区
         _mainAreaGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(56) });
+        _mainAreaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         _mainAreaGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
         var ambient = LiquidGlassUI.CreateAmbientBackground();
-        Grid.SetRowSpan(ambient, 2);
+        Grid.SetRowSpan(ambient, 3);
         _mainAreaGrid.Children.Add(ambient);
 
         _toolbarBorder.BorderThickness = new Thickness(0, 0, 0, 1);
@@ -84,10 +85,35 @@ public sealed class CampusMainWindow : Window
         Grid.SetRow(_toolbarBorder, 0);
         _mainAreaGrid.Children.Add(_toolbarBorder);
 
-        Grid.SetRow(_moduleHost, 1);
+        var notice = new TextBlock
+        {
+            Background = new SolidColorBrush(Color.FromArgb(46, 255, 160, 0)),
+            TextAlignment = TextAlignment.Center,
+            Padding = new Thickness(12, 8, 12, 8),
+            FontSize = 13, FontWeight = FontWeights.Medium,
+            Visibility = Visibility.Collapsed
+        };
+        Grid.SetRow(notice, 1);
+        _mainAreaGrid.Children.Add(notice);
+        var hide = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
+        hide.Tick += (_, _) => { hide.Stop(); notice.Visibility = Visibility.Collapsed; };
+        void UpdateNotice() => Dispatcher.InvokeAsync(() =>
+        {
+            hide.Stop();
+            var active = WebVPNQueryHandler.IsActive;
+            notice.Text = active ? "当前使用 WebVPN 模式，网络请求可能较慢" : "刚刚通过 WebVPN 访问，网络请求可能较慢";
+            notice.Foreground = ThemeManager.Shared.TextPrimary;
+            notice.Visibility = Visibility.Visible;
+            if (!active) hide.Start();
+        });
+        WebVPNQueryHandler.ActivityChanged += UpdateNotice;
+        Closed += (_, _) => { WebVPNQueryHandler.ActivityChanged -= UpdateNotice; hide.Stop(); };
+        if (WebVPNQueryHandler.IsActive) UpdateNotice();
+
+        Grid.SetRow(_moduleHost, 2);
         _mainAreaGrid.Children.Add(_moduleHost);
 
-        Grid.SetRow(_toastContainer, 1);
+        Grid.SetRow(_toastContainer, 2);
         _mainAreaGrid.Children.Add(_toastContainer);
 
         Grid.SetColumn(_mainAreaGrid, 1);
@@ -111,6 +137,13 @@ public sealed class CampusMainWindow : Window
     }
 
     public void AllowRealClose() => _allowRealClose = true;
+
+    public static void CloseIfCreated()
+    {
+        if (_shared == null) return;
+        _shared.AllowRealClose();
+        _shared.Close();
+    }
 
     protected override void OnClosing(CancelEventArgs e)
     {
@@ -196,7 +229,7 @@ public sealed class CampusMainWindow : Window
         // 重建渐变背景层
         _mainAreaGrid.Children.RemoveAt(0);
         var ambient = LiquidGlassUI.CreateAmbientBackground();
-        Grid.SetRowSpan(ambient, 2);
+        Grid.SetRowSpan(ambient, 3);
         _mainAreaGrid.Children.Insert(0, ambient);
 
         RenderSidebar();

@@ -51,6 +51,7 @@ public struct CampusDashboardView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                WebVPNNotice(isAI4S: false)
                 heroSection
                     .campusStaggeredAppear(index: 0)
                 todayOverviewRow
@@ -76,12 +77,13 @@ public struct CampusDashboardView: View {
     private var casStatusPill: some View {
         let (dotColor, labelText): (Color, String) = {
             switch store.casLoginState {
-            case .unknown: return (.secondary, "认证待检测")
-            case .checking: return (.blue, "验证中…")
+            case .unknown: return (.secondary, "统一认证待检测")
+            case .checking: return (.blue, "统一认证检测中…")
             case .valid: return (.green, "统一认证有效")
             case .expired: return (.orange, "统一认证已失效")
             case .notLoggedIn: return (.secondary, "统一认证未登录")
-            case .unreachable: return (.red, "认证不可达")
+            case .unreachable: return (.red, "统一认证无法验证")
+            case .notApplicable: return (.secondary, "统一认证待检测")
             }
         }()
 
@@ -151,9 +153,9 @@ public struct CampusDashboardView: View {
                             size: 8
                         )
                         Text(
-                            store.isSpeedMonitorSleeping
-                                ? (store.isPortalOnline ? "已在线" : "未认证")
-                                : "\(store.isPortalOnline ? "已在线" : "未认证") · \(store.speedCompact)"
+                            store.isSpeedMonitorSleeping || !store.isPortalOnline
+                                ? store.portalLabel
+                                : "\(store.portalLabel) · \(store.speedCompact)"
                         )
                             .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(.primary)
@@ -198,21 +200,28 @@ public struct CampusDashboardView: View {
                                 } else {
                                     Image(systemName: "wifi")
                                 }
-                                Text(store.isLoggingInPortal ? "登录中..." : "一键登录校园网")
+                                Text(store.portalButtonTitle)
                             }
                             .padding(.horizontal, 4)
                         }
-                        .liquidGlassButton(prominent: true)
-                        .disabled(store.isLoggingInPortal)
+                        .liquidGlassButton(prominent: store.canLoginPortal)
+                        .disabled(!store.canLoginPortal || store.isLoggingInPortal)
                     }
 
                     Button {
                         store.openUnifiedSSO()
                     } label: {
-                        Label("统一身份认证", systemImage: "person.badge.key")
-                            .padding(.horizontal, 4)
+                        Label(
+                            store.isUnifiedSSOAuthenticated ? "统一身份已认证" : "统一身份认证",
+                            systemImage: store.isUnifiedSSOAuthenticated ? "checkmark.seal.fill" : "person.badge.key"
+                        )
+                        .padding(.horizontal, 4)
                     }
                     .liquidGlassButton(prominent: false)
+                    .disabled(store.isUnifiedSSOAuthenticated)
+                    .help(store.isUnifiedSSOAuthenticated
+                          ? "统一身份认证会话有效，无需重复登录；点击上方「统一认证有效」可重新检测"
+                          : "打开统一身份认证登录窗口")
 
                     Button {
                         store.refreshAll()

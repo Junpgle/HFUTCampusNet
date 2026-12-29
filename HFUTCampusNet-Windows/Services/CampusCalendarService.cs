@@ -50,14 +50,14 @@ public static class CampusCalendarService
 
     public static string SelectedCampusName(string? configuredCampus = null)
     {
-        var campus = configuredCampus ?? SettingsManager.Shared.DormCampus;
-        return campus.StartsWith("合肥") ? campus : "宣城校区";
+        var campus = configuredCampus ?? SettingsManager.Shared.DormCampus ?? string.Empty;
+        return campus.StartsWith("合肥", StringComparison.Ordinal) ? campus : "宣城校区";
     }
 
     public static string CalendarURL(string? configuredCampus = null)
     {
-        var campus = configuredCampus ?? SettingsManager.Shared.DormCampus;
-        return campus.StartsWith("合肥") ? HefeiCalendarURL : XuanChengCalendarURL;
+        var campus = configuredCampus ?? SettingsManager.Shared.DormCampus ?? string.Empty;
+        return campus.StartsWith("合肥", StringComparison.Ordinal) ? HefeiCalendarURL : XuanChengCalendarURL;
     }
 
     public static CampusCalendarTerm? Term(int semesterId, string? campus = null)

@@ -958,7 +958,11 @@ public class AcademicWindowController: NSWindowController, NSWindowDelegate, NST
             case "status":
                 // 通识选修特殊子规则：七大类至少修读五大类、美育 ≥ 2 分、跨专业 ≥ 2 分、四史 ≥ 1 分
                 if m.name.contains("通识选修") && m.level == 1 {
-                    let subMods = currentModules.filter { $0.level == 2 }
+                    var subMods: [ProgramModuleItem] = []
+                    for i in (row + 1)..<currentModules.count {
+                        if currentModules[i].level <= 1 { break }
+                        if currentModules[i].level == 2 { subMods.append(currentModules[i]) }
+                    }
                     let coveredCats = subMods.filter { $0.passedCredits + $0.takingCredits > 0.01 }.count
                     let totalCats = subMods.count   // should be 7
                     let catRule = coveredCats >= 5 ? "✅ 已覆盖 \(coveredCats)/\(totalCats) 类" : "⚠️ 仅覆盖 \(coveredCats)/\(totalCats) 类（≥5）"
@@ -985,7 +989,11 @@ public class AcademicWindowController: NSWindowController, NSWindowDelegate, NST
             case "courses":
                 // 通识选修显示七大类覆盖明细
                 if m.name.contains("通识选修") && m.level == 1 {
-                    let subMods = currentModules.filter { $0.level == 2 }
+                    var subMods: [ProgramModuleItem] = []
+                    for i in (row + 1)..<currentModules.count {
+                        if currentModules[i].level <= 1 { break }
+                        if currentModules[i].level == 2 { subMods.append(currentModules[i]) }
+                    }
                     let parts = subMods.map { sub -> String in
                         let cr = sub.passedCredits + sub.takingCredits
                         let shortName = sub.name.count > 8 ? String(sub.name.prefix(8)) : sub.name

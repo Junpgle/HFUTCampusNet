@@ -54,7 +54,7 @@ public sealed class ElectricityService
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
         };
-        _httpClient = new HttpClient(handler)
+        _httpClient = new HttpClient(new WebVPNQueryHandler(handler))
         {
             Timeout = TimeSpan.FromSeconds(12)
         };
@@ -159,10 +159,11 @@ public sealed class ElectricityService
         }
 
         bool hadDataOrCache = LatestData != null || File.Exists(_cacheFilePath);
+        CancelPendingRequests();
         LatestData = null;
         AccountScope.Clear(_cacheFilePath);
 
-        CampusHistoryManager.Shared.ClearElectricityHistory();
+        CampusHistoryManager.Shared.ActivateElectricityHistory();
         if (hadDataOrCache)
         {
             AppEvents.InvokeOnUI(AppEvents.RaiseDormElectricityUpdated);
@@ -187,7 +188,7 @@ public sealed class ElectricityService
     public async Task<(ElectricityData? Data, string? ErrorMessage)> FetchDataAsync()
     {
         int generation = BeginRequestGeneration();
-        var (data, err) = await FetchDataCoreAsync();
+        var (data, err) = await FetchDataCoreAsync(generation);
         if (!IsCurrentGeneration(generation))
         {
             // 请求在途期间已切号/改宿舍配置，丢弃结果
@@ -196,7 +197,7 @@ public sealed class ElectricityService
         return (data, err);
     }
 
-    private async Task<(ElectricityData? Data, string? ErrorMessage)> FetchDataCoreAsync()
+    private async Task<(ElectricityData? Data, string? ErrorMessage)> FetchDataCoreAsync(int generation)
     {
         if (!SettingsManager.Shared.IsDormConfigured)
         {
@@ -206,7 +207,8 @@ public sealed class ElectricityService
         var token = SettingsManager.Shared.HuixinAuthToken;
         if (!string.IsNullOrWhiteSpace(token))
         {
-            var (firstData, firstErr, isConfigErr) = await ExecuteFeeQueryAsync(token!);
+            var (firstData, firstErr, isConfigErr) = await ExecuteFeeQueryAsync(token!, generation);
+            if (!IsCurrentGeneration(generation)) return (null, null);
             if (firstData != null)
             {
                 return (firstData, null);
@@ -214,9 +216,10 @@ public sealed class ElectricityService
 
             // Token 可能失效，尝试通过已保存学号密码静默重新登录
             var (newToken, loginErr) = await ObtainHuiXinTokenAsync();
+            if (!IsCurrentGeneration(generation)) return (null, null);
             if (!string.IsNullOrWhiteSpace(newToken))
             {
-                var (retryData, retryErr, _) = await ExecuteFeeQueryAsync(newToken!);
+                var (retryData, retryErr, _) = await ExecuteFeeQueryAsync(newToken!, generation);
                 if (retryData != null)
                     return (retryData, null);
                 return (null, isConfigErr && !string.IsNullOrEmpty(firstErr) ? firstErr : retryErr);
@@ -227,11 +230,12 @@ public sealed class ElectricityService
         else
         {
             var (newToken, loginErr) = await ObtainHuiXinTokenAsync();
+            if (!IsCurrentGeneration(generation)) return (null, null);
             if (string.IsNullOrWhiteSpace(newToken))
             {
                 return (null, loginErr ?? "慧新易校授权失败，请核对学号与密码");
             }
-            var (data, err, _) = await ExecuteFeeQueryAsync(newToken!);
+            var (data, err, _) = await ExecuteFeeQueryAsync(newToken!, generation);
             return (data, err);
         }
     }
@@ -309,8 +313,13 @@ public sealed class ElectricityService
                     if (!string.IsNullOrWhiteSpace(accessToken))
                     {
                         var normalizedToken = NormalizeSynjonesAuthHeader(accessToken);
-                        SettingsManager.Shared.HuixinAuthToken = normalizedToken;
-                        return (normalizedToken, null);
+                        if (string.Equals((SettingsManager.Shared.PortalUsername ?? string.Empty).Trim(), username, StringComparison.Ordinal))
+                        {
+                            SettingsManager.Shared.HuixinAuthToken = normalizedToken;
+                            SettingsManager.Shared.Save();
+                            return (normalizedToken, null);
+                        }
+                        return (null, "账号已切换，已丢弃过期慧新易校令牌");
                     }
 
                     return (null, "慧新易校授权失败，请核对学号与 6 位数字校园卡密码");
@@ -445,9 +454,8 @@ public sealed class ElectricityService
         };
     }
 
-    private async Task<(ElectricityData? Data, string? ErrorMessage, bool IsRoomConfigError)> ExecuteFeeQueryAsync(string token)
+    private async Task<(ElectricityData? Data, string? ErrorMessage, bool IsRoomConfigError)> ExecuteFeeQueryAsync(string token, int generation)
     {
-        int generation = BeginRequestGeneration();
         var campus = SettingsManager.Shared.DormCampus ?? "宣城校区";
         var building = SettingsManager.Shared.DormBuilding ?? string.Empty;
         var room = SettingsManager.Shared.DormRoom ?? string.Empty;
@@ -504,7 +512,12 @@ public sealed class ElectricityService
             int statusCode = (int)resp.StatusCode;
             if (statusCode == 401 || statusCode == 403)
             {
-                SettingsManager.Shared.HuixinAuthToken = null;
+                if (IsCurrentGeneration(generation) &&
+                    string.Equals(NormalizeSynjonesAuthHeader(SettingsManager.Shared.HuixinAuthToken ?? string.Empty), authHeader, StringComparison.Ordinal))
+                {
+                    SettingsManager.Shared.HuixinAuthToken = null;
+                    SettingsManager.Shared.Save();
+                }
                 return (null, "登录凭据已过期", false);
             }
 
@@ -523,7 +536,12 @@ public sealed class ElectricityService
                 codeElem.TryGetInt32(out int jsonCode) &&
                 (jsonCode == 401 || jsonCode == 403))
             {
-                SettingsManager.Shared.HuixinAuthToken = null;
+                if (IsCurrentGeneration(generation) &&
+                    string.Equals(NormalizeSynjonesAuthHeader(SettingsManager.Shared.HuixinAuthToken ?? string.Empty), authHeader, StringComparison.Ordinal))
+                {
+                    SettingsManager.Shared.HuixinAuthToken = null;
+                    SettingsManager.Shared.Save();
+                }
                 return (null, "登录凭据已过期", false);
             }
 
@@ -648,9 +666,13 @@ public sealed class ElectricityService
             if (SettingsManager.Shared.LastNotifiedLowElectricityDate != today)
             {
                 SettingsManager.Shared.LastNotifiedLowElectricityDate = today;
+                SettingsManager.Shared.Save();
+                var roomLabel = string.IsNullOrWhiteSpace(SettingsManager.Shared.DormRoomName)
+                    ? data.FormattedRoom
+                    : SettingsManager.Shared.DormRoomName;
                 NotificationHelper.Send(
                     "⚠️ 宿舍电费不足预警",
-                    $"{SettingsManager.Shared.DormRoomName} 电费仅剩 {data.DisplayBalance}，低于预警线 ({threshold:F0}元)，请及时充值以免断电！",
+                    $"{roomLabel} 电费仅剩 {data.DisplayBalance}，低于预警线 ({threshold:F0}元)，请及时充值以免断电！",
                     "electricity_low_warning");
             }
         }
@@ -718,7 +740,11 @@ public sealed class ElectricityService
             {
                 if (httpStatus == 401 || httpStatus == 403 || jsonCode == 401 || jsonCode == 403)
                 {
-                    SettingsManager.Shared.HuixinAuthToken = null;
+                    if (string.Equals(NormalizeSynjonesAuthHeader(SettingsManager.Shared.HuixinAuthToken ?? string.Empty), authHeader, StringComparison.Ordinal))
+                    {
+                        SettingsManager.Shared.HuixinAuthToken = null;
+                        SettingsManager.Shared.Save();
+                    }
                     if (allowRetry)
                     {
                         var (newToken, _) = await ObtainHuiXinTokenAsync();
@@ -874,7 +900,7 @@ public sealed class CampusCardService
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
         };
-        _httpClient = new HttpClient(handler)
+        _httpClient = new HttpClient(new WebVPNQueryHandler(handler))
         {
             Timeout = TimeSpan.FromSeconds(12)
         };
@@ -920,6 +946,7 @@ public sealed class CampusCardService
 
     public void ClearCache()
     {
+        CancelPendingRequests();
         LatestData = null;
         AccountScope.Clear(_cacheFilePath);
 
@@ -971,7 +998,7 @@ public sealed class CampusCardService
     public async Task<(CampusCardData? Data, string? ErrorMessage)> FetchDataAsync()
     {
         int generation = BeginRequestGeneration();
-        var (data, err) = await FetchDataCoreAsync();
+        var (data, err) = await FetchDataCoreAsync(generation);
         if (!IsCurrentGeneration(generation))
         {
             return (null, null);
@@ -979,26 +1006,26 @@ public sealed class CampusCardService
         return (data, err);
     }
 
-    private async Task<(CampusCardData? Data, string? ErrorMessage)> FetchDataCoreAsync()
+    private async Task<(CampusCardData? Data, string? ErrorMessage)> FetchDataCoreAsync(int generation)
     {
         var token = SettingsManager.Shared.HuixinAuthToken;
         if (!string.IsNullOrWhiteSpace(token))
         {
-            return await ExecuteCardQueryAsync(token!, allowRetry: true);
+            return await ExecuteCardQueryAsync(token!, allowRetry: true, generation: generation);
         }
 
         var (newToken, loginErr) = await ElectricityService.Shared.ObtainHuiXinTokenAsync();
+        if (!IsCurrentGeneration(generation)) return (null, null);
         if (string.IsNullOrWhiteSpace(newToken))
         {
             return (null, loginErr ?? "慧新易校授权失败，请核对学号与密码");
         }
 
-        return await ExecuteCardQueryAsync(newToken!, allowRetry: false);
+        return await ExecuteCardQueryAsync(newToken!, allowRetry: false, generation: generation);
     }
 
-    private async Task<(CampusCardData? Data, string? ErrorMessage)> ExecuteCardQueryAsync(string token, bool allowRetry)
+    private async Task<(CampusCardData? Data, string? ErrorMessage)> ExecuteCardQueryAsync(string token, bool allowRetry, int generation)
     {
-        int generation = BeginRequestGeneration();
         var authHeader = ElectricityService.NormalizeSynjonesAuthHeader(token);
 
         try
@@ -1030,13 +1057,20 @@ public sealed class CampusCardService
             {
                 if (httpStatus == 401 || httpStatus == 403 || jsonCode == 401 || jsonCode == 403)
                 {
-                    SettingsManager.Shared.HuixinAuthToken = null;
+                    if (IsCurrentGeneration(generation) &&
+                        string.Equals(ElectricityService.NormalizeSynjonesAuthHeader(SettingsManager.Shared.HuixinAuthToken ?? string.Empty), authHeader, StringComparison.Ordinal))
+                    {
+                        SettingsManager.Shared.HuixinAuthToken = null;
+                        SettingsManager.Shared.Save();
+                    }
+                    if (!IsCurrentGeneration(generation)) return (null, null);
                     if (allowRetry)
                     {
                         var (newToken, retryErr) = await ElectricityService.Shared.ObtainHuiXinTokenAsync();
+                        if (!IsCurrentGeneration(generation)) return (null, null);
                         if (!string.IsNullOrWhiteSpace(newToken))
                         {
-                            return await ExecuteCardQueryAsync(newToken!, allowRetry: false);
+                            return await ExecuteCardQueryAsync(newToken!, allowRetry: false, generation: generation);
                         }
                         return (null, retryErr ?? "慧新易校授权已过期，请核对学号与密码");
                     }
@@ -1078,10 +1112,11 @@ public sealed class CampusCardService
                 {
                     CardAccount = account,
                     HolderName = holderName,
-                    DepartmentName = deptName,
+                    DepartmentName = deptName ?? string.Empty,
                     BalanceRMB = balanceRMB,
                     UnsettleAmountRMB = unsettleRMB,
                     CardStatusText = statusText,
+                    IsFrozenOrLost = lostFlag != 0 || freezeFlag != 0,
                     Transactions = transactions,
                     LastUpdated = CourseCalendarHelper.BeijingNow
                 };
@@ -1095,6 +1130,7 @@ public sealed class CampusCardService
 
                     SaveCachedData(cardData);
                     CheckLowBalanceAndBudgetWarning(cardData);
+                    _ = CountDownTodoSyncService.Shared.AutoSyncIfEnabledAsync(cardData);
                     AppEvents.RaiseCampusCardUpdated();
                 });
 
@@ -1179,9 +1215,11 @@ public sealed class CampusCardService
                     int tranAmtFen = GetJsonInt(rec, "tranamt") ?? 0;
                     int? cardBalFen = GetJsonInt(rec, "cardBalance");
 
-                    // orderId 可能为数字或缺失，退化用稳定复合键，避免跨页去重时错配
-                    var orderId = GetJsonString(rec, "orderId")
-                        ?? $"tx-{jnTimeStr}|{resume}|{turnoverType}|{tranAmtFen}|{cardBalFen ?? -1}";
+                    // orderId 可能为数字、空串或缺失，退化用稳定复合键，避免跨页去重时错配
+                    var rawOrderId = GetJsonString(rec, "orderId")?.Trim();
+                    var orderId = !string.IsNullOrEmpty(rawOrderId)
+                        ? rawOrderId!
+                        : $"tx-{jnTimeStr}|{resume}|{turnoverType}|{tranAmtFen}|{cardBalFen ?? -1}";
 
                     double amountRMB = Math.Abs(tranAmtFen) / 100.0;
                     double? balAfterRMB = cardBalFen.HasValue ? cardBalFen.Value / 100.0 : null;
@@ -1244,6 +1282,7 @@ public sealed class CampusCardService
         if (data.BalanceRMB < threshold && SettingsManager.Shared.LastNotifiedLowCardBalanceDate != todayStr)
         {
             SettingsManager.Shared.LastNotifiedLowCardBalanceDate = todayStr;
+            SettingsManager.Shared.Save();
             NotificationHelper.Send(
                 "💳 校园一卡通余额不足预警",
                 $"当前卡内余额仅剩 {data.DisplayBalance}，已低于预警线 ({threshold:F0}元)，去食堂或超市前请记得在慧新易校或支付宝充值！",

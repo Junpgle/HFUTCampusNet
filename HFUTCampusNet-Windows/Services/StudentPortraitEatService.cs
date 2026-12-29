@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -102,11 +103,13 @@ public sealed class StudentPortraitEatService
                     SaveData(data);
                     return (true, data, null);
                 }
+                if (!IsCurrentGeneration(generation))
+                    return (false, null, null);
                 SettingsManager.Shared.EhallAuthToken = null;
             }
 
             // 重新通过 CAS TGC 执行 OAuth 授权
-            var (authOk, newToken, authErr) = await ObtainEhallTokenAsync();
+            var (authOk, newToken, authErr) = await ObtainEhallTokenAsync(generation);
             if (!authOk || string.IsNullOrEmpty(newToken))
             {
                 LastErrorMessage = authErr;
@@ -177,9 +180,9 @@ public sealed class StudentPortraitEatService
         catch { }
     }
 
-    private async Task<(bool Success, string? Token, string? Error)> ObtainEhallTokenAsync()
+    private async Task<(bool Success, string? Token, string? Error)> ObtainEhallTokenAsync(int generation)
     {
-        var tgc = SettingsManager.Shared.CasTgcCookie?.Trim();
+        var tgc = CampusDiagnosticsRunner.NormalizeTgcValue(SettingsManager.Shared.CasTgcCookie);
 
         try
         {
@@ -212,7 +215,7 @@ public sealed class StudentPortraitEatService
 
             // TGC 缺失或已过期时，用已保存的统一身份认证账号密码静默登录一次再重试，
             // 避免“画像必须手动重登”这种可自愈的失败。
-            if (string.IsNullOrEmpty(code) && await TrySilentCasLoginAsync(cookieContainer, authUrl))
+            if (string.IsNullOrEmpty(code) && await TrySilentCasLoginAsync(cookieContainer, authUrl, generation))
             {
                 (code, finalUrl) = await TryFetchAuthorizeCodeAsync(client, authUrl);
             }
@@ -228,7 +231,7 @@ public sealed class StudentPortraitEatService
             }
 
             // 换取 Token: api/auth/oauth/getToken
-            var tokenUrl = $"{BaseURL}api/auth/oauth/getToken?type=ehall&redirect={Uri.EscapeDataString(Referer)}&code={code}";
+            var tokenUrl = $"{BaseURL}api/auth/oauth/getToken?type=ehall&redirect={Uri.EscapeDataString(Referer)}&code={Uri.EscapeDataString(code)}";
             using var tokenReq = new HttpRequestMessage(HttpMethod.Get, tokenUrl);
             tokenReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
             using var tokenResp = await client.SendAsync(tokenReq);
@@ -240,7 +243,7 @@ public sealed class StudentPortraitEatService
 
             using var doc = JsonDocument.Parse(tokenJson);
             var root = doc.RootElement;
-            if (root.TryGetProperty("data", out var dataElem))
+            if (root.TryGetProperty("data", out var dataElem) && dataElem.ValueKind == JsonValueKind.Object)
             {
                 string? token = null;
                 if (dataElem.TryGetProperty("access_token", out var atProp)) token = atProp.GetString();
@@ -287,7 +290,7 @@ public sealed class StudentPortraitEatService
     /// 后台静默执行一次 CAS 表单登录（username/password/execution），用于 TGC 过期后的自愈。
     /// Cookie 写入传入的容器，后续授权请求即可直接复用同一会话。
     /// </summary>
-    private async Task<bool> TrySilentCasLoginAsync(CookieContainer jar, string serviceUrl)
+    private async Task<bool> TrySilentCasLoginAsync(CookieContainer jar, string serviceUrl, int generation)
     {
         var user = SettingsManager.Shared.PortalUsername?.Trim();
         var pwd = SettingsManager.Shared.CasPassword?.Trim();
@@ -338,7 +341,7 @@ public sealed class StudentPortraitEatService
 
             // CAS 若下发 TGC 则顺手保存，后续可直接复用
             var castgc = jar.GetCookies(new Uri("https://cas.hfut.edu.cn"))["CASTGC"]?.Value;
-            if (!string.IsNullOrWhiteSpace(castgc))
+            if (!string.IsNullOrWhiteSpace(castgc) && IsCurrentGeneration(generation))
             {
                 SettingsManager.Shared.CasTgcCookie = castgc;
                 SettingsManager.Shared.Save();
@@ -397,7 +400,7 @@ public sealed class StudentPortraitEatService
         };
 
         var handler = new HttpClientHandler { ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate };
-        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
+        using var client = new HttpClient(new WebVPNQueryHandler(handler)) { Timeout = TimeSpan.FromSeconds(20) };
         client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
         client.DefaultRequestHeaders.TryAddWithoutValidation("authorization", normalizedToken);
 
@@ -418,12 +421,18 @@ public sealed class StudentPortraitEatService
                 using var resp = await client.SendAsync(req);
                 if (resp.StatusCode == HttpStatusCode.Unauthorized || resp.StatusCode == HttpStatusCode.Forbidden)
                 {
-                    if (ep.IsCritical) criticalError = "EHALL 学生画像授权已失效 (401)";
+                    if (ep.IsCritical)
+                    {
+                        lock (values)
+                        {
+                            criticalError ??= "EHALL 学生画像授权已失效 (401)";
+                        }
+                    }
                     return;
                 }
 
                 var text = await resp.Content.ReadAsStringAsync();
-                var doc = JsonDocument.Parse(text);
+                using var doc = JsonDocument.Parse(text);
                 // Dataway 统一响应 { success, code, message, value }，业务数据在 value 里（不是 data）。
                 if (doc.RootElement.ValueKind == JsonValueKind.Object &&
                     doc.RootElement.TryGetProperty("value", out var dataElem))
@@ -436,7 +445,13 @@ public sealed class StudentPortraitEatService
             }
             catch (Exception ex)
             {
-                if (ep.IsCritical) criticalError = ex.Message;
+                if (ep.IsCritical)
+                {
+                    lock (values)
+                    {
+                        criticalError ??= ex.Message;
+                    }
+                }
             }
         });
 
@@ -485,7 +500,7 @@ public sealed class StudentPortraitEatService
         {
             if (!elem.TryGetProperty(prop, out var p)) return 0.0;
             if (p.ValueKind == JsonValueKind.Number && p.TryGetDouble(out var v)) return v;
-            if (p.ValueKind == JsonValueKind.String && double.TryParse(p.GetString(), out var sv)) return sv;
+            if (p.ValueKind == JsonValueKind.String && double.TryParse(p.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sv)) return sv;
             return 0.0;
         }
         int IntVal(JsonElement elem, string prop)

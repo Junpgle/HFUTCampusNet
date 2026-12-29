@@ -46,6 +46,10 @@ def save_config(new_data):
     data.update(new_data)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
 
 def get_portal_credentials():
     config = load_config()
@@ -96,13 +100,15 @@ def get_net_bytes():
         seen = set()
         for l in lines:
             parts = l.split()
-            if len(parts) >= 10 and not parts[0].startswith("lo"):
+            if len(parts) >= 10 and parts[2].startswith("<Link#") and not parts[0].startswith("lo"):
                 iface = parts[0]
                 if iface not in seen:
                     seen.add(iface)
                     try:
-                        total_i += int(parts[6])
-                        total_o += int(parts[9])
+                        # Link-layer rows have 11 cols (with MAC address) or 10 cols (without, e.g. utun*).
+                        # From the right: [-5]=Ibytes, [-2]=Obytes in both formats.
+                        total_i += int(parts[-5])
+                        total_o += int(parts[-2])
                     except Exception:
                         pass
         return total_i, total_o
@@ -139,11 +145,29 @@ def check_portal_status():
                 time_m = re.search(r"time='([^']*)'", html)
                 ip_m = re.search(r"v4ip='([^']*)'", html)
 
+                def _safe_float(m):
+                    if not m:
+                        return 0.0
+                    s = m.group(1).strip()
+                    try:
+                        return float(s) if s else 0.0
+                    except ValueError:
+                        return 0.0
+
+                def _safe_int(m):
+                    if not m:
+                        return 0
+                    s = m.group(1).strip()
+                    try:
+                        return int(s) if s else 0
+                    except ValueError:
+                        return 0
+
                 uid = uid_m.group(1).strip() if uid_m else "未知"
                 ip = ip_m.group(1).strip() if ip_m else "未知"
-                flow_mb = float(flow_m.group(1).strip()) / 1024.0 if flow_m else 0.0
-                fee_yuan = float(fee_m.group(1).strip()) / 10000.0 if fee_m else 0.0
-                time_min = int(time_m.group(1).strip()) if time_m else 0
+                flow_mb = _safe_float(flow_m) / 1024.0
+                fee_yuan = _safe_float(fee_m) / 10000.0
+                time_min = _safe_int(time_m)
 
                 return "online", {
                     "uid": uid,
@@ -184,7 +208,11 @@ def login_portal(username, password):
     req = urllib.request.Request(PORTAL_URL, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
-            html = resp.read().decode("ascii", errors="ignore")
+            raw_bytes = resp.read()
+            try:
+                html = raw_bytes.decode("gb18030")
+            except UnicodeDecodeError:
+                html = raw_bytes.decode("utf-8", errors="ignore")
             if "<!--Dr.COMWebLoginID_1.htm-->" in html or "DispTFM" in html:
                 return True, "登录成功！"
             elif "msga='" in html:
@@ -220,32 +248,102 @@ def parse_html_metrics(html):
         "protection": ("消费保护", "元"),
         "balance": ("账户余额", "元")
     }
-
+    num_pat = r"(-?\d+(?:\.\d+)?)"
+    unit_pat = r"([GMK]B?|M|G|K|元)?"
     found_any = False
+
     for key, (label, fallback_unit) in targets.items():
         if label not in html:
             continue
-        idx = html.find(label)
-        start = max(0, idx - 250)
-        end = min(len(html), idx + 250)
-        window = html[start:end]
-        clean = re.sub(r"<[^>]+>", " ", window)
 
-        m_pre = re.findall(r"([\d\.]+)\s*([GMK]B?|M|G|元)?\s*" + re.escape(label), clean)
-        if m_pre:
-            num, unit = m_pre[0]
-            unit = unit if unit else fallback_unit
-            data[key] = f"{num} {unit}".strip()
-            found_any = True
-            continue
+        # 1. Primary: match <dt>...</dt><dd>label</dd> (handles >500 spaces in HFUT JSP markup without crossing tags)
+        dt_match = re.search(
+            r"<dt\b[^>]*>((?:(?!</dt>)[\s\S]){0,1500}?)</dt>\s*<dd\b[^>]*>(?:(?!</dd>)[\s\S]){0,120}?" + re.escape(label),
+            html,
+            re.IGNORECASE,
+        )
+        if dt_match:
+            dt_text = re.sub(r"<[^>]+>", " ", dt_match.group(1)).strip()
+            if key == "protection" and ("未设置" in dt_text or dt_text == "--"):
+                data[key] = "未设置"
+                found_any = True
+                continue
+            m_dt = re.search(num_pat + r"\s*" + unit_pat, dt_text)
+            if m_dt:
+                num, unit = m_dt.group(1), (m_dt.group(2) or fallback_unit)
+                data[key] = f"{num} {unit}".strip()
+                found_any = True
+                continue
 
-        m_post = re.findall(re.escape(label) + r"\s*[:：]?\s*([\d\.]+)\s*([GMK]B?|M|G|元)?", clean)
-        if m_post:
-            num, unit = m_post[0]
-            unit = unit if unit else fallback_unit
-            data[key] = f"{num} {unit}".strip()
-            found_any = True
-            continue
+        # 2. Fallback: scan all occurrences of label with generous lookbehind (1000 chars)
+        pos = 0
+        matched = False
+        while not matched:
+            idx = html.find(label, pos)
+            if idx == -1:
+                break
+            pos = idx + len(label)
+            start = max(0, idx - 1000)
+            end = min(len(html), idx + len(label) + 250)
+            clean_pre = re.sub(r"<[^>]+>", " ", html[start:idx])
+            clean_post = re.sub(r"<[^>]+>", " ", html[idx + len(label):end])
+
+            post_segment = clean_post
+            for other_key, (other_label, _) in targets.items():
+                if other_key != key:
+                    oi = post_segment.find(other_label)
+                    if oi != -1:
+                        post_segment = post_segment[:oi]
+            post_trim = post_segment.strip()
+
+            # Prefer explicit "label: value" when colon is present
+            m_post_colon = re.match(r"^[:：]\s*" + num_pat + r"\s*" + unit_pat, post_trim)
+            if key == "protection" and re.match(r"^[:：]\s*(未设置|--)", post_trim):
+                data[key] = "未设置"
+                found_any = True
+                matched = True
+                break
+            if m_post_colon:
+                num, unit = m_post_colon.group(1), (m_post_colon.group(2) or fallback_unit)
+                data[key] = f"{num} {unit}".strip()
+                found_any = True
+                matched = True
+                break
+
+            # Or value immediately before label (after any previous metric label)
+            pre_segment = clean_pre
+            for other_key, (other_label, _) in targets.items():
+                if other_key != key:
+                    oi = pre_segment.rfind(other_label)
+                    if oi != -1:
+                        pre_segment = pre_segment[oi + len(other_label):]
+            pre_trim = pre_segment.strip()
+            if key == "protection" and re.search(r"(未设置|--)\s*$", pre_trim):
+                data[key] = "未设置"
+                found_any = True
+                matched = True
+                break
+            m_pre = re.search(num_pat + r"\s*" + unit_pat + r"\s*$", pre_trim)
+            if m_pre:
+                num, unit = m_pre.group(1), (m_pre.group(2) or fallback_unit)
+                data[key] = f"{num} {unit}".strip()
+                found_any = True
+                matched = True
+                break
+
+            # Or value immediately after label without colon (before any next metric label)
+            if key == "protection" and re.match(r"^(未设置|--)", post_trim):
+                data[key] = "未设置"
+                found_any = True
+                matched = True
+                break
+            m_post = re.match(r"^" + num_pat + r"\s*" + unit_pat, post_trim)
+            if m_post:
+                num, unit = m_post.group(1), (m_post.group(2) or fallback_unit)
+                data[key] = f"{num} {unit}".strip()
+                found_any = True
+                matched = True
+                break
 
     return data if found_any else None
 
@@ -262,10 +360,11 @@ def fetch_dashboard(cookie):
     class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         def http_error_302(self, req, fp, code, msg, headers):
             return fp
+        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
-    opener = urllib.request.build_opener(NoRedirectHandler)
+    opener = urllib.request.build_opener(NoRedirectHandler, urllib.request.HTTPSHandler(context=ctx))
     try:
-        with opener.open(req, context=ctx, timeout=8) as resp:
+        with opener.open(req, timeout=8) as resp:
             location = resp.headers.get("Location", "")
             if "login" in location:
                 return False, "自服务会话已过期"
@@ -282,14 +381,18 @@ def fetch_dashboard(cookie):
         return False, f"连接自服务异常: {str(e)}"
 
 def format_mb(flow_str):
-    m = re.search(r"([\d\.]+)", flow_str)
+    m = re.search(r"(-?\d+(?:\.\d+)?)", flow_str)
     if not m:
         return flow_str
     try:
         val = float(m.group(1))
-        if "G" in flow_str.upper():
+        upper = flow_str.upper()
+        if "G" in upper:
             return f"{val:.1f} G"
-        elif val >= 1024:
+        elif "K" in upper:
+            mb = val / 1024.0
+            return f"{mb:.1f} M" if abs(mb) >= 0.1 else f"{val:.0f} K"
+        elif abs(val) >= 1024:
             return f"{val/1024.0:.1f} G"
         else:
             return f"{val:.0f} M"
@@ -387,7 +490,7 @@ def main():
                 print("点击登录校园网 | href=http://172.18.3.3/")
                 return
             avail_fmt = format_mb(res['avail_flow'])
-            print(f"📶 {avail_fmt} | ↓{format_speed(down_speed)}")
+            print(f"📶 {avail_fmt} · ↓{format_speed(down_speed)}")
             print("---")
             print(f"🚀 实时网速: ↓ {format_speed(down_speed)}   ↑ {format_speed(up_speed)} | color=teal font=Menlo")
             print("---")

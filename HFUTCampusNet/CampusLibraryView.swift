@@ -13,6 +13,8 @@ public struct CampusLibraryView: View {
     @State private var selectedCampusIndex: Int = 0 // 0: 全部, 1: 翡翠湖, 2: 屯溪路, 3: 宣城
     @State private var onlyWithHoldings: Bool = false
     @State private var isSearching: Bool = false
+    @State private var searchGeneration: Int = 0
+    @State private var hasAttemptedAutoSync: Bool = false
     @State private var searchResults: [CampusBookItem] = []
 
     private var currentLoans: [CampusBorrowedBook] { store.currentLoans }
@@ -45,6 +47,7 @@ public struct CampusLibraryView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                WebVPNNotice(isAI4S: false)
                 Group {
                     if store.libraryTab == 0 {
                         borrowSection
@@ -64,7 +67,8 @@ public struct CampusLibraryView: View {
         .onAppear {
             store.syncAllSnapshots()
             syncSearchToolbarState()
-            if currentLoans.isEmpty && historyLoans.isEmpty {
+            if !hasAttemptedAutoSync && currentLoans.isEmpty && historyLoans.isEmpty {
+                hasAttemptedAutoSync = true
                 store.syncLibraryBorrows()
             }
         }
@@ -449,10 +453,13 @@ public struct CampusLibraryView: View {
     private func performSearch() {
         let kw = searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !kw.isEmpty else { return }
+        searchGeneration &+= 1
+        let gen = searchGeneration
         isSearching = true
         store.libraryIsSearching = true
         LibrarySearchService.shared.search(keyword: kw, page: 1, size: 20) { result in
             DispatchQueue.main.async {
+                guard self.searchGeneration == gen else { return }
                 self.isSearching = false
                 self.store.libraryIsSearching = false
                 switch result {

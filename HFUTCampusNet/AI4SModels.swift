@@ -27,8 +27,13 @@ public struct AI4SEndpoints: Codable, Equatable, Sendable {
 
     public var inferenceOrigin: String {
         let candidate = (inference ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = candidate.isEmpty ? Self.defaultOrigin : candidate
-        return base.hasSuffix("/") ? String(base.dropLast()) : base
+        var base = candidate.isEmpty ? Self.defaultOrigin : candidate
+        while base.hasSuffix("/") { base.removeLast() }
+        if base.lowercased().hasSuffix("/v1") {
+            base = String(base.dropLast(3))
+            while base.hasSuffix("/") { base.removeLast() }
+        }
+        return base.isEmpty ? Self.defaultOrigin : base
     }
 
     public var openAIBaseURL: String {
@@ -370,7 +375,7 @@ public struct AI4SDailyUsagePoint: Codable, Equatable, Identifiable, Sendable {
 
     public var shortDateLabel: String {
         if date.count >= 10 {
-            return String(date.suffix(5))
+            return String(date.prefix(10).suffix(5))
         }
         return label.isEmpty ? date : label
     }
@@ -1706,7 +1711,7 @@ public struct AI4SMenubarQuotaDisplay: Equatable, Sendable {
             self.cardBadgeText = "待同步"
             self.cardHeadline = "尚未同步 AI4S 配额"
             self.cardDetail = "点击刷新或完成统一身份认证"
-            self.footerHint = "需要校园网或校园 VPN"
+            self.footerHint = "需要校园网"
             self.tooltip = "AI4S Token 配额：尚未同步（点击刷新或登录统一身份认证）"
             return
         }
@@ -1812,9 +1817,6 @@ public struct AI4SMenubarQuotaDisplay: Equatable, Sendable {
             guard let limit, limit > 0, let remaining else {
                 return " --"
             }
-            if remaining == 0 {
-                return " 0"
-            }
             switch style {
             case 0:
                 return " \(AI4SNumberFormatter.formatCompactTokens(remaining))"
@@ -1828,20 +1830,10 @@ public struct AI4SMenubarQuotaDisplay: Equatable, Sendable {
         }
     }
 
-    /// 供合并后的单一状态栏标题紧凑拼接（如 `AI 100M`、`AI 46.3M`、`AI 0`）；未同步时返回 `nil`。
-    public func inlineSummaryText() -> String? {
-        switch severity {
-        case .unavailable:
-            return nil
-        case .unlimited:
-            return "AI ∞"
-        case .normal, .warning, .critical:
-            guard let remaining else { return nil }
-            if remaining == 0 {
-                return "AI 0"
-            }
-            return "AI \(AI4SNumberFormatter.formatCompactTokens(remaining))"
-        }
+    /// 合并标题与轮播使用相同的额度格式。
+    public func inlineSummaryText(style: Int = 0) -> String? {
+        guard severity != .unavailable, style != 3 else { return nil }
+        return "AI" + menubarTitle(style: style)
     }
 }
 
@@ -1978,17 +1970,20 @@ public struct AI4SSSEEvent: Equatable, Sendable {
     public var contentDelta: String?
     public var reasoningDelta: String?
     public var usage: AI4SUsageSummary?
+    public var errorMessage: String?
     public var isDone: Bool
 
     public init(
         contentDelta: String? = nil,
         reasoningDelta: String? = nil,
         usage: AI4SUsageSummary? = nil,
+        errorMessage: String? = nil,
         isDone: Bool = false
     ) {
         self.contentDelta = contentDelta
         self.reasoningDelta = reasoningDelta
         self.usage = usage
+        self.errorMessage = errorMessage
         self.isDone = isDone
     }
 }
@@ -2033,6 +2028,17 @@ public final class AI4SSSELineParser {
         guard let jsonData = payload.data(using: .utf8),
               let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
             return nil
+        }
+
+        if let errObj = dict["error"] as? [String: Any] {
+            let msg = (errObj["message"] as? String)
+                ?? (errObj["error"] as? String)
+                ?? (errObj["code"] as? String)
+                ?? "流式响应返回错误"
+            return AI4SSSEEvent(errorMessage: msg, isDone: true)
+        }
+        if let errStr = dict["error"] as? String, !errStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return AI4SSSEEvent(errorMessage: errStr, isDone: true)
         }
 
         var contentDelta: String?

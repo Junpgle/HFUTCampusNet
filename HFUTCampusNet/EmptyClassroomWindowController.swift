@@ -1087,16 +1087,16 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
             diningEstimateLoadError = nil
             updateDiningEstimateLabel()
             guard forceRefresh else { return }
-        } else {
-            currentDiningEstimate = nil
-            isDiningEstimateLoading = true
-            diningEstimateLoadError = nil
-            updateDiningEstimateLabel()
         }
 
         guard forceRefresh || lastDiningRequestKey != requestKey else { return }
         lastDiningRequestKey = requestKey
+        if service.campusDiningEstimateCache[requestKey] == nil {
+            currentDiningEstimate = nil
+            diningEstimateLoadError = nil
+        }
         isDiningEstimateLoading = true
+        updateDiningEstimateLabel()
 
         service.fetchCampusDiningEstimate(campus: campus, dateString: dateString, forceRefresh: forceRefresh) { [weak self] result in
             DispatchQueue.main.async {
@@ -1107,6 +1107,7 @@ public class EmptyClassroomWindowController: NSWindowController, NSWindowDelegat
                     self.currentDiningEstimate = estimate
                     self.diningEstimateLoadError = nil
                 case .failure(let error):
+                    self.lastDiningRequestKey = nil
                     self.diningEstimateLoadError = error.localizedDescription
                 }
                 self.updateDiningEstimateLabel()

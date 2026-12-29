@@ -9,6 +9,8 @@ public struct CampusCourseScheduleView: View {
 
     @State private var selectedLesson: CourseLesson? = nil
     @State private var currentTime: Date = Date()
+    @State private var didInitWeek: Bool = false
+    @State private var clockTimer: Timer? = nil
 
     private let hourStart: Double = 8.0
     private let hourEnd: Double = 22.0
@@ -55,6 +57,7 @@ public struct CampusCourseScheduleView: View {
             weekdayHeaderBar
 
             if schedule == nil {
+                WebVPNNotice(isAI4S: false)
                 VStack(spacing: 12) {
                     Image(systemName: "calendar")
                         .font(.system(size: 30))
@@ -71,6 +74,7 @@ public struct CampusCourseScheduleView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical) {
+                    WebVPNNotice(isAI4S: false)
                     timelineGrid
                         .id(store.courseWeek)
                         .transition(.opacity.combined(with: .scale(scale: 0.99)))
@@ -83,9 +87,18 @@ public struct CampusCourseScheduleView: View {
         }
         .onAppear {
             currentTime = Date()
-            if let wk = schedule?.currentWeek() {
+            if !didInitWeek, let wk = schedule?.currentWeek() {
                 store.courseWeek = wk
+                didInitWeek = true
             }
+            clockTimer?.invalidate()
+            clockTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+                currentTime = Date()
+            }
+        }
+        .onDisappear {
+            clockTimer?.invalidate()
+            clockTimer = nil
         }
     }
 
@@ -170,15 +183,18 @@ public struct CampusCourseScheduleView: View {
                         .offset(x: timeRailWidth, y: y)
                 }
 
-                // 课程卡片
-                ForEach(weekLessons, id: \.id) { lesson in
+                // 课程卡片（按天做贪心子列排布，避免同时段重叠课程互相遮挡）
+                ForEach(layoutLessons(weekLessons), id: \.lesson.id) { placed in
+                    let lesson = placed.lesson
                     let dayIdx = max(0, min(6, lesson.weekday - 1))
                     let startH = max(hourStart, Double(lesson.startMinutes) / 60.0)
                     let endH = min(hourEnd, Double(lesson.endMinutes) / 60.0)
                     if endH > startH {
-                        let x = timeRailWidth + CGFloat(dayIdx) * dayWidth + 3
+                        let colCount = CGFloat(max(1, placed.totalColumns))
+                        let colWidth = (dayWidth - 6) / colCount
+                        let x = timeRailWidth + CGFloat(dayIdx) * dayWidth + 3 + CGFloat(placed.column) * colWidth
                         let y = CGFloat(startH - hourStart) * hourHeight + 1.5
-                        let w = max(24, dayWidth - 6)
+                        let w = max(20, colWidth - (placed.totalColumns > 1 ? 2 : 0))
                         let h = max(28, CGFloat(endH - startH) * hourHeight - 3)
                         let color = courseColor(for: lesson.courseName)
 
@@ -240,24 +256,77 @@ public struct CampusCourseScheduleView: View {
                     }
                 }
 
-                // 当前时间红线
-                if let wk = schedule?.currentWeek(), wk == store.courseWeek {
+                // 当前时间红线（仅强调今日列，避免横跨整周）
+                if let wk = schedule?.currentWeek(), wk == store.courseWeek,
+                   let todayIdx = (1...7).first(where: { isTodayColumn($0) }) {
                     let comps = CourseCalendarHelper.beijingCalendar.dateComponents([.hour, .minute], from: currentTime)
                     let nowH = Double(comps.hour ?? 8) + Double(comps.minute ?? 0) / 60.0
                     if nowH >= hourStart && nowH <= hourEnd {
                         let y = CGFloat(nowH - hourStart) * hourHeight
                         HStack(spacing: 0) {
                             Circle().fill(Color.red).frame(width: 7, height: 7)
-                            Rectangle().fill(Color.red.opacity(0.85)).frame(height: 1.5)
+                            Rectangle().fill(Color.red.opacity(0.9)).frame(height: 1.5)
                         }
-                        .frame(width: gridWidth)
-                        .offset(x: timeRailWidth - 3.5, y: y - 3.5)
+                        .frame(width: dayWidth + 3.5)
+                        .offset(x: timeRailWidth + CGFloat(todayIdx - 1) * dayWidth - 3.5, y: y - 3.5)
                     }
                 }
             }
         }
         .frame(height: totalHeight + 10)
         .padding(.horizontal, 8)
+    }
+
+    private struct PlacedLesson {
+        let lesson: CourseLesson
+        let column: Int
+        let totalColumns: Int
+    }
+
+    private func layoutLessons(_ lessons: [CourseLesson]) -> [PlacedLesson] {
+        var result: [PlacedLesson] = []
+        let byDay = Dictionary(grouping: lessons) { max(1, min(7, $0.weekday)) }
+        for day in 1...7 {
+            guard let dayLessons = byDay[day], !dayLessons.isEmpty else { continue }
+            let sorted = dayLessons.sorted {
+                if $0.startMinutes != $1.startMinutes { return $0.startMinutes < $1.startMinutes }
+                return $0.endMinutes < $1.endMinutes
+            }
+            var cluster: [(lesson: CourseLesson, col: Int)] = []
+            var colEndMinutes: [Int] = []
+            var clusterMaxEnd = Int.min
+
+            func flushCluster() {
+                guard !cluster.isEmpty else { return }
+                let cols = max(1, colEndMinutes.count)
+                for item in cluster {
+                    result.append(PlacedLesson(lesson: item.lesson, column: item.col, totalColumns: cols))
+                }
+                cluster.removeAll()
+                colEndMinutes.removeAll()
+                clusterMaxEnd = Int.min
+            }
+
+            for lesson in sorted {
+                if !cluster.isEmpty && lesson.startMinutes >= clusterMaxEnd {
+                    flushCluster()
+                }
+                var assignedCol: Int?
+                for i in colEndMinutes.indices where lesson.startMinutes >= colEndMinutes[i] {
+                    assignedCol = i
+                    colEndMinutes[i] = lesson.endMinutes
+                    break
+                }
+                let col = assignedCol ?? {
+                    colEndMinutes.append(lesson.endMinutes)
+                    return colEndMinutes.count - 1
+                }()
+                cluster.append((lesson, col))
+                clusterMaxEnd = max(clusterMaxEnd, lesson.endMinutes)
+            }
+            flushCluster()
+        }
+        return result
     }
 
     private func lessonDetailPopover(_ lesson: CourseLesson, color: Color) -> some View {
@@ -285,6 +354,7 @@ public struct CampusCourseScheduleView: View {
             guard let date = schedule?.lastSyncTime else { return "尚未同步" }
             let f = DateFormatter()
             f.dateFormat = "yyyy-MM-dd HH:mm"
+            f.timeZone = CourseCalendarHelper.beijingCalendar.timeZone
             return "更新于 \(f.string(from: date))"
         }()
         let totalLessons = schedule?.lessons.count ?? 0

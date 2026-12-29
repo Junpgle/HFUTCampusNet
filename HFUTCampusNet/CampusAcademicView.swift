@@ -52,6 +52,7 @@ public struct CampusAcademicView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                WebVPNNotice(isAI4S: false)
                 if store.academicTab == 0 && !termGroups.isEmpty {
                     contextualControlBar
                 }
@@ -92,7 +93,7 @@ public struct CampusAcademicView: View {
                     Text("\(termGroups[idx].termName) (\(termGroups[idx].grades.count))").tag(idx)
                 }
                 Divider()
-                Text("全部学期 (\(snapshot?.allGrades.count ?? 0))").tag(termGroups.count)
+                Text("全部学期 (\(snapshot?.allGrades.count ?? 0))").tag(-1)
             }
             .labelsHidden()
             .frame(maxWidth: 230)
@@ -105,14 +106,14 @@ public struct CampusAcademicView: View {
 
     private var displayedGrades: [GradeItem] {
         guard let snap = snapshot else { return [] }
-        if selectedTermIndex < termGroups.count {
+        if selectedTermIndex >= 0 && selectedTermIndex < termGroups.count {
             return termGroups[selectedTermIndex].grades
         }
         return snap.allGrades
     }
 
     private var displayedTermGroup: TermGradeGroup? {
-        guard selectedTermIndex < termGroups.count else { return nil }
+        guard selectedTermIndex >= 0 && selectedTermIndex < termGroups.count else { return nil }
         return termGroups[selectedTermIndex]
     }
 
@@ -809,9 +810,19 @@ public struct CampusAcademicView: View {
     }
 
     private func syncExpandedDefaults() {
-        guard expandedProgramIDs.isEmpty, let modules = snapshot?.programCompletion?.modules else { return }
-        for m in modules where m.level == 0 {
-            expandedProgramIDs.insert(m.id)
+        if selectedTermIndex >= termGroups.count {
+            selectedTermIndex = termGroups.isEmpty ? -1 : 0
+        }
+        guard let modules = snapshot?.programCompletion?.modules else {
+            expandedProgramIDs.removeAll()
+            return
+        }
+        let validIds = Set(modules.map(\.id))
+        expandedProgramIDs.formIntersection(validIds)
+        if expandedProgramIDs.isEmpty {
+            for m in modules where m.level == 0 {
+                expandedProgramIDs.insert(m.id)
+            }
         }
     }
 }

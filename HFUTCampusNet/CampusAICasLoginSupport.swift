@@ -44,6 +44,18 @@ enum HFUTCASLoginSupport {
         return String(data: data, encoding: .utf8)
     }
 
+    static func jsStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: []),
+              let arr = String(data: data, encoding: .utf8),
+              arr.count >= 2 else {
+            return "\"\""
+        }
+        var inner = String(arr.dropFirst().dropLast())
+        inner = inner.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+        inner = inner.replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        return inner
+    }
+
     static func submitScript(username: String, password: String, captcha: String) -> String? {
         guard let values = credentialsLiteral(username: username, password: password, captcha: captcha) else {
             return nil

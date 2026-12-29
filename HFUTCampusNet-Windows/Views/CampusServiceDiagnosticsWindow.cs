@@ -194,8 +194,15 @@ public sealed class CampusServiceDiagnosticsWindow : Window
         copyBtn.Click += (_, _) =>
         {
             var report = CampusDiagnosticsRunner.BuildPlainTextReport(DisplayedResults);
-            System.Windows.Clipboard.SetText(report);
-            _store.ShowToast("已复制脱敏诊断报告到剪贴板");
+            try
+            {
+                System.Windows.Clipboard.SetText(report);
+                _store.ShowToast("已复制脱敏诊断报告到剪贴板");
+            }
+            catch (Exception ex)
+            {
+                _store.ShowToast($"复制失败：{ex.Message}", isError: true);
+            }
         };
         actionRow.Children.Add(copyBtn);
 

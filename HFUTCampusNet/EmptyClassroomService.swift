@@ -24,7 +24,13 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
     /// 按校区 + 日期汇总的主力教学楼空教室缓存：key 为 "\(campus.rawValue)|\(dateString)"
     public private(set) var studyRoomsByDate: [String: [EmptyClassroomItem]] = [:]
     /// 校区级统计单独缓存，不混入主力自习楼列表缓存。
-    public private(set) var campusDiningEstimateCache: [String: CampusDiningEstimate] = [:]
+    private let diningCacheLock = NSLock()
+    private var _campusDiningEstimateCache: [String: CampusDiningEstimate] = [:]
+    public var campusDiningEstimateCache: [String: CampusDiningEstimate] {
+        diningCacheLock.lock()
+        defer { diningCacheLock.unlock() }
+        return _campusDiningEstimateCache
+    }
 
     public static var availableSemesters: [(id: Int, name: String)] {
         let currentSemId = CourseCalendarHelper.inferSemesterId()
@@ -393,17 +399,16 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
     }
 
     private func scheduleMonitorTimer() {
+        let interval = RefreshFeature.studyReminder.interval(onBattery: SettingsManager.isOnBatteryPower())
+        guard monitorTimer?.timeInterval != interval else { return }
         monitorTimer?.invalidate()
-
-        // 自习室检查周期：插电 60 秒，电池下按省电设置放宽，减少对能效核心的打扰
-        let onBattery = SettingsManager.isOnBatteryPower()
-        let interval = PowerSaver.studyRoomInterval(onBattery: onBattery)
-        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let t = Timer(fire: Date().addingTimeInterval(interval), interval: interval, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.checkStudyRoomDayRollover(triggerSyncIfNeeded: true)
             self.evaluateAndNotifyIfNeeded()
         }
         t.tolerance = PowerSaver.tolerance(for: interval)
+        RunLoop.main.add(t, forMode: .common)
         monitorTimer = t
     }
 
@@ -1104,7 +1109,10 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
         completion: @escaping (Result<CampusDiningEstimate, Error>) -> Void
     ) {
         let cacheKey = "\(campus.rawValue)|\(dateString)"
-        if !forceRefresh, let cached = campusDiningEstimateCache[cacheKey] {
+        diningCacheLock.lock()
+        let cachedEstimate = _campusDiningEstimateCache[cacheKey]
+        diningCacheLock.unlock()
+        if !forceRefresh, let cached = cachedEstimate {
             completion(.success(cached))
             return
         }
@@ -1182,7 +1190,9 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
                                 return a.inferredRoomNumber < b.inferredRoomNumber
                             }
                             let estimate = CampusDiningEstimate.calculate(campus: campus, dateString: dateString, rooms: sortedRooms, isComplete: true)
-                            self.campusDiningEstimateCache[cacheKey] = estimate
+                            self.diningCacheLock.lock()
+                            self._campusDiningEstimateCache[cacheKey] = estimate
+                            self.diningCacheLock.unlock()
                             completion(.success(estimate))
                             return
                         }
@@ -1223,7 +1233,7 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
         req.httpMethod = "GET"
         req.setValue(token, forHTTPHeaderField: "Authorization")
 
-        session.dataTask(with: req) { [weak self] data, response, error in
+        session.campusQuery(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
             if let error = error {
                 completion(.failure(error))
@@ -1420,7 +1430,7 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
         }
         req.httpBody = try? JSONSerialization.data(withJSONObject: bodyDict)
 
-        session.dataTask(with: req) { [weak self] data, response, error in
+        session.campusQuery(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
             if let syncToken, self.activeSyncTokenByCampus[campus.rawValue] != syncToken {
                 completion(.success(accumulatedRooms))
@@ -1573,7 +1583,7 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
         req.httpMethod = "GET"
         req.setValue(token, forHTTPHeaderField: "Authorization")
 
-        session.dataTask(with: req) { [weak self] data, response, error in
+        session.campusQuery(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
             if let error = error {
                 completion(.failure(error))
@@ -1719,20 +1729,29 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
         completion: @escaping (Result<String, Error>) -> Void
     ) {
         let requestGeneration = currentTokenGeneration()
+        let finishOnMain: (Result<String, Error>) -> Void = { result in
+            if Thread.isMainThread {
+                completion(result)
+            } else {
+                DispatchQueue.main.async {
+                    completion(result)
+                }
+            }
+        }
         if !forceRelogin,
            let savedJwt = SettingsManager.shared.uniAppJwt?.trimmingCharacters(in: .whitespacesAndNewlines),
            !savedJwt.isEmpty {
             guard isCurrentTokenGeneration(requestGeneration) else {
-                completion(.failure(tokenLoginCancelledError()))
+                finishOnMain(.failure(tokenLoginCancelledError()))
                 return
             }
-            completion(.success(savedJwt))
+            finishOnMain(.success(savedJwt))
             return
         }
 
         let username = SettingsManager.shared.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !username.isEmpty else {
-            completion(.failure(NSError(domain: "EmptyClassroom", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先在偏好设置或统一身份认证中填写学号"])))
+            finishOnMain(.failure(NSError(domain: "EmptyClassroom", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先在偏好设置或统一身份认证中填写学号"])))
             return
         }
 
@@ -1740,11 +1759,11 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
         resolveCandidatePasswords(tokenGeneration: requestGeneration) { [weak self] passwords in
             guard let self = self else { return }
             guard self.isCurrentTokenGeneration(requestGeneration) else {
-                completion(.failure(self.tokenLoginCancelledError()))
+                finishOnMain(.failure(self.tokenLoginCancelledError()))
                 return
             }
             guard !passwords.isEmpty else {
-                completion(.failure(NSError(domain: "EmptyClassroom", code: 401, userInfo: [NSLocalizedDescriptionKey: "无法获取教务系统登录凭证，请先完成统一身份认证或教务授权"])))
+                finishOnMain(.failure(NSError(domain: "EmptyClassroom", code: 401, userInfo: [NSLocalizedDescriptionKey: "无法获取教务系统登录凭证，请先完成统一身份认证或教务授权"])))
                 return
             }
             self.tryLoginUniAppSequential(
@@ -1752,7 +1771,7 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
                 passwords: passwords,
                 index: 0,
                 tokenGeneration: requestGeneration,
-                completion: completion)
+                completion: finishOnMain)
         }
     }
 
@@ -1828,6 +1847,8 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
             URLQueryItem(name: "appId", value: "APP_ID"),
             URLQueryItem(name: "deviceId", value: "DEVICE_ID")
         ]
+        // URLComponents 不会转义 query 中的 '+'，但 Spring/Java 会将 '+' 解码为空格，破坏 Base64 RSA 密文
+        comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
 
         guard let loginURL = comps.url else {
             tryLoginUniAppSequential(
@@ -1929,7 +1950,7 @@ public class EmptyClassroomService: NSObject, URLSessionDelegate {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-            URLSession.shared.dataTask(with: req) { data, _, _ in
+            URLSession.shared.campusQuery(with: req) { data, _, _ in
                 guard let data = data, let html = String(data: data, encoding: .utf8) else {
                     done(nil)
                     return

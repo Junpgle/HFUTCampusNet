@@ -60,20 +60,48 @@ public static class CampusDataExporter
     {
         var raw = name ?? string.Empty;
         var invalid = Path.GetInvalidFileNameChars().ToHashSet();
-        var cleaned = new string(raw.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
+        var cleaned = new string(raw.Select(c => invalid.Contains(c) || char.IsControl(c) ? '_' : c).ToArray()).Trim();
         return string.IsNullOrEmpty(cleaned) ? "export" : cleaned;
+    }
+
+    /// <summary>RFC 5545 §3.1: fold lines longer than 75 UTF-8 octets on rune boundaries.</summary>
+    private static string FoldIcsLine(string line)
+    {
+        if (Encoding.UTF8.GetByteCount(line) <= 75) return line;
+        var segments = new List<string>();
+        var current = new StringBuilder();
+        int currentBytes = 0;
+        int maxBytes = 75;
+        foreach (var rune in line.EnumerateRunes())
+        {
+            var runeText = rune.ToString();
+            int runeBytes = Encoding.UTF8.GetByteCount(runeText);
+            if (currentBytes + runeBytes > maxBytes && current.Length > 0)
+            {
+                segments.Add(current.ToString());
+                current.Clear();
+                currentBytes = 0;
+                maxBytes = 74;
+            }
+            current.Append(runeText);
+            currentBytes += runeBytes;
+        }
+        if (current.Length > 0) segments.Add(current.ToString());
+        return string.Join("\r\n ", segments);
     }
 
     private static string? FormatIcsDateTime(string? dateString, int hour, int minute)
     {
         var cleaned = (dateString ?? string.Empty).Replace("-", "").Trim();
         if (cleaned.Length != 8 || !cleaned.All(char.IsAsciiDigit)) return null;
+        if (!DateTime.TryParseExact(cleaned, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)) return null;
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
         return string.Format(
             CultureInfo.InvariantCulture,
             "{0}T{1:D2}{2:D2}00",
             cleaned,
-            Math.Clamp(hour, 0, 23),
-            Math.Clamp(minute, 0, 59));
+            hour,
+            minute);
     }
 
     private static string? FormatIcsDateTime(string? dateString, string? timeString)
@@ -206,7 +234,7 @@ public static class CampusDataExporter
         {
             var dtStart = FormatIcsDateTime(lesson.DateString, lesson.StartTime / 100, lesson.StartTime % 100);
             var dtEnd = FormatIcsDateTime(lesson.DateString, lesson.EndTime / 100, lesson.EndTime % 100);
-            if (dtStart == null || dtEnd == null) continue;
+            if (dtStart == null || dtEnd == null || string.CompareOrdinal(dtEnd, dtStart) < 0) continue;
 
             var uid = $"{SanitizedFilename(lesson.Id)}@hfutcampusnet";
             var descParts = new List<string>();
@@ -232,7 +260,7 @@ public static class CampusDataExporter
             return new ExportResult(false, false, "课程日期格式无效，未能生成日历事件");
 
         lines.Add("END:VCALENDAR");
-        var bytes = Encoding.UTF8.GetBytes(string.Join("\r\n", lines) + "\r\n");
+        var bytes = Encoding.UTF8.GetBytes(string.Join("\r\n", lines.Select(FoldIcsLine)) + "\r\n");
         var semPart = SanitizedFilename(schedule.SemesterName ?? schedule.SemesterId);
         return SaveWithDialog(
             bytes,
@@ -283,7 +311,7 @@ public static class CampusDataExporter
         {
             var dtStart = FormatIcsDateTime(exam.DateString, exam.StartTimeString);
             var dtEnd = FormatIcsDateTime(exam.DateString, exam.EndTimeString);
-            if (dtStart == null || dtEnd == null) continue;
+            if (dtStart == null || dtEnd == null || string.CompareOrdinal(dtEnd, dtStart) < 0) continue;
 
             var uid = $"exam-{SanitizedFilename(exam.Id)}@hfutcampusnet";
             var prefix = string.IsNullOrWhiteSpace(exam.ExamType) ? "考试：" : $"{exam.ExamType}：";
@@ -311,7 +339,7 @@ public static class CampusDataExporter
             return new ExportResult(false, false, "考试日期格式无效，未能生成日历事件");
 
         lines.Add("END:VCALENDAR");
-        var bytes = Encoding.UTF8.GetBytes(string.Join("\r\n", lines) + "\r\n");
+        var bytes = Encoding.UTF8.GetBytes(string.Join("\r\n", lines.Select(FoldIcsLine)) + "\r\n");
         return SaveWithDialog(
             bytes,
             "导出考试安排日历",
@@ -329,6 +357,7 @@ public static class CampusDataExporter
             var json = JsonSerializer.Serialize(portrait, new JsonSerializerOptions
             {
                 WriteIndented = true,
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
                 Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
             });
             var bytes = Encoding.UTF8.GetBytes(json);

@@ -148,11 +148,11 @@ public sealed class CampusNetworkData
         return string.Format(CultureInfo.InvariantCulture, "{0:F0} M", billableMB.Value * 2.0);
     }
 
-    private static double? ParseMB(string text)
+    public static double? ParseMB(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
-        var match = Regex.Match(text, @"([0-9]+(?:\.[0-9]+)?)");
-        if (!match.Success || !double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double num))
+        var match = Regex.Match(text, @"(-?[0-9]+(?:\.[0-9]+)?)");
+        if (!match.Success || !double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double num) || !double.IsFinite(num))
         {
             return null;
         }
@@ -1548,7 +1548,7 @@ public sealed record CampusDiningEstimate(
     IReadOnlyList<DiningHallEstimate>? HallEstimates = null
 )
 {
-    private static readonly Dictionary<string, int> _observedPeaks = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _observedPeaks = new();
 
     public record CampusZoneDefinition(
         string Id,
@@ -1606,11 +1606,8 @@ public sealed record CampusDiningEstimate(
 
     public static void RecordObservedPeak(int peak, string key, int baseline)
     {
-        var current = SemesterPeak(key, baseline);
-        if (peak > current)
-        {
-            _observedPeaks[key] = peak;
-        }
+        var floor = Math.Max(baseline, peak);
+        _observedPeaks.AddOrUpdate(key, floor, (_, cur) => Math.Max(cur, peak));
     }
 
     public static int SemesterPeak(int campusId) => SemesterPeak($"campus_{campusId}", BaselineSemesterPeak(campusId));
@@ -1982,6 +1979,7 @@ public sealed class StudyRoomSelectionRecord
     public string BuildingCode { get; set; } = string.Empty;
     public string DateString { get; set; } = string.Empty;
 
+    [System.Text.Json.Serialization.JsonIgnore]
     public ClassroomOccupationItem? LiveRoom
     {
         get
@@ -2034,14 +2032,14 @@ public static class PeriodScheduleHelper
         new PeriodTimeSlot { PeriodIndex = 1, StartTime = "08:00", EndTime = "08:45" },
         new PeriodTimeSlot { PeriodIndex = 2, StartTime = "08:55", EndTime = "09:40" },
         new PeriodTimeSlot { PeriodIndex = 3, StartTime = "10:00", EndTime = "10:45" },
-        new PeriodTimeSlot { PeriodIndex = 4, StartTime = "10：55", EndTime = "11:40" },
+        new PeriodTimeSlot { PeriodIndex = 4, StartTime = "10:55", EndTime = "11:40" },
         new PeriodTimeSlot { PeriodIndex = 5, StartTime = "14:00", EndTime = "14:45" },
         new PeriodTimeSlot { PeriodIndex = 6, StartTime = "14:55", EndTime = "15:40" },
-        new PeriodTimeSlot { PeriodIndex = 7, StartTime = "15：50", EndTime = "16:35" },
+        new PeriodTimeSlot { PeriodIndex = 7, StartTime = "15:50", EndTime = "16:35" },
         new PeriodTimeSlot { PeriodIndex = 8, StartTime = "16:45", EndTime = "17:30" },
-        new PeriodTimeSlot { PeriodIndex = 9, StartTime = "19:20", EndTime = "20：05" },
-        new PeriodTimeSlot { PeriodIndex = 10, StartTime = "20：15", EndTime = "21：00" },
-        new PeriodTimeSlot { PeriodIndex = 11, StartTime = "21：10", EndTime = "21:55" }
+        new PeriodTimeSlot { PeriodIndex = 9, StartTime = "19:20", EndTime = "20:05" },
+        new PeriodTimeSlot { PeriodIndex = 10, StartTime = "20:15", EndTime = "21:00" },
+        new PeriodTimeSlot { PeriodIndex = 11, StartTime = "21:10", EndTime = "21:55" }
     };
 }
 

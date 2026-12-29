@@ -42,16 +42,50 @@ public enum CampusDataExporter {
     }
 
     private static func sanitizedFilename(_ name: String) -> String {
-        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
-        let parts = name.components(separatedBy: invalid).filter { !$0.isEmpty }
-        let joined = parts.joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
-        return joined.isEmpty ? "export" : joined
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>").union(.controlCharacters)
+        let mapped = String(name.unicodeScalars.map { invalid.contains($0) ? "_" : Character($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return mapped.isEmpty ? "export" : mapped
     }
 
     private static func formatICSDateTime(dateString: String, hour: Int, minute: Int) -> String? {
-        let cleaned = dateString.replacingOccurrences(of: "-", with: "")
-        guard cleaned.count == 8, cleaned.allSatisfy(\.isNumber) else { return nil }
-        return String(format: "%@T%02d%02d00", cleaned, max(0, min(23, hour)), max(0, min(59, minute)))
+        let cleaned = dateString.replacingOccurrences(of: "-", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count == 8,
+              cleaned.unicodeScalars.allSatisfy({ (0x30...0x39).contains($0.value) }),
+              (0...23).contains(hour),
+              (0...59).contains(minute) else { return nil }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = CourseCalendarHelper.beijingCalendar.timeZone
+        df.calendar = CourseCalendarHelper.beijingCalendar
+        df.dateFormat = "yyyyMMdd"
+        guard let parsed = df.date(from: cleaned), df.string(from: parsed) == cleaned else { return nil }
+        return String(format: "%@T%02d%02d00", cleaned, hour, minute)
+    }
+
+    /// RFC 5545 §3.1: fold lines longer than 75 UTF-8 octets on scalar boundaries.
+    private static func foldICSLine(_ line: String) -> String {
+        let utf8Count = line.utf8.count
+        guard utf8Count > 75 else { return line }
+        var segments: [String] = []
+        var current = ""
+        var currentBytes = 0
+        var maxBytes = 75
+        for ch in line {
+            let chBytes = String(ch).utf8.count
+            if currentBytes + chBytes > maxBytes && !current.isEmpty {
+                segments.append(current)
+                current = ""
+                currentBytes = 0
+                maxBytes = 74
+            }
+            current.append(ch)
+            currentBytes += chBytes
+        }
+        if !current.isEmpty {
+            segments.append(current)
+        }
+        return segments.joined(separator: "\r\n ")
     }
 
     private static func formatICSDateTime(dateString: String, timeString: String) -> String? {
@@ -192,7 +226,8 @@ public enum CampusDataExporter {
         var eventCount = 0
         for lesson in schedule.lessons {
             guard let dtStart = formatICSDateTime(dateString: lesson.dateString, hour: lesson.startTime / 100, minute: lesson.startTime % 100),
-                  let dtEnd = formatICSDateTime(dateString: lesson.dateString, hour: lesson.endTime / 100, minute: lesson.endTime % 100) else {
+                  let dtEnd = formatICSDateTime(dateString: lesson.dateString, hour: lesson.endTime / 100, minute: lesson.endTime % 100),
+                  dtEnd >= dtStart else {
                 continue
             }
             let uid = "\(sanitizedFilename(lesson.id))@hfutcampusnet"
@@ -221,7 +256,7 @@ public enum CampusDataExporter {
         }
         lines.append("END:VCALENDAR")
 
-        let data = Data((lines.joined(separator: "\r\n") + "\r\n").utf8)
+        let data = Data((lines.map(foldICSLine).joined(separator: "\r\n") + "\r\n").utf8)
         let semPart = sanitizedFilename(schedule.semesterName ?? schedule.semesterId)
         let filename = "HFUT课程表_\(semPart).ics"
         let icsType = UTType(filenameExtension: "ics") ?? .calendarEvent
@@ -275,11 +310,13 @@ public enum CampusDataExporter {
         var eventCount = 0
         for exam in exams {
             guard let dtStart = formatICSDateTime(dateString: exam.dateString, timeString: exam.startTimeString),
-                  let dtEnd = formatICSDateTime(dateString: exam.dateString, timeString: exam.endTimeString) else {
+                  let dtEnd = formatICSDateTime(dateString: exam.dateString, timeString: exam.endTimeString),
+                  dtEnd >= dtStart else {
                 continue
             }
             let uid = "exam-\(sanitizedFilename(exam.id))@hfutcampusnet"
-            let summary = (exam.examType.map { "\($0)：" } ?? "考试：") + exam.courseName
+            let trimmedType = exam.examType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let summary = (trimmedType.isEmpty ? "考试：" : "\(trimmedType)：") + exam.courseName
             let location = exam.displayLocation
             var descParts: [String] = []
             if let type = exam.examType, !type.isEmpty { descParts.append("类型：\(type)") }
@@ -302,7 +339,7 @@ public enum CampusDataExporter {
         }
         lines.append("END:VCALENDAR")
 
-        let data = Data((lines.joined(separator: "\r\n") + "\r\n").utf8)
+        let data = Data((lines.map(foldICSLine).joined(separator: "\r\n") + "\r\n").utf8)
         let filename = "HFUT考试安排_\(filenameDateFormatter.string(from: Date())).ics"
         let icsType = UTType(filenameExtension: "ics") ?? .calendarEvent
         return saveWithPanel(

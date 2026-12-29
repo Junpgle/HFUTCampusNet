@@ -1111,23 +1111,27 @@ public sealed class CampusEmptyClassroomView : System.Windows.Controls.UserContr
                 if (gen != _loadGeneration) return;
                 if (list != null && list.Count > 0) _buildings = list;
 
-                if (dateStr == EmptyClassroomService.TodayDateString())
+                void UpdateDiningBadge()
                 {
-                    var allCampus = service.CachedStudyRooms(campus, dateStr);
-                    if (allCampus.Count > 0)
+                    if (dateStr == EmptyClassroomService.TodayDateString())
                     {
-                        var est = CampusDiningEstimate.Calculate((int)campus, dateStr, allCampus, service.IsCampusSnapshotComplete((int)campus, dateStr));
-                        _diningBadgeText = $"食堂：午{est.Lunch.CrowdLabel} · 晚{est.Dinner.CrowdLabel}";
+                        var allCampus = service.CachedStudyRooms(campus, dateStr);
+                        if (allCampus.Count > 0)
+                        {
+                            var est = CampusDiningEstimate.Calculate((int)campus, dateStr, allCampus, service.IsCampusSnapshotComplete((int)campus, dateStr));
+                            _diningBadgeText = $"食堂：午{est.Lunch.CrowdLabel} · 晚{est.Dinner.CrowdLabel}";
+                        }
+                        else
+                        {
+                            _diningBadgeText = string.Empty;
+                        }
                     }
                     else
                     {
                         _diningBadgeText = string.Empty;
                     }
                 }
-                else
-                {
-                    _diningBadgeText = string.Empty;
-                }
+                UpdateDiningBadge();
 
                 var isTodayOrTomorrow = dateStr == EmptyClassroomService.TodayDateString() || dateStr == EmptyClassroomService.TomorrowDateString();
                 if (isTodayOrTomorrow)
@@ -1143,12 +1147,13 @@ public sealed class CampusEmptyClassroomView : System.Windows.Controls.UserContr
                     {
                         AppEvents.InvokeOnUI(() =>
                         {
+                            if (gen != _loadGeneration) return;
                             if (forceRefresh)
                             {
                                 _store.IsRefreshingEmptyRooms = false;
                                 _store.RaiseStateChanged();
                             }
-                            if (gen != _loadGeneration) return;
+                            UpdateDiningBadge();
                             var updated = service.CachedStudyRooms(campus, dateStr);
                             RebuildRows(updated);
                             if (forceRefresh)
@@ -1162,15 +1167,35 @@ public sealed class CampusEmptyClassroomView : System.Windows.Controls.UserContr
                 {
                     Task.Run(async () =>
                     {
-                        var fetched = await service.FetchRoomsForDateAsync(campus, dateStr, forceRefresh).ConfigureAwait(false);
+                        List<ClassroomOccupationItem> fetched;
+                        try
+                        {
+                            fetched = await service.FetchRoomsForDateAsync(campus, dateStr, forceRefresh).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            AppEvents.InvokeOnUI(() =>
+                            {
+                                if (gen != _loadGeneration) return;
+                                if (forceRefresh)
+                                {
+                                    _store.IsRefreshingEmptyRooms = false;
+                                    _store.RaiseStateChanged();
+                                    _store.ShowToast($"空教室刷新失败：{ex.Message}", isError: true);
+                                }
+                                _isLoading = false;
+                                RenderRowsAndFooter();
+                            });
+                            return;
+                        }
                         AppEvents.InvokeOnUI(() =>
                         {
+                            if (gen != _loadGeneration) return;
                             if (forceRefresh)
                             {
                                 _store.IsRefreshingEmptyRooms = false;
                                 _store.RaiseStateChanged();
                             }
-                            if (gen != _loadGeneration) return;
                             RebuildRows(fetched);
                             if (forceRefresh)
                             {

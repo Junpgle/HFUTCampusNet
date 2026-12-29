@@ -8,6 +8,8 @@ public struct CampusSettingsView: View {
     @ObservedObject var store: CampusAppStore
 
     @State private var portalUsername: String = ""
+    @State private var editedPortalPassword = false
+    @State private var editedCasPassword = false
     @State private var portalPassword: String = ""
     @State private var casPassword: String = ""
     @State private var autoLoginPortal: Bool = true
@@ -26,11 +28,19 @@ public struct CampusSettingsView: View {
     @State private var cardDailyBudget: String = "30"
     @State private var cardLowThreshold: String = "15"
 
+    @State private var cdtAuthToken: String = ""
+    @State private var cdtAccountName: String = "校园一卡通"
+    @State private var cdtAutoSyncCardBills: Bool = false
+    @State private var cdtSyncBalanceSnapshot: Bool = true
+    @State private var cdtLastSyncSummary: String = ""
+    @State private var cdtStatusMessage: String = ""
+    @State private var cdtStatusSuccess: Bool? = nil
+    @State private var cdtIsTesting: Bool = false
+
     @State private var hideScoreInNotification: Bool = false
     @State private var menubarStyle: Int = 0
     @State private var showAI4SMenubarItem: Bool = true
     @State private var ai4sMenubarStyle: Int = 0
-    @State private var refreshIntervalSec: Double = 300.0
     @State private var widgetPinToDesktop: Bool = true
     @State private var powerSaverEnabled: Bool = true
     @State private var powerSaverApplyOnAC: Bool = false
@@ -55,22 +65,27 @@ public struct CampusSettingsView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                WebVPNNotice(isAI4S: false)
                 ssoCard
                     .campusStaggeredAppear(index: 0, yOffset: 8)
                 networkCard
                     .campusStaggeredAppear(index: 1, yOffset: 8)
+                WebVPNCard()
                 courseCard
                     .campusStaggeredAppear(index: 2, yOffset: 8)
                 dormCard
                     .campusStaggeredAppear(index: 3, yOffset: 8)
                 campusCardBudgetCard
                     .campusStaggeredAppear(index: 4, yOffset: 8)
-                appearanceAndRefreshCard
+                countDownTodoSyncCard
                     .campusStaggeredAppear(index: 5, yOffset: 8)
-                powerAndUpdateCard
+                appearanceAndRefreshCard
                     .campusStaggeredAppear(index: 6, yOffset: 8)
-                aboutCard
+                RefreshIntervalsCard()
+                powerAndUpdateCard
                     .campusStaggeredAppear(index: 7, yOffset: 8)
+                aboutCard
+                    .campusStaggeredAppear(index: 8, yOffset: 8)
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 20)
@@ -78,13 +93,18 @@ public struct CampusSettingsView: View {
             .frame(maxWidth: .infinity)
         }
         .onAppear {
+            isLoaded = false
             loadFromSettings()
             isLoaded = true
             checkGatewayStatus()
             store.checkLoginValidity(showToastOnFinish: false)
         }
         .onChange(of: autoLoginPortal) { val in guard isLoaded else { return }; SettingsManager.shared.autoLoginPortal = val }
-        .onChange(of: courseTableEnabled) { val in guard isLoaded else { return }; SettingsManager.shared.courseTableEnabled = val }
+        .onChange(of: courseTableEnabled) { val in
+            guard isLoaded else { return }
+            SettingsManager.shared.courseTableEnabled = val
+            NotificationCenter.default.post(name: .courseScheduleDidUpdate, object: nil)
+        }
         .onChange(of: dormCampus) { val in guard isLoaded else { return }; SettingsManager.shared.dormCampus = val; ElectricityService.shared.invalidateCacheIfDormChanged() }
         .onChange(of: dormEndNumber) { val in guard isLoaded else { return }; SettingsManager.shared.dormEndNumber = val; ElectricityService.shared.invalidateCacheIfDormChanged() }
         .onChange(of: hideScoreInNotification) { val in guard isLoaded else { return }; SettingsManager.shared.hideScoreInNotification = val }
@@ -104,10 +124,6 @@ public struct CampusSettingsView: View {
             SettingsManager.shared.ai4sMenubarStyle = val
             MenubarController.shared.applyDisplaySettingsChanged()
         }
-        .onChange(of: refreshIntervalSec) { val in
-            guard isLoaded else { return }
-            CampusNetworkClient.shared.updateInterval(val)
-        }
         .onChange(of: widgetPinToDesktop) { val in
             guard isLoaded else { return }
             SettingsManager.shared.widgetPinToDesktop = val
@@ -122,6 +138,8 @@ public struct CampusSettingsView: View {
             store.syncAllSnapshots()
         }
         .onChange(of: autoCheckUpdate) { val in guard isLoaded else { return }; SettingsManager.shared.autoCheckUpdate = val }
+        .onChange(of: cdtAutoSyncCardBills) { val in guard isLoaded else { return }; SettingsManager.shared.cdtAutoSyncCardBills = val }
+        .onChange(of: cdtSyncBalanceSnapshot) { val in guard isLoaded else { return }; SettingsManager.shared.cdtSyncBalanceSnapshot = val }
     }
 
     // MARK: - 分组卡片
@@ -179,11 +197,13 @@ public struct CampusSettingsView: View {
                 .liquidGlassButton(prominent: false)
                 .controlSize(.regular)
 
-                Button("统一认证登录") {
+                Button(store.isUnifiedSSOAuthenticated ? "统一身份已认证" : "统一认证登录") {
                     store.openUnifiedSSO()
                 }
-                .liquidGlassButton(prominent: true)
+                .liquidGlassButton(prominent: !store.isUnifiedSSOAuthenticated)
                 .controlSize(.regular)
+                .disabled(store.isUnifiedSSOAuthenticated)
+                .help(store.isUnifiedSSOAuthenticated ? "统一身份认证会话有效，无需重复登录" : "打开统一身份认证登录窗口")
             }
 
             Divider().opacity(0.32)
@@ -211,7 +231,7 @@ public struct CampusSettingsView: View {
             case .expired: return .orange
             case .unreachable: return .red
             case .checking: return .blue
-            case .unknown, .notLoggedIn: return .secondary
+            case .unknown, .notLoggedIn, .notApplicable: return .secondary
             }
         }()
 
@@ -238,6 +258,13 @@ public struct CampusSettingsView: View {
                 Label("校园网网关与信息门户账号", systemImage: "wifi")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
+                Button("仅保存") {
+                    saveAccountFields()
+                    store.showToast("账号设置已保存")
+                }
+                .liquidGlassButton(prominent: false)
+                .controlSize(.small)
+                .disabled(portalUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 HStack(spacing: 6) {
                     if let online = gatewayOnline {
                         Circle()
@@ -254,15 +281,25 @@ public struct CampusSettingsView: View {
             Divider().opacity(0.35)
 
             formRow("学号 / 账号") {
-                TextField("例如 2024xxxxxx", text: $portalUsername)
+                TextField("例如 2024xxxxxx", text: Binding(get: { portalUsername }, set: { value in
+                    if value.trimmingCharacters(in: .whitespacesAndNewlines) != portalUsername.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        portalPassword = ""
+                        casPassword = ""
+                        editedPortalPassword = false
+                        editedCasPassword = false
+                    }
+                    portalUsername = value
+                }))
                     .textFieldStyle(.roundedBorder)
             }
             formRow("校园网密码") {
-                SecureField("用于 172.18.3.3 网关自动认证", text: $portalPassword)
+                SecureField("用于 172.18.3.3 网关自动认证", text: Binding(
+                    get: { portalPassword }, set: { portalPassword = $0; editedPortalPassword = true }))
                     .textFieldStyle(.roundedBorder)
             }
             formRow("信息门户密码") {
-                SecureField("用于统一身份认证 (CAS) 自动同步", text: $casPassword)
+                SecureField("用于统一身份认证 (CAS) 自动同步", text: Binding(
+                    get: { casPassword }, set: { casPassword = $0; editedCasPassword = true }))
                     .textFieldStyle(.roundedBorder)
             }
 
@@ -284,7 +321,6 @@ public struct CampusSettingsView: View {
                 .liquidGlassButton(prominent: false)
                 .controlSize(.small)
                 Button("注销网关") {
-                    saveAccountFields()
                     store.logoutPortal()
                 }
                 .liquidGlassButton(prominent: false)
@@ -445,9 +481,72 @@ public struct CampusSettingsView: View {
         .contentCardSurface(cornerRadius: 16)
     }
 
+    private var countDownTodoSyncCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("CountDownTodo 账单云同步", systemImage: "icloud.and.arrow.up")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button {
+                    testCountDownTodoConnection()
+                } label: {
+                    HStack(spacing: 4) {
+                        if cdtIsTesting {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(cdtIsTesting ? "测试中" : "测试连接")
+                    }
+                }
+                .liquidGlassButton(prominent: false)
+                .controlSize(.small)
+                .disabled(cdtIsTesting)
+
+                Button("保存配置") {
+                    saveCountDownTodoFields()
+                    store.showToast("已保存 CountDownTodo 云同步配置")
+                }
+                .liquidGlassButton(prominent: false)
+                .controlSize(.small)
+            }
+
+            Divider().opacity(0.35)
+
+            formRow("同步 Token") {
+                SecureField("粘贴 cdt_mcp_...（记账读写 Token）", text: $cdtAuthToken)
+                    .textFieldStyle(.roundedBorder)
+            }
+            formRow("记账账户名") {
+                TextField("校园一卡通", text: $cdtAccountName)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 200)
+            }
+
+            Toggle("刷新一卡通流水后自动增量云同步", isOn: $cdtAutoSyncCardBills)
+                .toggleStyle(.switch)
+            Toggle("同步时更新 CountDownTodo 账户余额快照", isOn: $cdtSyncBalanceSnapshot)
+                .toggleStyle(.switch)
+
+            Text("在 CountDownTodo「设置 → 云端 MCP」创建读写 Token（关闭只读并勾选「个人记账」），按订单号自动幂等去重。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            if !cdtStatusMessage.isEmpty {
+                Text(cdtStatusMessage)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(cdtStatusSuccess == true ? Color.green : Color.orange)
+            } else if !cdtLastSyncSummary.isEmpty {
+                Text("上次同步：\(cdtLastSyncSummary)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(18)
+        .contentCardSurface(cornerRadius: 16)
+    }
+
     private var appearanceAndRefreshCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("状态栏、桌面小组件与刷新", systemImage: "menubar.rectangle")
+            Label("状态栏与桌面小组件", systemImage: "menubar.rectangle")
                 .font(.system(size: 14, weight: .semibold))
 
             Divider().opacity(0.35)
@@ -462,11 +561,11 @@ public struct CampusSettingsView: View {
                 .labelsHidden()
             }
 
-            Toggle("状态栏标题联动显示 AI4S 每日余量", isOn: $showAI4SMenubarItem)
+            Toggle("状态栏标题联动显示 AI4S 额度", isOn: $showAI4SMenubarItem)
                 .toggleStyle(.switch)
 
             if showAI4SMenubarItem {
-                formRow("AI4S 轮播样式") {
+                formRow("AI4S 显示样式") {
                     Picker("", selection: $ai4sMenubarStyle) {
                         Text("余量（100M）").tag(0)
                         Text("已用/限额（0/100M）").tag(1)
@@ -474,18 +573,6 @@ public struct CampusSettingsView: View {
                     }
                     .labelsHidden()
                 }
-            }
-
-            formRow("数据刷新频率") {
-                Picker("", selection: $refreshIntervalSec) {
-                    Text("1 分钟").tag(60.0)
-                    Text("3 分钟").tag(180.0)
-                    Text("5 分钟（推荐）").tag(300.0)
-                    Text("10 分钟").tag(600.0)
-                    Text("30 分钟").tag(1800.0)
-                }
-                .labelsHidden()
-                .frame(width: 180)
             }
 
             Toggle("显示桌面悬浮小组件", isOn: Binding(
@@ -524,11 +611,11 @@ public struct CampusSettingsView: View {
 
             Toggle("成绩通知中隐藏具体分数", isOn: $hideScoreInNotification)
                 .toggleStyle(.switch)
-            Toggle("启用应用内省电措施（仅电池供电时生效）", isOn: $powerSaverEnabled)
+            Toggle("启用应用内省电模式", isOn: $powerSaverEnabled)
                 .toggleStyle(.switch)
             Toggle("插电时也应用省电措施", isOn: $powerSaverApplyOnAC)
                 .toggleStyle(.switch)
-            Toggle("使用电池时隐藏状态栏实时网速", isOn: $hideSpeedOnBattery)
+            Toggle("省电模式下隐藏实时网速并暂停采样", isOn: $hideSpeedOnBattery)
                 .toggleStyle(.switch)
             Toggle("启动后自动检查软件更新", isOn: $autoCheckUpdate)
                 .toggleStyle(.switch)
@@ -603,6 +690,8 @@ public struct CampusSettingsView: View {
 
     private func loadFromSettings() {
         let s = SettingsManager.shared
+        editedPortalPassword = false
+        editedCasPassword = false
         portalUsername = s.portalUsername
         portalPassword = s.portalPassword
         casPassword = s.casPassword
@@ -628,11 +717,16 @@ public struct CampusSettingsView: View {
         cardDailyBudget = String(format: "%.0f", s.campusCardDailyBudget)
         cardLowThreshold = String(format: "%.0f", s.campusCardLowWarningThreshold)
 
+        cdtAuthToken = s.cdtAuthToken
+        cdtAccountName = s.cdtAccountName
+        cdtAutoSyncCardBills = s.cdtAutoSyncCardBills
+        cdtSyncBalanceSnapshot = s.cdtSyncBalanceSnapshot
+        cdtLastSyncSummary = s.cdtLastSyncSummary
+
         hideScoreInNotification = s.hideScoreInNotification
         menubarStyle = s.menubarStyle
         showAI4SMenubarItem = s.showAI4SMenubarItem
         ai4sMenubarStyle = s.ai4sMenubarStyle
-        refreshIntervalSec = s.refreshInterval
         widgetPinToDesktop = s.widgetPinToDesktop
         powerSaverEnabled = s.powerSaverEnabled
         powerSaverApplyOnAC = s.powerSaverApplyOnAC
@@ -642,15 +736,43 @@ public struct CampusSettingsView: View {
 
     private func saveAccountFields() {
         let s = SettingsManager.shared
-        s.portalUsername = portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        s.portalPassword = portalPassword
-        s.casPassword = casPassword
+        let prevUsername = s.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevStudentId = s.courseStudentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newUsername = portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        s.portalUsername = newUsername
+        if editedPortalPassword || newUsername != prevUsername { s.portalPassword = portalPassword }
+        if editedCasPassword || newUsername != prevUsername { s.casPassword = casPassword }
+        editedPortalPassword = false
+        editedCasPassword = false
+        portalPassword = s.portalPassword
+        casPassword = s.casPassword
+        if newUsername != prevUsername {
+            SettingsWindowController.shared.handleExternalAccountSwitch(
+                previousUsername: prevUsername,
+                previousStudentID: prevStudentId,
+                preserveCourseStudentID: false,
+                preserveUnifiedLoginSession: false,
+                preservePortalPassword: true,
+                preserveCasPassword: true
+            )
+            courseStudentId = s.courseStudentId
+            courseSemesterId = s.courseSemesterId
+        }
     }
 
     private func saveCourseFields() {
         let s = SettingsManager.shared
-        s.courseStudentId = courseStudentId.trimmingCharacters(in: .whitespacesAndNewlines)
-        s.courseSemesterId = courseSemesterId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevStudentId = s.courseStudentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevSemesterId = s.courseSemesterId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newStudentId = courseStudentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newSemesterId = courseSemesterId.trimmingCharacters(in: .whitespacesAndNewlines)
+        s.courseStudentId = newStudentId
+        s.courseSemesterId = newSemesterId
+        s.courseSemesterIdManuallySelected = !newSemesterId.isEmpty
+        if newStudentId != prevStudentId || newSemesterId != prevSemesterId {
+            CourseScheduleService.shared.clearSchedule()
+            AcademicService.shared.clearCache()
+        }
     }
 
     private func saveDormFields() {
@@ -678,6 +800,43 @@ public struct CampusSettingsView: View {
         }
     }
 
+    private func saveCountDownTodoFields() {
+        let s = SettingsManager.shared
+        s.cdtAuthToken = cdtAuthToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAccount = cdtAccountName.trimmingCharacters(in: .whitespacesAndNewlines)
+        s.cdtAccountName = trimmedAccount.isEmpty ? CountDownTodoBillMapper.defaultAccountName : trimmedAccount
+        cdtAccountName = s.cdtAccountName
+        s.cdtAutoSyncCardBills = cdtAutoSyncCardBills
+        s.cdtSyncBalanceSnapshot = cdtSyncBalanceSnapshot
+    }
+
+    private func testCountDownTodoConnection() {
+        saveCountDownTodoFields()
+        cdtIsTesting = true
+        cdtStatusMessage = ""
+        cdtStatusSuccess = nil
+
+        CountDownTodoSyncService.shared.testConnection(
+            token: cdtAuthToken
+        ) { result in
+            cdtIsTesting = false
+            switch result {
+            case .success(let status):
+                cdtStatusSuccess = true
+                let accountHint: String
+                if let matched = status.matchedAccountName, !matched.isEmpty {
+                    accountHint = " · 已匹配账户「\(matched)」"
+                } else {
+                    accountHint = " · 首次同步将自动创建「\(cdtAccountName)」"
+                }
+                cdtStatusMessage = "连接成功：\(status.username)\(accountHint)"
+            case .failure(let error):
+                cdtStatusSuccess = false
+                cdtStatusMessage = "连接失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
     private func checkGatewayStatus() {
         PortalAuthService.shared.checkStatus { status in
             DispatchQueue.main.async {
@@ -696,5 +855,186 @@ public struct CampusSettingsView: View {
                 }
             }
         }
+    }
+}
+
+@available(macOS 13.0, *)
+private struct RefreshIntervalsCard: View {
+    @AppStorage(AdaptiveRefresh.key) private var adaptiveEnabled = true
+    @State private var boostSummary = CampusNetworkClient.shared.boostSummary
+    @State private var preset = RefreshPreset.current
+    @State private var intervals = Self.readIntervals()
+
+    private static func readIntervals() -> [RefreshFeature: [Int]] {
+        Dictionary(uniqueKeysWithValues: RefreshFeature.allCases.map { ($0, [$0.seconds(false), $0.seconds(true)]) })
+    }
+    @State private var saving = PowerSaver.savingActive(onBattery: SettingsManager.isOnBatteryPower())
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("数据刷新频率", systemImage: "arrow.clockwise")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text(saving ? "当前使用省电频率" : "当前使用常规频率").foregroundColor(.secondary)
+            }
+            HStack {
+                Text("刷新预设")
+                Picker("刷新预设", selection: Binding<RefreshPreset?>(
+                    get: { preset },
+                    set: { value in
+                        if let value { value.apply() } else { RefreshPreset.restoreCustom() }
+                    }
+                )) {
+                    ForEach(RefreshPreset.allCases, id: \.self) { item in
+                        Text(item.rawValue).tag(Optional(item))
+                    }
+                    Text("自定义").tag(nil as RefreshPreset?)
+                        .disabled(!RefreshPreset.canRestore && preset != nil)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+            Toggle("校园网或 AI4S 使用频繁时自动加快刷新", isOn: $adaptiveEnabled)
+                .toggleStyle(.switch)
+                .onChange(of: adaptiveEnabled) { _ in
+                    NotificationCenter.default.post(name: .powerModeConfigDidChange, object: nil)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .adaptiveRefreshChanged)) { _ in
+                    boostSummary = CampusNetworkClient.shared.boostSummary
+                }
+            if adaptiveEnabled {
+                Text(boostSummary.isEmpty ? "按表中频率刷新。校内检测网络活动，校外 AI4S 可通过 WebVPN 刷新。" : "正在加快刷新 · " + boostSummary)
+                    .foregroundColor(boostSummary.isEmpty ? Color.secondary : Color.accentColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("切换预设会同时更新两列。单独调整任意一项即可自定义，切换后可选「自定义」恢复上次配置。")
+                .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            HStack {
+                Text("功能")
+                Spacer()
+                Text("常规").frame(width: 128)
+                Text("省电").frame(width: 128)
+            }.font(.headline)
+            ForEach(RefreshFeature.allCases, id: \.self) { feature in
+                HStack {
+                    Text(feature.title)
+                    Spacer()
+                    IntervalPicker(feature: feature, saving: false, seconds: intervals[feature]?[0] ?? feature.seconds(false))
+                    IntervalPicker(feature: feature, saving: true, seconds: intervals[feature]?[1] ?? feature.seconds(true))
+                }
+            }
+            Divider()
+            Text("选择后立即生效。按需刷新保留原有同步方式。课表需先启用，账单云同步跟随一卡通刷新。省电模式下若隐藏网速，网速采样将暂停。")
+                .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 12.5))
+        .padding(18)
+        .contentCardSurface(cornerRadius: 16)
+        .onReceive(NotificationCenter.default.publisher(for: .powerModeConfigDidChange)) { _ in
+            updateMode()
+            preset = RefreshPreset.current
+            intervals = Self.readIntervals()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .powerSourceDidChange)) { _ in updateMode() }
+    }
+
+    private func updateMode() {
+        saving = PowerSaver.savingActive(onBattery: SettingsManager.isOnBatteryPower())
+    }
+}
+
+private struct IntervalPicker: View {
+    let feature: RefreshFeature
+    let saving: Bool
+    let seconds: Int
+
+    var body: some View {
+        Picker(feature.title + (saving ? "省电" : "常规"), selection: Binding(
+            get: { seconds }, set: { feature.setSeconds($0, saving: saving) }
+        )) {
+            ForEach(Array(Set(feature.options + [seconds])).sorted(), id: \.self) { value in
+                Text(label(value)).tag(value)
+            }
+        }
+        .labelsHidden()
+        .frame(width: 128)
+    }
+
+    private func label(_ value: Int) -> String {
+        if value == 0 { return "按需刷新" }
+        if value % 3600 == 0 { return "\(value / 3600) 小时" }
+        if value % 60 == 0 { return "\(value / 60) 分钟" }
+        return "\(value) 秒"
+    }
+}
+
+@available(macOS 13.0, *)
+private struct WebVPNCard: View {
+    @ObservedObject private var query = WebVPNQuery.shared
+    @State private var input = ""
+    private let services = [
+        ("AI4S", AI4SModelService.webModelsURL.absoluteString),
+        ("校园门户", "https://one.hfut.edu.cn/"),
+        ("教务系统", "http://jxglstu.hfut.edu.cn/eams5-student/"),
+        ("图书馆", "https://lib.hfut.edu.cn/"),
+        ("校园网自服务", "https://xywzz.hfut.edu.cn:8443/Self/dashboard"),
+        ("软件正版化", "http://ms.hfut.edu.cn/"),
+        ("知网", "https://www.cnki.net/")
+    ]
+
+    var body: some View {
+        let output = WebVPN.convert(input)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("校外访问 · WebVPN", systemImage: "globe").font(.headline)
+                Spacer()
+                if query.hasSession {
+                    Label("已登录", systemImage: "checkmark.circle.fill")
+                        .font(.caption).foregroundStyle(.green)
+                    Button("清除会话") { WebVPNWindow.shared.clear() }
+                } else {
+                    Button("登录 WebVPN") { WebVPNWindow.shared.open(WebVPN.login) }
+                        .liquidGlassButton(prominent: true)
+                }
+            }
+            if query.hasSession {
+                HStack {
+                    TextField("输入完整校内网址或 WebVPN 链接", text: $input)
+                        .textFieldStyle(.roundedBorder)
+                    Menu("常用服务") {
+                        ForEach(services, id: \.0) { item in
+                            Button(item.0) { input = item.1 }
+                        }
+                    }.fixedSize()
+                }
+                if let output {
+                    Text(output.absoluteString).font(.caption).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("复制链接") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(output.absoluteString, forType: .string)
+                        }
+                        Button(output.host == WebVPN.gateway ? "通过 WebVPN 打开" : "打开原网址") {
+                            if output.host == WebVPN.gateway { WebVPNWindow.shared.open(output) }
+                            else { NSWorkspace.shared.open(output) }
+                        }.liquidGlassButton(prominent: true)
+                    }
+                } else if !input.isEmpty {
+                    Text("请输入完整的 HTTP 或 HTTPS 网址，或有效的工大 WebVPN 链接。").font(.caption)
+                }
+            }
+        }
+        .onChange(of: query.hasSession) { valid in
+            if valid { CampusAppStore.shared.showToast("WebVPN 已登录") }
+            else { input = "" }
+        }
+        .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
+            query.checkExpiry()
+        }
+        .padding(18)
+        .contentCardSurface(cornerRadius: 16)
     }
 }

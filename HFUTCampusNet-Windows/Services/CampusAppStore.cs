@@ -720,45 +720,59 @@ public sealed class CampusAppStore
             RaiseStateChanged(CampusStoreChangeArea.Settings | CampusStoreChangeArea.Toolbar);
         });
 
-        var casTask = CampusDiagnosticsRunner.Shared.VerifyCasLoginAsync();
-        var portalTask = PortalAuthService.Shared.CheckStatusAsync();
-        var selfTask = CampusDiagnosticsRunner.Shared.DiagnoseAsync(CampusDiagnosticServiceID.CampusSelfService);
-
-        await Task.WhenAll(casTask, portalTask, selfTask).ConfigureAwait(false);
-
-        var (casState, _, _) = casTask.Result;
-        var portalStatus = portalTask.Result;
-        var selfRes = selfTask.Result;
-
-        AppEvents.InvokeOnUI(() =>
+        try
         {
-            CasLoginState = casState;
-            PortalLoginState = portalStatus.Online
-                ? CampusAuthCheckState.Valid($"已在线 · {portalStatus.Username}")
-                : (PortalAuthService.Shared.LastGatewayReachable
-                    ? CampusAuthCheckState.Expired("网关未认证")
-                    : CampusAuthCheckState.Unreachable("未连接校园网"));
-            SelfServiceLoginState = selfRes.Status switch
-            {
-                DiagnosticHealthStatus.Healthy => CampusAuthCheckState.Valid("会话有效"),
-                DiagnosticHealthStatus.Warning => CampusAuthCheckState.Expired(selfRes.Summary),
-                DiagnosticHealthStatus.Failed => CampusAuthCheckState.Unreachable(selfRes.Summary),
-                _ => CampusAuthCheckState.Unknown
-            };
-            IsCheckingAuthValidity = false;
-            LastAuthCheckTime = CourseCalendarHelper.BeijingNow;
+            var casTask = CampusDiagnosticsRunner.Shared.VerifyCasLoginAsync();
+            var portalTask = PortalAuthService.Shared.CheckStatusAsync();
+            var selfTask = CampusDiagnosticsRunner.Shared.DiagnoseAsync(CampusDiagnosticServiceID.CampusSelfService);
 
-            if (showToastOnFinish)
+            await Task.WhenAll(casTask, portalTask, selfTask).ConfigureAwait(false);
+
+            var (casState, _, _) = casTask.Result;
+            var portalStatus = portalTask.Result;
+            var selfRes = selfTask.Result;
+
+            AppEvents.InvokeOnUI(() =>
             {
-                bool allOk = CasLoginState.Kind == CampusAuthCheckKind.Valid
-                    && PortalLoginState.Kind == CampusAuthCheckKind.Valid;
-                ShowToast(
-                    $"CAS：{CasLoginState.ShortLabel} · 网关：{PortalLoginState.ShortLabel} · 自服务：{SelfServiceLoginState.ShortLabel}",
-                    isError: !allOk);
-            }
-            AuthStateChanged?.Invoke();
-            RaiseStateChanged(CampusStoreChangeArea.Settings | CampusStoreChangeArea.Toolbar);
-        });
+                CasLoginState = casState;
+                PortalLoginState = portalStatus.Online
+                    ? CampusAuthCheckState.Valid($"已在线 · {portalStatus.Username}")
+                    : (PortalAuthService.Shared.LastGatewayReachable
+                        ? CampusAuthCheckState.Expired("网关未认证")
+                        : CampusAuthCheckState.Unreachable("未连接校园网"));
+                SelfServiceLoginState = selfRes.Status switch
+                {
+                    DiagnosticHealthStatus.Healthy => CampusAuthCheckState.Valid("会话有效"),
+                    DiagnosticHealthStatus.Warning => CampusAuthCheckState.Expired(selfRes.Summary),
+                    DiagnosticHealthStatus.Failed => CampusAuthCheckState.Unreachable(selfRes.Summary),
+                    _ => CampusAuthCheckState.Unknown
+                };
+                IsCheckingAuthValidity = false;
+                LastAuthCheckTime = CourseCalendarHelper.BeijingNow;
+
+                if (showToastOnFinish)
+                {
+                    bool allOk = CasLoginState.Kind == CampusAuthCheckKind.Valid
+                        && PortalLoginState.Kind == CampusAuthCheckKind.Valid;
+                    ShowToast(
+                        $"CAS：{CasLoginState.ShortLabel} · 网关：{PortalLoginState.ShortLabel} · 自服务：{SelfServiceLoginState.ShortLabel}",
+                        isError: !allOk);
+                }
+                AuthStateChanged?.Invoke();
+                RaiseStateChanged(CampusStoreChangeArea.Settings | CampusStoreChangeArea.Toolbar);
+            });
+        }
+        catch (Exception ex)
+        {
+            AppEvents.InvokeOnUI(() =>
+            {
+                IsCheckingAuthValidity = false;
+                if (showToastOnFinish)
+                    ShowToast($"登录状态检测失败：{ex.Message}", isError: true);
+                AuthStateChanged?.Invoke();
+                RaiseStateChanged(CampusStoreChangeArea.Settings | CampusStoreChangeArea.Toolbar);
+            });
+        }
     }
 
     public void KickOnlineDevice(OnlineDeviceSession device)

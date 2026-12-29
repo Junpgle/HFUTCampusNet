@@ -360,6 +360,9 @@ private func testCompactTokensAndMenubarQuotaDisplay() {
     expectEqual(empty.inlineSummaryText(), nil, "unavailable inline nil")
     expectEqual(unlim.inlineSummaryText(), "AI ∞", "unlimited inline")
     expectEqual(fresh.inlineSummaryText(), "AI 100M", "0/100M inline")
+    expectEqual(mid.inlineSummaryText(style: 1), "AI 53.7M/100M", "inline used/limit")
+    expectEqual(mid.inlineSummaryText(style: 2), "AI 46%", "inline percent")
+    expectEqual(exhausted.inlineSummaryText(style: 2), "AI 0%", "exhausted percent")
     expectEqual(mid.inlineSummaryText(), "AI 46.3M", "53.74M/100M inline")
     expectEqual(exhausted.inlineSummaryText(), "AI 0", "exhausted inline")
     expectEqual(monthly.inlineSummaryText(), "AI 400M", "monthly inline")
@@ -374,6 +377,44 @@ struct AI4SModelsTests {
         testSSELineParser()
         testAgentIntegrationGenerator()
         testCompactTokensAndMenubarQuotaDisplay()
+        // Verify inferenceOrigin strips trailing /v1 and shortDateLabel handles ISO timestamps
+        let epWithV1 = AI4SEndpoints(inference: "http://172.31.243.207:8000/v1/")
+        expectEqual(epWithV1.inferenceOrigin, "http://172.31.243.207:8000", "inferenceOrigin strips /v1/")
+        expectEqual(epWithV1.openAIBaseURL, "http://172.31.243.207:8000/v1", "openAIBaseURL appends /v1 once")
+        let proxy = AI4SEndpoints(inference: "http://127.0.0.1:18761/ai4s/fixture")
+        for target in AI4SAgentIntegrationTarget.allCases {
+            let output = AI4SAgentIntegrationGenerator.generate(target: target, endpoints: proxy, apiKey: "test", modelId: "demo")
+            expect(output.snippet.contains(proxy.inferenceOrigin), "local proxy endpoint for \(target)")
+            if let link = output.deepLinkURL {
+                let items = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                if target == .cherryStudio {
+                    var payload = items.first { $0.name == "data" }?.value ?? ""
+                    payload = payload.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                    while payload.count % 4 != 0 { payload += "=" }
+                    let json = try? JSONSerialization.jsonObject(with: Data(base64Encoded: payload) ?? Data()) as? [String: String]
+                    expectEqual(json?["baseUrl"], Optional(proxy.inferenceOrigin), "Cherry Studio local proxy import")
+                } else {
+                    expectEqual(items.first { $0.name == "baseUrl" }?.value, Optional(proxy.openAIBaseURL), "local proxy import for \(target)")
+                }
+            }
+            expect(!output.snippet.contains("webvpn.hfut.edu.cn") && !output.snippet.contains("/v1/v1") && !output.snippet.contains("172.31.243.207"), "no duplicated version or direct address")
+        }
+        let isoPoint = AI4SDailyUsagePoint(date: "2026-04-01T00:00:00Z", label: "", totalTokens: 10, apiRequests: 1)
+        expectEqual(isoPoint.shortDateLabel, "04-01", "shortDateLabel handles ISO timestamps")
+
+        // Verify AI4SSSELineParser surfaces in-stream JSON error events
+        let errParserObj = AI4SSSELineParser()
+        let errObjEvents = errParserObj.feed("data: {\"error\":{\"message\":\"rate limit exceeded\",\"code\":\"rate_limit\"}}\n".data(using: .utf8)!)
+        expectEqual(errObjEvents.count, 1, "SSE object error count")
+        expectEqual(errObjEvents.first?.errorMessage, "rate limit exceeded", "SSE object error message")
+        expectEqual(errObjEvents.first?.isDone, true, "SSE object error marks done")
+
+        let errParserStr = AI4SSSELineParser()
+        let errStrEvents = errParserStr.feed("data: {\"error\":\"upstream timeout\"}\n".data(using: .utf8)!)
+        expectEqual(errStrEvents.count, 1, "SSE string error count")
+        expectEqual(errStrEvents.first?.errorMessage, "upstream timeout", "SSE string error message")
+        expectEqual(errStrEvents.first?.isDone, true, "SSE string error marks done")
+
         if failures > 0 {
             fputs("Total failures: \(failures)\n", stderr)
             exit(1)

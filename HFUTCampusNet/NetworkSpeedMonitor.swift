@@ -87,13 +87,15 @@ public class NetworkSpeedMonitor {
     }
 
     public func start() {
-        guard !isStarted else { return }
+        let interval = RefreshFeature.speed.interval(onBattery: SettingsManager.isOnBatteryPower())
+        guard !isStarted || timer?.timeInterval != interval else { return }
+        timer?.invalidate()
         isStarted = true
 
         lastInterfaceBytes = getInterfaceNetworkBytes()
         lastTimestamp = Date()
 
-        let t = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.tick()
         }
         // 开启定时器合并容差 (Tolerance)，允许 macOS 内核合并唤醒，大幅减少 CPU 深度节能模式打断
@@ -153,6 +155,35 @@ public class NetworkSpeedMonitor {
             upload: formattedUploadSpeed,
             compact: compactSpeedString
         )
+    }
+
+    /// Only read packet counters on the physical interface whose IPv4 matches the portal.
+    func campusPackets(ip: String) -> [String: UInt32] {
+        var expected = in_addr()
+        guard inet_pton(AF_INET, ip, &expected) == 1, expected.s_addr != 0 else { return [:] }
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let head = interfaces else { return [:] }
+        defer { freeifaddrs(interfaces) }
+        var links: [String: UnsafeMutableRawPointer] = [:]
+        var match: String?
+        var cursor: UnsafeMutablePointer<ifaddrs>? = head
+        while let entry = cursor?.pointee {
+            cursor = entry.ifa_next
+            guard let address = entry.ifa_addr, let name = entry.ifa_name else { continue }
+            let interface = String(cString: name)
+            guard interface.hasPrefix("en") else { continue }
+            switch Int32(address.pointee.sa_family) {
+            case AF_INET:
+                let ip = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
+                if ip.s_addr == expected.s_addr { match = interface }
+            case AF_LINK:
+                links[interface] = entry.ifa_data
+            default: break
+            }
+        }
+        guard let match, let link = links[match] else { return [:] }
+        let data = link.assumingMemoryBound(to: if_data.self).pointee
+        return [match: data.ifi_ipackets &+ data.ifi_opackets]
     }
 
     private func getInterfaceNetworkBytes() -> [String: (ibytes: UInt32, obytes: UInt32)] {

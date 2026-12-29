@@ -216,12 +216,8 @@ public class LoginWebViewController: NSWindowController, WKNavigationDelegate, W
         progressIndicator.stopAnimation(nil)
         guard isCurrentStoredAccount() else { return }
         if isSelfServiceLoginURL(webView.url) {
-            let savedU = SettingsManager.shared.portalUsername
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "'", with: "\\'")
-            let savedP = SettingsManager.shared.portalPassword
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "'", with: "\\'")
+            let savedULit = HFUTCASLoginSupport.jsStringLiteral(SettingsManager.shared.portalUsername)
+            let savedPLit = HFUTCASLoginSupport.jsStringLiteral(SettingsManager.shared.portalPassword)
 
             let js = """
             (function() {
@@ -253,11 +249,13 @@ public class LoginWebViewController: NSWindowController, WKNavigationDelegate, W
                     pInput.addEventListener('blur', reportCreds);
                 }
 
-                if (uInput && !uInput.value && '\(savedU)' !== '') {
-                    uInput.value = '\(savedU)';
+                var savedU = \(savedULit);
+                var savedP = \(savedPLit);
+                if (uInput && !uInput.value && savedU !== '') {
+                    uInput.value = savedU;
                 }
-                if (pInput && !pInput.value && '\(savedP)' !== '') {
-                    pInput.value = '\(savedP)';
+                if (pInput && !pInput.value && savedP !== '') {
+                    pInput.value = savedP;
                 }
 
                 var errTip = document.getElementById('errorTip');

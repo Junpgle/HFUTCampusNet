@@ -52,6 +52,7 @@ final class HFUTCASLoginCoordinator: NSObject, WKScriptMessageHandler {
             refreshToken = nil
             pendingCredentials = nil
             formReady = false
+            panel.clearSensitiveFields()
             panel.isHidden = true
         }
     }
@@ -94,6 +95,7 @@ final class HFUTCASLoginCoordinator: NSObject, WKScriptMessageHandler {
               settings.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines) == previousUsername else { return nil }
         settings.portalUsername = currentUsername
         settings.casPassword = credentials.password
+        panel.clearSensitiveFields()
         return (previousUsername, currentUsername)
     }
 

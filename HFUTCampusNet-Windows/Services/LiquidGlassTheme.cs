@@ -178,7 +178,7 @@ public static class LiquidGlassUI
             };
             border.MouseLeave += (_, _) =>
             {
-                bgSurface.Background = bg;
+                bgSurface.Background = tint.HasValue ? bg : ThemeManager.Shared.GlassCardBackground;
                 bgSurface.BorderBrush = ThemeManager.Shared.GlassCardBorder;
             };
         }
@@ -477,7 +477,7 @@ public static class LiquidGlassUI
             panel.Children.Add(seg);
         }
 
-        UpdateStyles(Math.Clamp(selectedIndex, 0, Math.Max(0, labels.Length - 1)));
+        UpdateStyles(selectedIndex < 0 ? -1 : Math.Clamp(selectedIndex, 0, Math.Max(0, labels.Length - 1)));
         track.Child = panel;
         return track;
     }
@@ -601,7 +601,7 @@ public static class LiquidGlassUI
         }
         else
         {
-            double maxVal = Math.Max(0.01, data.Max(d => d.Value));
+            double maxVal = Math.Max(0.01, data.Select(d => d.Value).Where(v => double.IsFinite(v) && v >= 0).DefaultIfEmpty(0.01).Max());
             var barGrid = new Grid { Height = 158 };
             for (int i = 0; i < data.Count; i++)
             {
@@ -633,7 +633,8 @@ public static class LiquidGlassUI
             for (int i = 0; i < data.Count; i++)
             {
                 var item = data[i];
-                double ratio = Math.Clamp(item.Value / maxVal, 0.03, 1.0);
+                double safeVal = double.IsFinite(item.Value) && item.Value >= 0 ? item.Value : 0.0;
+                double ratio = Math.Clamp(safeVal / maxVal, 0.03, 1.0);
                 double targetH = Math.Max(6, ratio * 116);
                 double staggerMs = Math.Min(i, 12) * 32.0;
 
@@ -790,7 +791,7 @@ public static class LiquidGlassUI
 
     public static StackPanel CreateProgressRow(string title, string valueText, double ratio, Color tint, double barHeight = 8)
     {
-        double clamped = Math.Clamp(ratio, 0.0, 1.0);
+        double clamped = double.IsFinite(ratio) ? Math.Clamp(ratio, 0.0, 1.0) : 0.0;
         var stack = new StackPanel();
 
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };

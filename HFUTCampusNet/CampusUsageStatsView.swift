@@ -71,10 +71,12 @@ public struct LiquidGlassBarChartCard: View {
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity, minHeight: 132)
             } else {
-                let maxVal = max(0.01, data.map(\.value).max() ?? 1.0)
+                let finiteValues = data.map(\.value).filter { $0.isFinite && $0 >= 0 }
+                let maxVal = max(0.01, finiteValues.max() ?? 1.0)
                 HStack(alignment: .bottom, spacing: 10) {
                     ForEach(Array(data.enumerated()), id: \.element.id) { idx, item in
-                        let ratio = max(0.03, min(1.0, item.value / maxVal))
+                        let safeValue = (item.value.isFinite && item.value >= 0) ? item.value : 0
+                        let ratio = max(0.03, min(1.0, safeValue / maxVal))
                         let isHovered = hoveredID == item.id
                         let targetHeight = max(6, CGFloat(ratio) * 116)
                         let barHeight = (reduceMotion || revealed) ? targetHeight : 3
@@ -165,6 +167,7 @@ public struct CampusUsageStatsView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                WebVPNNotice(isAI4S: false)
                 Group {
                     switch store.usageTab {
                     case 0: networkSection
@@ -209,9 +212,10 @@ public struct CampusUsageStatsView: View {
         let records = Array(CampusHistoryManager.shared.getPastDaysFlowRecords(days: 30).reversed())
         let chartData = records.prefix(10).reversed().map { rec -> LiquidGlassBarDatum in
             let shortDate = String(rec.dateString.suffix(5))
-            let valGB = rec.dailyDeltaMB / 1024.0
-            let label = rec.dailyDeltaMB >= 1024 ? String(format: "%.1fG", valGB) : String(format: "%.0fM", rec.dailyDeltaMB)
-            return LiquidGlassBarDatum(label: shortDate, value: rec.dailyDeltaMB, valueText: label)
+            let delta = max(0, rec.dailyDeltaMB)
+            let valGB = delta / 1024.0
+            let label = delta >= 1024 ? String(format: "%.1fG", valGB) : String(format: "%.0fM", delta)
+            return LiquidGlassBarDatum(label: shortDate, value: delta, valueText: label)
         }
 
         return VStack(alignment: .leading, spacing: 16) {

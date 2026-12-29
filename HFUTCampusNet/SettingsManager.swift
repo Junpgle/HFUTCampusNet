@@ -78,6 +78,13 @@ public class SettingsManager {
         static let powerSaverPauseCarousel = "campus_power_saver_pause_carousel"        // 暂停状态栏轮播
         static let powerSaverPauseScreenSleep = "campus_power_saver_pause_screen_sleep" // 息屏/睡眠时暂停监测
         static let hasCompletedOnboarding = "campus_has_completed_onboarding"
+        // CountDownTodo 账单云同步
+        static let cdtAuthToken = "campus_cdt_auth_token"
+        static let cdtAccountName = "campus_cdt_account_name"
+        static let cdtAutoSyncCardBills = "campus_cdt_auto_sync_card_bills"
+        static let cdtSyncBalanceSnapshot = "campus_cdt_sync_balance_snapshot"
+        static let cdtLastSyncTime = "campus_cdt_last_sync_time"
+        static let cdtLastSyncSummary = "campus_cdt_last_sync_summary"
     }
 
     private init() {
@@ -129,9 +136,6 @@ public class SettingsManager {
         if defaults.object(forKey: Keys.campusCardLowWarningThreshold) == nil {
             defaults.set(15.0, forKey: Keys.campusCardLowWarningThreshold)
         }
-        if defaults.object(forKey: Keys.hideScoreInNotification) == nil {
-            defaults.set(false, forKey: Keys.hideScoreInNotification)
-        }
         if defaults.object(forKey: Keys.autoCheckUpdate) == nil {
             defaults.set(true, forKey: Keys.autoCheckUpdate)
         }
@@ -176,6 +180,15 @@ public class SettingsManager {
         }
         if defaults.object(forKey: Keys.powerSaverPauseScreenSleep) == nil {
             defaults.set(true, forKey: Keys.powerSaverPauseScreenSleep)
+        }
+        if defaults.object(forKey: Keys.cdtAccountName) == nil {
+            defaults.set("校园一卡通", forKey: Keys.cdtAccountName)
+        }
+        if defaults.object(forKey: Keys.cdtAutoSyncCardBills) == nil {
+            defaults.set(false, forKey: Keys.cdtAutoSyncCardBills)
+        }
+        if defaults.object(forKey: Keys.cdtSyncBalanceSnapshot) == nil {
+            defaults.set(true, forKey: Keys.cdtSyncBalanceSnapshot)
         }
         // 账号默认留空，由用户首次在设置中填写
     }
@@ -730,6 +743,46 @@ public class SettingsManager {
     /// 息屏/睡眠时是否暂停监测
     public var shouldPauseOnScreenSleep: Bool {
         return powerSaverEnabled && powerSaverPauseScreenSleep
+    }
+
+    // MARK: - CountDownTodo 账单云同步配置
+
+
+    public var cdtAuthToken: String {
+        get { defaults.string(forKey: Keys.cdtAuthToken) ?? "" }
+        set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.cdtAuthToken) }
+    }
+
+    public var cdtAccountName: String {
+        get {
+            let val = defaults.string(forKey: Keys.cdtAccountName)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return val.isEmpty ? "校园一卡通" : val
+        }
+        set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.cdtAccountName) }
+    }
+
+    public var cdtAutoSyncCardBills: Bool {
+        get { defaults.bool(forKey: Keys.cdtAutoSyncCardBills) }
+        set { defaults.set(newValue, forKey: Keys.cdtAutoSyncCardBills) }
+    }
+
+    public var cdtSyncBalanceSnapshot: Bool {
+        get { defaults.object(forKey: Keys.cdtSyncBalanceSnapshot) == nil ? true : defaults.bool(forKey: Keys.cdtSyncBalanceSnapshot) }
+        set { defaults.set(newValue, forKey: Keys.cdtSyncBalanceSnapshot) }
+    }
+
+    public var cdtLastSyncTime: TimeInterval {
+        get { defaults.double(forKey: Keys.cdtLastSyncTime) }
+        set { defaults.set(newValue, forKey: Keys.cdtLastSyncTime) }
+    }
+
+    public var cdtLastSyncSummary: String {
+        get { defaults.string(forKey: Keys.cdtLastSyncSummary) ?? "" }
+        set { defaults.set(newValue, forKey: Keys.cdtLastSyncSummary) }
+    }
+
+    public var isCountDownTodoConfigured: Bool {
+        !cdtAuthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 

@@ -192,7 +192,7 @@ public final class LibrarySearchService: NSObject {
             return
         }
 
-        session.dataTask(with: req) { data, response, error in
+        session.campusQuery(with: req) { data, response, error in
             if let error = error {
                 DispatchQueue.main.async { completion(.failure(error)) }
                 return

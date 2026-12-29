@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import CryptoKit
 
@@ -42,6 +43,11 @@ public final class AI4SStreamHandle {
 }
 
 private final class AI4SSSEStreamDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     private let parser = AI4SSSELineParser()
     private let onDelta: (AI4SSSEEvent) -> Void
     private let onCompletion: (Result<AI4SUsageSummary?, Error>) -> Void
@@ -51,6 +57,7 @@ private final class AI4SSSEStreamDelegate: NSObject, URLSessionDataDelegate, URL
     private var errorBody = Data()
     private var finalUsage: AI4SUsageSummary?
     private var didReceiveDone = false
+    private var streamErrorMessage: String?
 
     init(
         onDelta: @escaping (AI4SSSEEvent) -> Void,
@@ -95,6 +102,13 @@ private final class AI4SSSEStreamDelegate: NSObject, URLSessionDataDelegate, URL
                 finalUsage = u
                 lock.unlock()
             }
+            if let msg = ev.errorMessage {
+                lock.lock()
+                if streamErrorMessage == nil {
+                    streamErrorMessage = msg
+                }
+                lock.unlock()
+            }
             if ev.isDone {
                 lock.lock()
                 didReceiveDone = true
@@ -118,6 +132,7 @@ private final class AI4SSSEStreamDelegate: NSObject, URLSessionDataDelegate, URL
         let errData = errorBody
         let usage = finalUsage
         let gotDone = didReceiveDone
+        var errMsg = streamErrorMessage
         lock.unlock()
 
         if let error = error {
@@ -138,9 +153,18 @@ private final class AI4SSSEStreamDelegate: NSObject, URLSessionDataDelegate, URL
         var resolvedUsage = usage
         for ev in tail {
             if let u = ev.usage { resolvedUsage = u }
+            if let msg = ev.errorMessage, errMsg == nil { errMsg = msg }
             DispatchQueue.main.async { [onDelta] in
                 onDelta(ev)
             }
+        }
+
+        if let errMsg = errMsg, !errMsg.isEmpty {
+            let err = AI4SModelService.makeError(errMsg, code: -3)
+            DispatchQueue.main.async { [onCompletion] in
+                onCompletion(.failure(err))
+            }
+            return
         }
 
         if status > 0 && !(200..<300).contains(status) {
@@ -177,18 +201,110 @@ public final class AI4SModelService {
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
     private let stateLock = NSLock()
+    private var campusOnline = false
+    private var vpnUntil = Date.distantPast
+    var usesWebVPN: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return !campusOnline || vpnUntil > Date()
+    }
+
+    var canAccessCampus: Bool {
+        !usesWebVPN || WebVPNQuery.shared.hasSession || !(SettingsManager.shared.casTgcCookie ?? "").isEmpty
+    }
+
+    func openWebsite(_ url: URL) {
+        if usesWebVPN, let converted = WebVPN.convert(url.absoluteString) {
+            WebVPNWindow.shared.open(converted)
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private static var vpnRequired: Error {
+        makeError("请在偏好设置中登录 WebVPN，并打开 AI4S 完成认证后重试。", code: -2)
+    }
+
+    private func authorizeVPN(_ completion: @escaping (Bool) -> Void) {
+        DispatchQueue.main.async {
+            guard let entry = WebVPN.convert(Self.baseURLString + Self.casLoginEntryPath) else {
+                completion(false)
+                return
+            }
+            let login = {
+                WebVPNWindow.shared.authorize(entry, completion: completion)
+            }
+            if WebVPNQuery.shared.hasSession { login() }
+            else {
+                WebVPNWindow.shared.authorize { ok in
+                    if ok { login() } else { completion(false) }
+                }
+            }
+        }
+    }
+
+    func setCampusOnline(_ online: Bool) {
+        stateLock.lock()
+        let changed = campusOnline != online
+        campusOnline = online
+        if changed { vpnUntil = .distantPast }
+        let cancel = changed && !online
+        let tasks = cancel ? Array(activeTasks.values) : []
+        let streams = cancel ? Array(activeStreamHandles.values) : []
+        stateLock.unlock()
+        tasks.forEach { $0.cancel() }
+        streams.forEach { $0.cancel() }
+        if changed {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .ai4sModelsDidUpdate, object: nil)
+            }
+        }
+    }
+
+    private static var campusRequired: Error {
+        makeError("校外使用 AI4S 请先登录统一身份认证或 WebVPN", code: NSURLErrorNotConnectedToInternet)
+    }
+
     private var accountGeneration: UInt64 = 0
     private var syncGeneration: UInt64 = 0
     private var syncing = false
     private var refreshingQuota = false
     private var pendingSyncCompletions: [(Result<AI4SDashboardSnapshot, Error>) -> Void] = []
-    private var activeTasks: [URLSessionTask] = []
-    private var activeStreamHandles: [AI4SStreamHandle] = []
+    private var pendingQuotaCompletions: [(Result<AI4SBillingQuota, Error>) -> Void] = []
+    private var activeTasks: [UUID: URLSessionTask] = [:]
+    private var activeStreamHandles: [UUID: AI4SStreamHandle] = [:]
     private var ssoInFlight = false
+    private var ssoGeneration: UInt64 = 0
     private var pendingSSOCompletions: [(Result<String, Error>) -> Void] = []
 
-    public private(set) var latestSnapshot: AI4SDashboardSnapshot?
-    public private(set) var lastErrorMessage: String?
+    private var _latestSnapshot: AI4SDashboardSnapshot?
+    private var _lastErrorMessage: String?
+
+    public var latestSnapshot: AI4SDashboardSnapshot? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _latestSnapshot
+        }
+        set {
+            stateLock.lock()
+            _latestSnapshot = newValue
+            stateLock.unlock()
+        }
+    }
+
+    public var lastErrorMessage: String? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _lastErrorMessage
+        }
+        set {
+            stateLock.lock()
+            _lastErrorMessage = newValue
+            stateLock.unlock()
+        }
+    }
 
     private let noRedirectDelegate = AI4SNoRedirectDelegate()
     private lazy var httpSession: URLSession = {
@@ -237,7 +353,7 @@ public final class AI4SModelService {
               cached.accountKey == Self.cacheAccountKey(for: username) else {
             return
         }
-        latestSnapshot = cached.snapshot
+        _latestSnapshot = cached.snapshot
     }
 
     private func persistSnapshot(_ snapshot: AI4SDashboardSnapshot, expectedAccountGen: UInt64) {
@@ -254,8 +370,8 @@ public final class AI4SModelService {
             stateLock.unlock()
             return
         }
-        latestSnapshot = snapshot
-        lastErrorMessage = nil
+        _latestSnapshot = snapshot
+        _lastErrorMessage = nil
         stateLock.unlock()
 
         try? encoded.write(to: cacheURL, options: .atomic)
@@ -265,16 +381,28 @@ public final class AI4SModelService {
     }
 
     private func updateSnapshotInPlace(expectedAccountGen: UInt64, _ mutate: (inout AI4SDashboardSnapshot) -> Void) {
+        let username = SettingsManager.shared.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         stateLock.lock()
         guard accountGeneration == expectedAccountGen else {
             stateLock.unlock()
             return
         }
-        var current = latestSnapshot ?? AI4SDashboardSnapshot()
+        var current = _latestSnapshot ?? AI4SDashboardSnapshot()
         mutate(&current)
         current.lastSyncTime = Date()
+        _latestSnapshot = current
+        _lastErrorMessage = nil
+        let encoded: Data? = username.isEmpty ? nil : (try? JSONEncoder().encode(
+            AccountScopedAI4SCache(accountKey: Self.cacheAccountKey(for: username), snapshot: current)
+        ))
         stateLock.unlock()
-        persistSnapshot(current, expectedAccountGen: expectedAccountGen)
+
+        if let encoded {
+            try? encoded.write(to: cacheURL, options: .atomic)
+        }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .ai4sModelsDidUpdate, object: nil)
+        }
     }
 
     public func clearCache() {
@@ -284,14 +412,17 @@ public final class AI4SModelService {
         syncing = false
         refreshingQuota = false
         ssoInFlight = false
-        latestSnapshot = nil
-        lastErrorMessage = nil
-        let tasks = activeTasks
+        ssoGeneration &+= 1
+        _latestSnapshot = nil
+        _lastErrorMessage = nil
+        let tasks = Array(activeTasks.values)
         activeTasks.removeAll()
-        let streams = activeStreamHandles
+        let streams = Array(activeStreamHandles.values)
         activeStreamHandles.removeAll()
         let syncCompletions = pendingSyncCompletions
         pendingSyncCompletions.removeAll()
+        let quotaCompletions = pendingQuotaCompletions
+        pendingQuotaCompletions.removeAll()
         let ssoCompletions = pendingSSOCompletions
         pendingSSOCompletions.removeAll()
         SettingsManager.shared.ai4sSessionCookie = nil
@@ -305,6 +436,7 @@ public final class AI4SModelService {
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .ai4sModelsDidUpdate, object: nil)
             syncCompletions.forEach { $0(.failure(cancelled)) }
+            quotaCompletions.forEach { $0(.failure(cancelled)) }
             ssoCompletions.forEach { $0(.failure(cancelled)) }
         }
     }
@@ -321,15 +453,15 @@ public final class AI4SModelService {
         return accountGeneration == gen
     }
 
-    private func trackTask(_ task: URLSessionTask) {
+    private func trackTask(_ task: URLSessionTask, id: UUID) {
         stateLock.lock()
-        activeTasks.append(task)
+        activeTasks[id] = task
         stateLock.unlock()
     }
 
-    private func untrackTask(_ task: URLSessionTask) {
+    private func untrackTask(id: UUID) {
         stateLock.lock()
-        activeTasks.removeAll { $0 === task }
+        activeTasks.removeValue(forKey: id)
         stateLock.unlock()
     }
 
@@ -345,9 +477,9 @@ public final class AI4SModelService {
         if ns.domain == NSURLErrorDomain {
             switch URLError.Code(rawValue: ns.code) {
             case .timedOut:
-                return makeError("连接 AI4S 平台超时（172.31.243.207），请确认已连接校园网或校园 VPN", code: ns.code)
+                return makeError("连接 AI4S 平台超时（172.31.243.207），请检查校园网或 WebVPN 会话", code: ns.code)
             case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet:
-                return makeError("无法连接 AI4S 平台（172.31.243.207），请确认已连接校园网或校园 VPN", code: ns.code)
+                return makeError("无法连接 AI4S 平台（172.31.243.207），请检查校园网或 WebVPN 会话", code: ns.code)
             case .networkConnectionLost, .badServerResponse, .zeroByteResource, .cannotParseResponse:
                 return makeError("AI4S 服务端提前断开连接（空响应），请稍后重试", code: ns.code)
             case .cancelled:
@@ -480,18 +612,59 @@ public final class AI4SModelService {
         expectedAccountGen: UInt64,
         completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void
     ) {
+        guard canAccessCampus else {
+            completion(nil, nil, Self.campusRequired)
+            return
+        }
         guard isAccountCurrent(expectedAccountGen) else {
             completion(nil, nil, Self.makeError("账号已切换，请求已取消", code: NSURLErrorCancelled))
             return
         }
 
-        let task = httpSession.dataTask(with: request) { [weak self] data, response, error in
+        let taskId = UUID()
+        let isAI4S = request.url?.host == URL(string: Self.baseURLString)?.host
+        let vpn = isAI4S && usesWebVPN
+        var outgoing = request
+        if vpn {
+            guard let routed = WebVPNQuery.shared.routed(request) else {
+                completion(nil, nil, Self.vpnRequired)
+                return
+            }
+            outgoing = routed
+        }
+        if vpn { WebVPNQuery.shared.beginActivity() }
+        let task = httpSession.dataTask(with: outgoing) { [weak self] data, response, error in
+            defer { if vpn { WebVPNQuery.shared.endActivity() } }
             guard let self else { return }
+            self.untrackTask(id: taskId)
             let http = response as? HTTPURLResponse
             let nsErr = error as NSError?
             if nsErr?.code == NSURLErrorCancelled {
                 completion(nil, nil, error)
                 return
+            }
+            if isAI4S && !vpn && WebVPNQuery.unreachable(response, error) {
+                self.stateLock.lock()
+                self.vpnUntil = Date().addingTimeInterval(300)
+                self.stateLock.unlock()
+                // Only replay reads. A stream or mutation may already have been processed.
+                if request.httpMethod == "GET", request.url?.path.hasPrefix("/auth/") != true {
+                    self.authorizeVPN { ok in
+                        guard ok else { completion(nil, nil, Self.vpnRequired); return }
+                        self.executeWithRetry(request: request, allowRetry: false, maxAttempts: 1,
+                                              expectedAccountGen: expectedAccountGen, completion: completion)
+                    }
+                    return
+                }
+                completion(nil, nil, Self.vpnRequired)
+                return
+            }
+            if vpn, let http {
+                let html = http.mimeType == "text/html"
+                if (300..<400).contains(http.statusCode) || (html && http.statusCode == 200) {
+                    completion(nil, nil, Self.vpnRequired)
+                    return
+                }
             }
             if allowRetry && attempt < maxAttempts && Self.isRetryableEmptyResponse(error: error, response: http) {
                 let delay = 0.25 * Double(attempt)
@@ -509,31 +682,52 @@ public final class AI4SModelService {
             }
             completion(data, http, error)
         }
-        trackTask(task)
+        trackTask(task, id: taskId)
+        if attempt == 1, let path = request.url?.path,
+           path.hasSuffix("/v1/embeddings") || path.hasSuffix("/v1/rerank") {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .campusChatStarted, object: nil)
+            }
+        }
         task.resume()
     }
 
     // MARK: - 3-Hop CAS SSO Login
 
     public func loginViaCASTgc(completion: @escaping (Result<String, Error>) -> Void) {
-        let gen = currentAccountGen()
         stateLock.lock()
+        let gen = accountGeneration
         if ssoInFlight {
             pendingSSOCompletions.append(completion)
             stateLock.unlock()
             return
         }
         ssoInFlight = true
+        ssoGeneration &+= 1
+        let activeSSOGen = ssoGeneration
         pendingSSOCompletions = [completion]
         stateLock.unlock()
 
         func finishSSO(_ result: Result<String, Error>) {
             stateLock.lock()
+            guard ssoGeneration == activeSSOGen && accountGeneration == gen else {
+                stateLock.unlock()
+                return
+            }
             let callbacks = pendingSSOCompletions
             pendingSSOCompletions.removeAll()
             ssoInFlight = false
             stateLock.unlock()
             callbacks.forEach { $0(result) }
+        }
+
+        if usesWebVPN {
+            // The gateway owns the upstream service session. Never persist its
+            // Set-Cookie headers as direct AI4S credentials.
+            authorizeVPN { ok in
+                if ok { finishSSO(.success("")) } else { finishSSO(.failure(Self.vpnRequired)) }
+            }
+            return
         }
 
         guard let tgc = SettingsManager.shared.casTgcCookie?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -560,6 +754,12 @@ public final class AI4SModelService {
                 return
             }
 
+            if hop1Err != nil && self.usesWebVPN {
+                self.authorizeVPN { ok in
+                    if ok { finishSSO(.success("")) } else { finishSSO(.failure(Self.vpnRequired)) }
+                }
+                return
+            }
             if let hop1Err = hop1Err, hop1Resp == nil {
                 finishSSO(.failure(Self.friendlyError(from: hop1Err)))
                 return
@@ -573,6 +773,7 @@ public final class AI4SModelService {
             let rawCasLocation = hop1Resp?.value(forHTTPHeaderField: "Location")
             let casURL: URL
             if let raw = rawCasLocation, let resolved = self.resolveRedirectURL(raw, relativeTo: hop1URL),
+               resolved.scheme?.lowercased() == "https",
                resolved.host?.lowercased() == "cas.hfut.edu.cn" {
                 casURL = resolved
             } else if let fallback = URL(string: Self.fallbackCASLoginURL) {
@@ -653,7 +854,7 @@ public final class AI4SModelService {
             return
         }
         guard remainingHops > 0 else {
-            completion(.success(cookieHeader))
+            completion(.failure(Self.makeError("AI4S 登录重定向次数过多，请重试", code: 401)))
             return
         }
 
@@ -678,10 +879,15 @@ public final class AI4SModelService {
             }
 
             let updatedCookie = Self.mergeCookieHeader(existing: cookieHeader, from: resp, for: url)
-            if (301...303).contains(resp.statusCode) || resp.statusCode == 307 || resp.statusCode == 308,
-               let loc = resp.value(forHTTPHeaderField: "Location"),
-               let nextURL = self.resolveRedirectURL(loc, relativeTo: url),
-               nextURL.host == url.host {
+            if (301...303).contains(resp.statusCode) || resp.statusCode == 307 || resp.statusCode == 308 {
+                guard let loc = resp.value(forHTTPHeaderField: "Location"),
+                      let nextURL = self.resolveRedirectURL(loc, relativeTo: url),
+                      nextURL.scheme?.caseInsensitiveCompare(url.scheme ?? "") == .orderedSame,
+                      nextURL.host?.caseInsensitiveCompare(url.host ?? "") == .orderedSame,
+                      nextURL.port == url.port else {
+                    completion(.failure(Self.makeError("AI4S 票据校验被重定向拒绝，请重新统一身份认证", code: 401)))
+                    return
+                }
                 self.followAI4SCallback(
                     url: nextURL,
                     cookieHeader: updatedCookie,
@@ -692,7 +898,7 @@ public final class AI4SModelService {
                 return
             }
 
-            if (200...399).contains(resp.statusCode) {
+            if (200..<300).contains(resp.statusCode) {
                 completion(.success(updatedCookie))
             } else {
                 completion(.failure(Self.httpError(statusCode: resp.statusCode, data: nil)))
@@ -759,10 +965,10 @@ public final class AI4SModelService {
             return
         }
 
-        let maxAttempts = isIdempotent ? 3 : 2
+        let maxAttempts = isIdempotent ? 3 : 1
         executeWithRetry(
             request: req,
-            allowRetry: true,
+            allowRetry: isIdempotent,
             maxAttempts: maxAttempts,
             expectedAccountGen: expectedAccountGen
         ) { [weak self] data, response, error in
@@ -772,6 +978,18 @@ public final class AI4SModelService {
                 return
             }
             if let error = error, response == nil {
+                if self.usesWebVPN, allowReauth, method == "GET", (error as NSError).code == -2 {
+                    self.loginViaCASTgc { result in
+                        switch result {
+                        case .success:
+                            self.performAuthenticated(path: path, method: method, queryItems: queryItems,
+                                body: body, isIdempotent: isIdempotent, allowReauth: false,
+                                bearerAPIKey: bearerAPIKey, expectedAccountGen: expectedAccountGen, completion: completion)
+                        case .failure(let loginError): completion(.failure(loginError))
+                        }
+                    }
+                    return
+                }
                 completion(.failure(Self.friendlyError(from: error)))
                 return
             }
@@ -822,8 +1040,12 @@ public final class AI4SModelService {
     // MARK: - Dashboard Full Sync
 
     public func syncDashboard(forceSSO: Bool = false, completion: ((Result<AI4SDashboardSnapshot, Error>) -> Void)? = nil) {
-        let gen = currentAccountGen()
+        guard canAccessCampus else {
+            DispatchQueue.main.async { completion?(.failure(Self.campusRequired)) }
+            return
+        }
         stateLock.lock()
+        let gen = accountGeneration
         if syncing {
             if let completion { pendingSyncCompletions.append(completion) }
             stateLock.unlock()
@@ -843,9 +1065,9 @@ public final class AI4SModelService {
             }
             syncing = false
             if case .failure(let err) = result {
-                lastErrorMessage = err.localizedDescription
+                _lastErrorMessage = err.localizedDescription
             } else {
-                lastErrorMessage = nil
+                _lastErrorMessage = nil
             }
             let callbacks = pendingSyncCompletions
             pendingSyncCompletions.removeAll()
@@ -870,8 +1092,15 @@ public final class AI4SModelService {
                 case .failure(let err):
                     finish(.failure(err))
                 case .success(let userData):
-                    let profile = try? JSONDecoder().decode(AI4SUserProfile.self, from: userData)
-                    self.fetchAllDashboardSections(user: profile, expectedAccountGen: gen) { snapshot in
+                    guard let profile = try? JSONDecoder().decode(AI4SUserProfile.self, from: userData) else {
+                        finish(.failure(Self.makeError("AI4S 用户信息解析失败，已保留本地缓存", code: -2)))
+                        return
+                    }
+                    self.fetchAllDashboardSections(user: profile, expectedAccountGen: gen) { snapshot, succeededSections in
+                        if succeededSections == 0 {
+                            finish(.failure(Self.makeError("AI4S 各项数据拉取失败，已保留本地缓存", code: -2)))
+                            return
+                        }
                         self.persistSnapshot(snapshot, expectedAccountGen: gen)
                         finish(.success(snapshot))
                     }
@@ -880,7 +1109,10 @@ public final class AI4SModelService {
         }
 
         let savedCookie = (SettingsManager.shared.ai4sSessionCookie ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if forceSSO || savedCookie.isEmpty {
+        let requiresLogin = usesWebVPN
+            ? !WebVPNQuery.shared.hasSession || (forceSSO && !(SettingsManager.shared.casTgcCookie ?? "").isEmpty)
+            : forceSSO || savedCookie.isEmpty
+        if requiresLogin {
             loginViaCASTgc { res in
                 switch res {
                 case .success:
@@ -897,10 +1129,11 @@ public final class AI4SModelService {
     private func fetchAllDashboardSections(
         user: AI4SUserProfile?,
         expectedAccountGen: UInt64,
-        completion: @escaping (AI4SDashboardSnapshot) -> Void
+        completion: @escaping (AI4SDashboardSnapshot, Int) -> Void
     ) {
         let lock = NSLock()
         var snapshot = AI4SDashboardSnapshot(user: user, lastSyncTime: Date())
+        var succeededSections = 0
         let group = DispatchGroup()
 
         let startDate = AI4SNumberFormatter.beijingDateString(daysAgo: 29)
@@ -910,7 +1143,7 @@ public final class AI4SModelService {
         group.enter()
         performAuthenticated(path: "/endpoints", expectedAccountGen: expectedAccountGen) { res in
             if case .success(let data) = res, let obj = try? JSONDecoder().decode(AI4SEndpoints.self, from: data) {
-                lock.lock(); snapshot.endpoints = obj; lock.unlock()
+                lock.lock(); snapshot.endpoints = obj; succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -919,7 +1152,7 @@ public final class AI4SModelService {
         group.enter()
         performAuthenticated(path: "/v2/resource-billing/my-affiliation", expectedAccountGen: expectedAccountGen) { res in
             if case .success(let data) = res, let obj = try? JSONDecoder().decode(AI4SAffiliationResponse.self, from: data) {
-                lock.lock(); snapshot.affiliations = obj.groups; lock.unlock()
+                lock.lock(); snapshot.affiliations = obj.groups; succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -928,7 +1161,7 @@ public final class AI4SModelService {
         group.enter()
         performAuthenticated(path: "/v2/billing/me", expectedAccountGen: expectedAccountGen) { res in
             if case .success(let data) = res, let obj = try? JSONDecoder().decode(AI4SBillingQuota.self, from: data) {
-                lock.lock(); snapshot.billing = obj; lock.unlock()
+                lock.lock(); snapshot.billing = obj; succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -957,6 +1190,7 @@ public final class AI4SModelService {
                     lock.lock()
                     snapshot.usageSummary30d = obj.summary
                     snapshot.dailyUsage30d = obj.items.sorted { $0.date < $1.date }
+                    succeededSections += 1
                     lock.unlock()
                 }
                 group.leave()
@@ -986,7 +1220,7 @@ public final class AI4SModelService {
                 expectedAccountGen: expectedAccountGen
             ) { res in
                 if case .success(let data) = res, let obj = try? JSONDecoder().decode(AI4SRouteBreakdownResponse.self, from: data) {
-                    lock.lock(); snapshot.topRouteUsage = obj.items; lock.unlock()
+                    lock.lock(); snapshot.topRouteUsage = obj.items; succeededSections += 1; lock.unlock()
                 }
                 group.leave()
             }
@@ -1000,7 +1234,7 @@ public final class AI4SModelService {
             expectedAccountGen: expectedAccountGen
         ) { res in
             if case .success(let data) = res, let env = try? JSONDecoder().decode(AI4SItemsEnvelope<AI4SAPIKey>.self, from: data) {
-                lock.lock(); snapshot.apiKeys = env.items; lock.unlock()
+                lock.lock(); snapshot.apiKeys = env.items; succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -1013,7 +1247,7 @@ public final class AI4SModelService {
             expectedAccountGen: expectedAccountGen
         ) { res in
             if case .success(let data) = res, let env = try? JSONDecoder().decode(AI4SItemsEnvelope<AI4SModelItem>.self, from: data) {
-                lock.lock(); snapshot.myModels = env.items; lock.unlock()
+                lock.lock(); snapshot.myModels = env.items; succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -1022,7 +1256,7 @@ public final class AI4SModelService {
         group.enter()
         performAuthenticated(path: "/v1/models", expectedAccountGen: expectedAccountGen) { res in
             if case .success(let data) = res, let env = try? JSONDecoder().decode(AI4SInferenceModelListResponse.self, from: data) {
-                lock.lock(); snapshot.inferenceModelIds = env.data.map(\.id); lock.unlock()
+                lock.lock(); snapshot.inferenceModelIds = env.data.map(\.id); succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -1031,7 +1265,7 @@ public final class AI4SModelService {
         group.enter()
         performAuthenticated(path: "/v2/model-access-requests/catalog", expectedAccountGen: expectedAccountGen) { res in
             if case .success(let data) = res, let env = try? JSONDecoder().decode(AI4SItemsEnvelope<AI4SModelAccessCatalogItem>.self, from: data) {
-                lock.lock(); snapshot.accessCatalog = env.items; lock.unlock()
+                lock.lock(); snapshot.accessCatalog = env.items; succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -1040,7 +1274,7 @@ public final class AI4SModelService {
         group.enter()
         performAuthenticated(path: "/v2/model-access-requests", expectedAccountGen: expectedAccountGen) { res in
             if case .success(let data) = res, let env = try? JSONDecoder().decode(AI4SItemsEnvelope<AI4SModelAccessRequestItem>.self, from: data) {
-                lock.lock(); snapshot.accessRequests = env.items; lock.unlock()
+                lock.lock(); snapshot.accessRequests = env.items; succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -1049,7 +1283,7 @@ public final class AI4SModelService {
         group.enter()
         performAuthenticated(path: "/v2/billing/quota-requests", expectedAccountGen: expectedAccountGen) { res in
             if case .success(let data) = res, let env = try? JSONDecoder().decode(AI4SItemsEnvelope<AI4SQuotaRequestItem>.self, from: data) {
-                lock.lock(); snapshot.quotaRequests = env.items; lock.unlock()
+                lock.lock(); snapshot.quotaRequests = env.items; succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -1058,7 +1292,7 @@ public final class AI4SModelService {
         group.enter()
         performAuthenticated(path: "/v2/billing/my-model-payment-groups", expectedAccountGen: expectedAccountGen) { res in
             if case .success(let data) = res, let env = try? JSONDecoder().decode(AI4SItemsEnvelope<AI4SPaymentGroup>.self, from: data) {
-                lock.lock(); snapshot.paymentGroups = env.items; lock.unlock()
+                lock.lock(); snapshot.paymentGroups = env.items; succeededSections += 1; lock.unlock()
             }
             group.leave()
         }
@@ -1079,13 +1313,17 @@ public final class AI4SModelService {
                 lock.lock()
                 snapshot.feeBills = resp.items
                 snapshot.feeBillsTotalAmount = resp.summary?.totalAmount
+                succeededSections += 1
                 lock.unlock()
             }
             group.leave()
         }
 
         group.notify(queue: .global(qos: .userInitiated)) {
-            completion(snapshot)
+            lock.lock()
+            let count = succeededSections
+            lock.unlock()
+            completion(snapshot, count)
         }
     }
 
@@ -1093,9 +1331,13 @@ public final class AI4SModelService {
 
     /// 轻量刷新 AI4S 每日 Token 配额：若尚无快照则自动执行一次完整同步；否则仅请求 `GET /v2/billing/me`。
     public func refreshQuotaQuick(completion: ((Result<AI4SBillingQuota, Error>) -> Void)? = nil) {
+        guard canAccessCampus else {
+            DispatchQueue.main.async { completion?(.failure(Self.campusRequired)) }
+            return
+        }
         let hasCas = !(SettingsManager.shared.casTgcCookie ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasSession = !(SettingsManager.shared.ai4sSessionCookie ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard hasCas || hasSession else {
+        guard hasCas || hasSession || WebVPNQuery.shared.hasSession else {
             let err = Self.makeError("尚未登录学校统一身份认证 (CAS)", code: 401)
             DispatchQueue.main.async {
                 completion?(.failure(err))
@@ -1103,15 +1345,19 @@ public final class AI4SModelService {
             return
         }
 
-        let gen = currentAccountGen()
         stateLock.lock()
-        let needsFullSync = (latestSnapshot == nil)
+        let gen = accountGeneration
+        let needsFullSync = (_latestSnapshot == nil)
         if !needsFullSync && refreshingQuota {
+            if let completion {
+                pendingQuotaCompletions.append(completion)
+            }
             stateLock.unlock()
             return
         }
         if !needsFullSync {
             refreshingQuota = true
+            pendingQuotaCompletions = completion.map { [$0] } ?? []
         }
         stateLock.unlock()
 
@@ -1140,7 +1386,13 @@ public final class AI4SModelService {
         ) { [weak self] res in
             guard let self else { return }
             self.stateLock.lock()
+            guard self.accountGeneration == gen else {
+                self.stateLock.unlock()
+                return
+            }
             self.refreshingQuota = false
+            let completions = self.pendingQuotaCompletions
+            self.pendingQuotaCompletions.removeAll()
             self.stateLock.unlock()
 
             let mapped = res.flatMap { self.decodeJSON(AI4SBillingQuota.self, from: $0) }
@@ -1150,7 +1402,7 @@ public final class AI4SModelService {
                 }
             }
             DispatchQueue.main.async {
-                completion?(mapped)
+                completions.forEach { $0(mapped) }
             }
         }
     }
@@ -1433,6 +1685,10 @@ public final class AI4SModelService {
         onDelta: @escaping (AI4SSSEEvent) -> Void,
         onCompletion: @escaping (Result<AI4SUsageSummary?, Error>) -> Void
     ) -> AI4SStreamHandle {
+        guard canAccessCampus else {
+            DispatchQueue.main.async { onCompletion(.failure(Self.campusRequired)) }
+            return AI4SStreamHandle(onCancel: {})
+        }
         var payloadMessages: [[String: String]] = []
         for msg in messages {
             let trimmed = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1466,6 +1722,13 @@ public final class AI4SModelService {
             return AI4SStreamHandle(onCancel: {})
         }
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if usesWebVPN {
+            guard let routed = WebVPNQuery.shared.routed(req) else {
+                DispatchQueue.main.async { onCompletion(.failure(Self.vpnRequired)) }
+                return AI4SStreamHandle(onCancel: {})
+            }
+            req = routed
+        }
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 60.0
@@ -1473,16 +1736,60 @@ public final class AI4SModelService {
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
 
-        let delegate = AI4SSSEStreamDelegate(onDelta: onDelta, onCompletion: onCompletion)
+        let viaVPN = req.url?.host == WebVPN.gateway
+        if viaVPN { WebVPNQuery.shared.beginActivity() }
+        let streamId = UUID()
+        final class StreamCleanupBox: @unchecked Sendable {
+            let lock = NSLock()
+            var session: URLSession?
+            var finished = false
+        }
+        let cleanupBox = StreamCleanupBox()
+        let finishCleanup: (Bool) -> Void = { [weak self] invalidateImmediately in
+            cleanupBox.lock.lock()
+            let alreadyDone = cleanupBox.finished
+            cleanupBox.finished = true
+            let sess = cleanupBox.session
+            cleanupBox.session = nil
+            cleanupBox.lock.unlock()
+
+            if let self {
+                self.stateLock.lock()
+                self.activeStreamHandles.removeValue(forKey: streamId)
+                self.stateLock.unlock()
+            }
+            if !alreadyDone && viaVPN { WebVPNQuery.shared.endActivity() }
+            if !alreadyDone, let sess {
+                if invalidateImmediately {
+                    sess.invalidateAndCancel()
+                } else {
+                    sess.finishTasksAndInvalidate()
+                }
+            }
+        }
+
+        let delegate = AI4SSSEStreamDelegate(
+            onDelta: onDelta,
+            onCompletion: { result in
+                finishCleanup(false)
+                onCompletion(result)
+            }
+        )
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        cleanupBox.lock.lock()
+        cleanupBox.session = session
+        cleanupBox.lock.unlock()
         let task = session.dataTask(with: req)
         let handle = AI4SStreamHandle {
             task.cancel()
-            session.invalidateAndCancel()
+            finishCleanup(true)
         }
         stateLock.lock()
-        activeStreamHandles.append(handle)
+        activeStreamHandles[streamId] = handle
         stateLock.unlock()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .campusChatStarted, object: nil)
+        }
         task.resume()
         return handle
     }
@@ -1572,7 +1879,7 @@ public final class AI4SModelService {
                         if let s = row["document"] as? String {
                             return s
                         }
-                        return idx < documents.count ? documents[idx] : ""
+                        return (0..<documents.count).contains(idx) ? documents[idx] : ""
                     }()
                     return AI4SRerankResultItem(index: idx, document: docText, relevanceScore: score)
                 }.sorted { $0.relevanceScore > $1.relevanceScore }

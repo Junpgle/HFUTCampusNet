@@ -26,6 +26,8 @@ HFUTCampusNet.app/
 # 临时文件与脚本
 /tmp/
 *.log
+__pycache__/
+*.pyc
 
 # .NET / WPF 构建产物（Windows 端）
 HFUTCampusNet-Windows/bin/

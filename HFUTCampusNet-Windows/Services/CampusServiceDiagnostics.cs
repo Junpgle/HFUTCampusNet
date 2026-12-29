@@ -387,7 +387,7 @@ public sealed class CampusDiagnosticsRunner
                 var bytes = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
                 if (bytes.Length > 0)
                 {
-                    bodyPreview = Encoding.UTF8.GetString(bytes, 0, Math.Min(4096, bytes.Length));
+                    bodyPreview = Encoding.UTF8.GetString(bytes, 0, Math.Min(65536, bytes.Length));
                 }
             }
             catch { }

@@ -583,9 +583,13 @@ public class CampusHistoryManager {
         // Bind the sample to the account that produced it before crossing onto the
         // history queue. A delayed callback must not land in a newly active account.
         let targetAccountKey = Self.flowAccountKey(for: SettingsManager.shared.portalUsername)
+        let observedToday = CourseCalendarHelper.dateString(from: observedAt)
+        let todayOnlineMB = CampusNetworkClient.onlineDevicesSnapshot
+            .filter { $0.loginTime.hasPrefix(observedToday) }
+            .reduce(0.0) { $0 + $1.usedFlowMB }
         queue.async {
             guard self.activeFlowAccountKey == targetAccountKey else { return }
-            let today = CourseCalendarHelper.dateString(from: observedAt)
+            let today = observedToday
             let currentDay = self.todayString()
             // 网关月累计值在请求过程中遇到月初重置时可能已经过期；不要把上月值写入本月历史。
             guard today.prefix(7) == currentDay.prefix(7) else { return }
@@ -607,9 +611,6 @@ public class CampusHistoryManager {
                 if let b = balRMB { record.balanceRMB = b }
 
                 // 计算今日新增消耗
-                let todayOnlineMB = CampusNetworkClient.shared.latestData.onlineDevices
-                    .filter { $0.loginTime.hasPrefix(today) }
-                    .reduce(0.0) { $0 + $1.usedFlowMB }
 
                 let isMonthlyReset = today.hasSuffix("-01") && totalMB < record.startOfDayUsedMB * 0.5
                 let effectiveTotalMB = isMonthlyReset ? totalMB : max(totalMB, record.totalUsedMB, prevMonthFloorMB)
@@ -637,9 +638,6 @@ public class CampusHistoryManager {
             } else {
                 // 今日首次记录：仅当上一条记录为昨天 (gap == 1) 时直接将今日起点对齐到昨日末尾；
                 // 若存在多日断档 (gap > 1)，今日起点取 max(prev.totalUsedMB, effectiveTotalMB - todayOnlineMB)，断档期流量交由 reconcileContinuity 均摊到断档日
-                let todayOnlineMB = CampusNetworkClient.shared.latestData.onlineDevices
-                    .filter { $0.loginTime.hasPrefix(today) }
-                    .reduce(0.0) { $0 + $1.usedFlowMB }
                 let isMonthlyReset = today.hasSuffix("-01") && totalMB < prevMonthFloorMB * 0.5
                 let effectiveTotalMB = isMonthlyReset ? totalMB : max(totalMB, prevMonthFloorMB)
                 var startMB = isMonthlyReset ? max(0.0, effectiveTotalMB - todayOnlineMB) : max(prevMonthFloorMB, effectiveTotalMB - todayOnlineMB)
@@ -702,6 +700,12 @@ public class CampusHistoryManager {
     // MARK: - 记录宿舍电费
 
     public func recordElectricity(_ data: ElectricityData) {
+        let expectedDormKey = Self.electricityDormKey(
+            campus: SettingsManager.shared.dormCampus,
+            building: SettingsManager.shared.dormBuilding,
+            room: SettingsManager.shared.dormRoom,
+            endNumber: SettingsManager.shared.dormEndNumber
+        )
         queue.async {
             guard let bal = data.balanceRMB else { return }
             let dormKey = Self.electricityDormKey(
@@ -710,6 +714,7 @@ public class CampusHistoryManager {
                 room: data.room,
                 endNumber: data.endNumber
             )
+            guard dormKey == expectedDormKey else { return }
             self.store.activateElectricityHistory(for: dormKey)
 
             let today = self.todayString()
@@ -749,7 +754,10 @@ public class CampusHistoryManager {
                 self.store.electricityRecords[idx] = record
             } else {
                 // 今日首次记录：优先以前一日末尾记录的剩余电费/电量作为今日起始基准
-                let prevRecord = self.store.electricityRecords.sorted { $0.dateString < $1.dateString }.last
+                let prevRecord = self.store.electricityRecords
+                    .filter { $0.dateString < today }
+                    .sorted { $0.dateString < $1.dateString }
+                    .last
                 let startBal: Double
                 let initialCost: Double
                 if let prevBal = prevRecord?.balanceRMB, bal <= prevBal {
@@ -809,7 +817,7 @@ public class CampusHistoryManager {
         let recorded = queue.sync {
             store.flowRecords.first(where: { $0.dateString == today })?.dailyDeltaMB ?? 0.0
         }
-        let onlineToday = CampusNetworkClient.shared.latestData.onlineDevices
+        let onlineToday = CampusNetworkClient.onlineDevicesSnapshot
             .filter { $0.loginTime.hasPrefix(today) }
             .reduce(0.0) { $0 + $1.usedFlowMB }
         return max(recorded, onlineToday)
@@ -994,27 +1002,35 @@ public class CampusHistoryManager {
     // MARK: - 辅助解析器
 
     private func parseFlowToMB(_ str: String) -> Double? {
-        let upper = str.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if upper.hasSuffix("G") || upper.hasSuffix("GB") {
-            let numStr = upper.replacingOccurrences(of: "GB", with: "").replacingOccurrences(of: "G", with: "").trimmingCharacters(in: .whitespaces)
-            if let val = Double(numStr) { return val * 1024.0 }
-        } else if upper.hasSuffix("M") || upper.hasSuffix("MB") {
-            let numStr = upper.replacingOccurrences(of: "MB", with: "").replacingOccurrences(of: "M", with: "").trimmingCharacters(in: .whitespaces)
-            if let val = Double(numStr) { return val }
-        } else if upper.hasSuffix("K") || upper.hasSuffix("KB") {
-            let numStr = upper.replacingOccurrences(of: "KB", with: "").replacingOccurrences(of: "K", with: "").trimmingCharacters(in: .whitespaces)
-            if let val = Double(numStr) { return val / 1024.0 }
-        } else if let val = Double(upper) {
-            return val
+        let upper = str.replacingOccurrences(of: ",", with: "").uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        func finiteNonNegative(_ v: Double?) -> Double? {
+            guard let v, v.isFinite, v >= 0 else { return nil }
+            return v
         }
-        return nil
+        if upper.hasSuffix("GB") {
+            return finiteNonNegative(Double(upper.dropLast(2).trimmingCharacters(in: .whitespaces))).map { $0 * 1024.0 }
+        } else if upper.hasSuffix("G") {
+            return finiteNonNegative(Double(upper.dropLast(1).trimmingCharacters(in: .whitespaces))).map { $0 * 1024.0 }
+        } else if upper.hasSuffix("MB") {
+            return finiteNonNegative(Double(upper.dropLast(2).trimmingCharacters(in: .whitespaces)))
+        } else if upper.hasSuffix("M") {
+            return finiteNonNegative(Double(upper.dropLast(1).trimmingCharacters(in: .whitespaces)))
+        } else if upper.hasSuffix("KB") {
+            return finiteNonNegative(Double(upper.dropLast(2).trimmingCharacters(in: .whitespaces))).map { $0 / 1024.0 }
+        } else if upper.hasSuffix("K") {
+            return finiteNonNegative(Double(upper.dropLast(1).trimmingCharacters(in: .whitespaces))).map { $0 / 1024.0 }
+        } else {
+            return finiteNonNegative(Double(upper))
+        }
     }
 
     private func parseRMB(_ str: String) -> Double? {
         let clean = str.replacingOccurrences(of: "元", with: "")
             .replacingOccurrences(of: "¥", with: "")
             .replacingOccurrences(of: "￥", with: "")
+            .replacingOccurrences(of: ",", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return Double(clean)
+        guard let val = Double(clean), val.isFinite else { return nil }
+        return val
     }
 }

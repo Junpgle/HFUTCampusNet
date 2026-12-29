@@ -78,7 +78,11 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
             Content = _contentStack
         };
 
-        ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(RefreshView);
+        ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(() =>
+        {
+            _lastTab = -1;
+            RefreshView();
+        });
         RefreshView();
     }
 
@@ -637,8 +641,11 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
 
         var root = new StackPanel();
 
-        double passedRatio = prog.RequiredCredits > 0 ? Math.Clamp(prog.PassedCredits / prog.RequiredCredits, 0, 1) : 0;
-        double projectedRatio = prog.RequiredCredits > 0 ? Math.Clamp((prog.PassedCredits + prog.TakingCredits) / prog.RequiredCredits, 0, 1) : 0;
+        double safeRequired = double.IsFinite(prog.RequiredCredits) ? prog.RequiredCredits : 0;
+        double safePassed = double.IsFinite(prog.PassedCredits) ? prog.PassedCredits : 0;
+        double safeTaking = double.IsFinite(prog.TakingCredits) ? prog.TakingCredits : 0;
+        double passedRatio = safeRequired > 0 ? Math.Clamp(safePassed / safeRequired, 0, 1) : 0;
+        double projectedRatio = safeRequired > 0 ? Math.Clamp((safePassed + safeTaking) / safeRequired, 0, 1) : 0;
 
         var summary = new StackPanel();
         var top = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
@@ -794,8 +801,11 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
 
     private DockPanel BuildProgramModuleHeader(ProgramModuleItem item, bool isTopLevel)
     {
-        double passedRatio = item.RequiredCredits > 0 ? Math.Clamp(item.PassedCredits / item.RequiredCredits, 0, 1) : 0;
-        double projRatio = item.RequiredCredits > 0 ? Math.Clamp((item.PassedCredits + item.TakingCredits) / item.RequiredCredits, 0, 1) : 0;
+        double safeRequired = double.IsFinite(item.RequiredCredits) ? item.RequiredCredits : 0;
+        double safePassed = double.IsFinite(item.PassedCredits) ? item.PassedCredits : 0;
+        double safeTaking = double.IsFinite(item.TakingCredits) ? item.TakingCredits : 0;
+        double passedRatio = safeRequired > 0 ? Math.Clamp(safePassed / safeRequired, 0, 1) : 0;
+        double projRatio = safeRequired > 0 ? Math.Clamp((safePassed + safeTaking) / safeRequired, 0, 1) : 0;
         var (statusText, statusColor) = ModuleStatusBadge(item);
 
         var row = new DockPanel { LastChildFill = true, HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -1090,6 +1100,8 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
 
     private Border CreateDualProgressBar(double passedRatio, double projectedRatio, double height)
     {
+        double safePassedRatio = double.IsFinite(passedRatio) ? Math.Clamp(passedRatio, 0, 1) : 0;
+        double safeProjectedRatio = double.IsFinite(projectedRatio) ? Math.Clamp(projectedRatio, 0, 1) : 0;
         var track = new Border
         {
             Height = height,
@@ -1121,8 +1133,8 @@ public sealed class CampusAcademicView : System.Windows.Controls.UserControl
         track.SizeChanged += (_, _) =>
         {
             double w = track.ActualWidth;
-            projBar.Width = projectedRatio > 0 ? Math.Max(height, w * projectedRatio) : 0;
-            passBar.Width = passedRatio > 0 ? Math.Max(height, w * passedRatio) : 0;
+            projBar.Width = safeProjectedRatio > 0 ? Math.Max(height, w * safeProjectedRatio) : 0;
+            passBar.Width = safePassedRatio > 0 ? Math.Max(height, w * safePassedRatio) : 0;
         };
         return track;
     }

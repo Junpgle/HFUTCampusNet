@@ -39,6 +39,8 @@ if exist "publish\release_pkg" rmdir /s /q "publish\release_pkg"
 mkdir "publish\release_pkg"
 copy /y "publish\win-x64-standalone\HFUTCampusNet.exe" "publish\release_pkg\HFUTCampusNet.exe" >nul
 copy /y "publish\win-x64-lightweight\HFUTCampusNet.exe" "publish\release_pkg\HFUTCampusNet-Lightweight.exe" >nul
+if exist "..\README.md" copy /y "..\README.md" "publish\release_pkg\README.md" >nul
+if exist "..\LICENSE" copy /y "..\LICENSE" "publish\release_pkg\LICENSE" >nul
 
 powershell -NoProfile -Command "Compress-Archive -Path 'publish\release_pkg\*' -DestinationPath 'HFUTCampusNet-Windows-x64.zip' -Force"
 

@@ -52,21 +52,30 @@ public static class OneFormRankService
     private const string DataEndpoint =
         "/api/generalform-stu/grcg/cgml/getStucgml?cgType=&type=2&startNd=&endNd=";
 
+    private static bool IsSameAccountContext(string expectedAccountKey, string expectedTgc) =>
+        string.Equals(AccountScope.CurrentKey, expectedAccountKey, StringComparison.Ordinal) &&
+        (string.IsNullOrEmpty(expectedTgc) ||
+         string.Equals(CampusDiagnosticsRunner.NormalizeTgcValue(SettingsManager.Shared.CasTgcCookie), expectedTgc, StringComparison.Ordinal));
+
     /// <summary>拉取排名数据；无 TGC 或鉴权失败返回 null（调用方保留旧排名即可）。</summary>
     public static async Task<OneFormRankPayload?> FetchAsync()
     {
+        var expectedAccountKey = AccountScope.CurrentKey;
+        var expectedTgc = CampusDiagnosticsRunner.NormalizeTgcValue(SettingsManager.Shared.CasTgcCookie);
         var cached = SettingsManager.Shared.OneFormAuthToken?.Trim();
         if (!string.IsNullOrEmpty(cached))
         {
-            var payload = await RequestDataAsync(cached!, allowRetry: true).ConfigureAwait(false);
+            var payload = await RequestDataAsync(cached!, allowRetry: true, expectedAccountKey, expectedTgc).ConfigureAwait(false);
             if (payload != null) return payload;
         }
 
-        var token = await ObtainTokenAsync().ConfigureAwait(false);
+        var token = await ObtainTokenAsync(expectedAccountKey, expectedTgc).ConfigureAwait(false);
         if (string.IsNullOrEmpty(token)) return null;
+        if (!IsSameAccountContext(expectedAccountKey, expectedTgc)) return null;
 
         SettingsManager.Shared.OneFormAuthToken = token;
-        return await RequestDataAsync(token!, allowRetry: false).ConfigureAwait(false);
+        SettingsManager.Shared.Save();
+        return await RequestDataAsync(token!, allowRetry: false, expectedAccountKey, expectedTgc).ConfigureAwait(false);
     }
 
     private static HttpClient CreateClient(bool withCookies = false)
@@ -78,10 +87,10 @@ public static class OneFormRankService
             AllowAutoRedirect = false,
             ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
         };
-        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
+        return new HttpClient(new WebVPNQueryHandler(handler)) { Timeout = TimeSpan.FromSeconds(20) };
     }
 
-    private static async Task<OneFormRankPayload?> RequestDataAsync(string token, bool allowRetry)
+    private static async Task<OneFormRankPayload?> RequestDataAsync(string token, bool allowRetry, string expectedAccountKey, string expectedTgc)
     {
         var raw = token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
             ? token.Substring(7)
@@ -98,28 +107,42 @@ public static class OneFormRankService
             req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
 
             using var resp = await client.SendAsync(req).ConfigureAwait(false);
+            if (!IsSameAccountContext(expectedAccountKey, expectedTgc)) return null;
             var status = (int)resp.StatusCode;
 
             if (status == 401 || status == 403 || status != 200)
             {
                 if (!allowRetry) return null;
                 SettingsManager.Shared.OneFormAuthToken = null;
-                var newToken = await ObtainTokenAsync().ConfigureAwait(false);
-                if (string.IsNullOrEmpty(newToken)) return null;
+                var newToken = await ObtainTokenAsync(expectedAccountKey, expectedTgc).ConfigureAwait(false);
+                if (!IsSameAccountContext(expectedAccountKey, expectedTgc)) return null;
+                if (string.IsNullOrEmpty(newToken))
+                {
+                    SettingsManager.Shared.Save();
+                    return null;
+                }
                 SettingsManager.Shared.OneFormAuthToken = newToken;
-                return await RequestDataAsync(newToken!, allowRetry: false).ConfigureAwait(false);
+                SettingsManager.Shared.Save();
+                return await RequestDataAsync(newToken!, allowRetry: false, expectedAccountKey, expectedTgc).ConfigureAwait(false);
             }
 
             var text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            if (!IsSameAccountContext(expectedAccountKey, expectedTgc)) return null;
             var payload = ParseRankJson(text);
             if (payload != null) return payload;
 
             if (!allowRetry) return null;
             SettingsManager.Shared.OneFormAuthToken = null;
-            var retryToken = await ObtainTokenAsync().ConfigureAwait(false);
-            if (string.IsNullOrEmpty(retryToken)) return null;
+            var retryToken = await ObtainTokenAsync(expectedAccountKey, expectedTgc).ConfigureAwait(false);
+            if (!IsSameAccountContext(expectedAccountKey, expectedTgc)) return null;
+            if (string.IsNullOrEmpty(retryToken))
+            {
+                SettingsManager.Shared.Save();
+                return null;
+            }
             SettingsManager.Shared.OneFormAuthToken = retryToken;
-            return await RequestDataAsync(retryToken!, allowRetry: false).ConfigureAwait(false);
+            SettingsManager.Shared.Save();
+            return await RequestDataAsync(retryToken!, allowRetry: false, expectedAccountKey, expectedTgc).ConfigureAwait(false);
         }
         catch
         {
@@ -128,33 +151,33 @@ public static class OneFormRankService
     }
 
     /// <summary>用 CAS TGC 走 OAuth2 授权码流程换 oneform access_token。</summary>
-    private static async Task<string?> ObtainTokenAsync()
+    private static async Task<string?> ObtainTokenAsync(string expectedAccountKey, string expectedTgc)
     {
-        var tgc = SettingsManager.Shared.CasTgcCookie?.Trim();
+        var tgc = CampusDiagnosticsRunner.NormalizeTgcValue(SettingsManager.Shared.CasTgcCookie);
         if (string.IsNullOrEmpty(tgc)) return null;
 
         var authUrl =
             $"{CasAuthorizeURL}?response_type=code&client_id={ClientId}&redirect_uri={Uri.EscapeDataString(RedirectURL)}";
 
-        var cookies = new CookieContainer();
-        cookies.Add(new Cookie("CASTGC", tgc!, "/", "cas.hfut.edu.cn"));
-        cookies.Add(new Cookie("TGC", tgc!, "/cas", "cas.hfut.edu.cn"));
-
-        var handler = new HttpClientHandler
-        {
-            UseCookies = true,
-            CookieContainer = cookies,
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 20,
-            ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
-        };
-
-        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
-        using var req = new HttpRequestMessage(HttpMethod.Get, authUrl);
-        req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-
         try
         {
+            var cookies = new CookieContainer();
+            cookies.Add(new Cookie("CASTGC", tgc, "/", "cas.hfut.edu.cn"));
+            cookies.Add(new Cookie("TGC", tgc, "/cas", "cas.hfut.edu.cn"));
+
+            var handler = new HttpClientHandler
+            {
+                UseCookies = true,
+                CookieContainer = cookies,
+                AllowAutoRedirect = true,
+                MaxAutomaticRedirections = 20,
+                ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
+            };
+
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
+            using var req = new HttpRequestMessage(HttpMethod.Get, authUrl);
+            req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+
             using var resp = await client.SendAsync(req).ConfigureAwait(false);
             var finalUrl = resp.RequestMessage?.RequestUri?.ToString() ?? "";
             var code = ExtractCode(finalUrl);
@@ -169,9 +192,11 @@ public static class OneFormRankService
                 code = ExtractCode(secondUrl);
                 if (string.IsNullOrEmpty(code))
                 {
-                    if (secondUrl.Contains("/login", StringComparison.OrdinalIgnoreCase))
+                    if (secondUrl.Contains("/login", StringComparison.OrdinalIgnoreCase) &&
+                        IsSameAccountContext(expectedAccountKey, expectedTgc))
                     {
                         SettingsManager.Shared.CasTgcCookie = null;
+                        SettingsManager.Shared.Save();
                     }
                     return null;
                 }
@@ -213,7 +238,7 @@ public static class OneFormRankService
 
             if (root.ValueKind != JsonValueKind.Object) return null;
             if (!root.TryGetProperty("code", out var codeElem)) return null;
-            if (codeElem.ValueKind != JsonValueKind.Number || codeElem.GetInt32() != 1) return null;
+            if (codeElem.ValueKind != JsonValueKind.Number || !codeElem.TryGetInt32(out var codeVal) || codeVal != 1) return null;
             if (!root.TryGetProperty("data", out var dataElem) || dataElem.ValueKind != JsonValueKind.Object)
                 return null;
 
@@ -245,7 +270,8 @@ public static class OneFormRankService
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return null;
             if (!root.TryGetProperty("code", out var codeElem) ||
-                codeElem.ValueKind != JsonValueKind.Number || codeElem.GetInt32() != 1)
+                codeElem.ValueKind != JsonValueKind.Number ||
+                !codeElem.TryGetInt32(out var codeVal) || codeVal != 1)
             {
                 return null;
             }

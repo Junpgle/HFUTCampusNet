@@ -1,7 +1,7 @@
 # 📶 HFUTCampusNet
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v3.1.0-brightgreen.svg?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v3.2.0-brightgreen.svg?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Platform-macOS%2012%2B%20(Liquid%20Glass)%20%7C%20Windows-blue.svg?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Language-Swift%20%7C%20SwiftUI%20%7C%20AppKit-orange.svg?style=flat-square" alt="Language">
   <img src="https://img.shields.io/badge/License-MIT-green.svg?style=flat-square" alt="License">
@@ -14,7 +14,7 @@
 
 ---
 
-## 📸 界面预览（v3.1.0）
+## 📸 界面预览（v3.2.0）
 
 ### 1. 主控制台总览与极简状态栏
 全新原生 SwiftUI `NavigationSplitView` + Liquid Glass 主控制台，**近期排考提醒**与**今日课表安排**置顶呈现，Hero 区域实时显示 **CAS 统一认证有效性** 与校园网状态，支持根据在线状态自动切换**「一键登录校园网」/「登出校园网」**；网速休眠时自动隐藏 `0B/s` 数值。
@@ -176,16 +176,32 @@ python3 cli/monitor.py --speed
 
 ---
 
+## 校外访问与 WebVPN
+
+在 **偏好设置 → 校外访问 · WebVPN** 中登录，或先完成应用内统一身份认证（CAS）。课表、成绩、电费、校园卡、空教室、图书馆及学生画像查询优先直连，连接超时、域名解析失败或收到 HTTP 408、502、503、504 时，会尝试复用 CAS 会话，通过学校 WebVPN 重试一次。预约、收藏和提交密码等操作不会自动重发。
+
+macOS 版 AI4S 在校外使用 WebVPN 访问模型、用量、配额和流式对话。校外首次连接可点击「自动换票连接」。如需验证码或目标服务另行授权，请在应用内登录 WebVPN，再通过常用服务打开目标网页，完成后返回刷新。学校是否开放目标资源、能否转发流式响应，取决于网关配置和账号权限。
+
+转换框支持输入完整的 HTTP、HTTPS 地址或工大 WebVPN 链接。应用内登录窗口使用独立会话，系统浏览器登录状态不会自动共享。点击「清除会话」可清理应用内 WebVPN 会话，已有 CAS 登录仍可用于后续自动认证。
+
+### 在本机第三方工具中使用 AI4S（macOS）
+
+在「AI4S 模型」中开启「WebVPN 本地代理」，登录 WebVPN，复制卡片里的 Base URL。也可以在「接入外部工具与 SDK」中选择「WebVPN 本地代理」，复制对应工具的配置。第三方客户端填写自己的 AI4S API Key。请保持应用运行，确认代理已启动后再发送请求。
+
+代理仅监听 `127.0.0.1:18761`，地址包含本机随机路径，请勿公开。代理仅转发到学校 WebVPN 下的 AI4S 推理服务，不向客户端提供 WebVPN Cookie。关闭开关会停止监听并中断当前请求。下次启动时恢复开关状态。
+
+支持模型列表、对话补全、Responses、Messages、向量和重排等接口的 JSON 请求与 SSE 响应，实际可用接口由学校提供。请求体上限 16 MiB，需要 Content-Length。不支持浏览器跨域调用、远程服务器、任意网址代理或客户端分块上传。
+
 ## ❓ 常见问题 (FAQ)
 
 1. **为什么提示“未连接校园网络 Wi-Fi”？**
-   - 校园网网关（`http://172.18.3.3/`）与自服务平台（`xywzz.hfut.edu.cn:8443`）属于校内局域网地址，请确认已连上学校 Wi-Fi、宿舍有线网或开启了官方 WebVPN。
+   - 校园网网关登录和本地网络状态检测需要实际连接学校 Wi-Fi 或宿舍有线网。通过 WebVPN 查询校内服务不会改变本机网络状态。
 2. **如何排查某个服务连不上或登录失效？**
    - 在主控制台任意界面按 `⇧⌘D` 或点击右上角听诊器图标打开**服务连接诊断**，即可查看每项服务的 HTTP 状态、延迟与一键修复入口。
 3. **空教室查询为什么首次刷新需要约 10 秒？**
    - 需汇总所选校区主力教学楼「今天」和「明天」的全部排课、考试与借用数据。同步完成后会本地缓存，后续筛选均为毫秒级响应。
 4. **账号密码存储安全吗？**
-   - 账号密码仅保存于本机本地配置中，所有请求直连校内官方服务器，绝不上传至任何第三方。
+   - 账号配置保存在本机。使用 WebVPN 时，服务请求及其认证信息经学校 WebVPN 网关转发。
 
 ---
 

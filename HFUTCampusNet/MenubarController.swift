@@ -361,7 +361,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
                 tintColor.withAlphaComponent(0.22).setFill()
                 placeholder.fill()
             } else {
-                let clamped = max(0.0, min(1.0, display.remainingRatio))
+                let clamped = display.remainingRatio.isFinite ? max(0.0, min(1.0, display.remainingRatio)) : 0.0
                 if clamped > 0 {
                     let fillWidth = max(1.5, innerMaxRect.width * CGFloat(clamped))
                     let fillRect = NSRect(
@@ -623,8 +623,8 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         let wifiIcon = symbolImage(isOffline ? "wifi.slash" : "wifi", pointSize: 12.5, weight: .medium)
         let aiDisplay = AI4SMenubarQuotaDisplay(snapshot: AI4SModelService.shared.latestSnapshot)
         let showAI = SettingsManager.shared.showAI4SMenubarItem && aiDisplay.severity != .unavailable
-        let aiInline = showAI ? aiDisplay.inlineSummaryText() : nil
         let aiStyle = min(2, max(0, SettingsManager.shared.ai4sMenubarStyle))
+        let aiInline = showAI ? aiDisplay.inlineSummaryText(style: aiStyle) : nil
 
         if SettingsManager.shared.shouldHideSpeedNow {
             if style == 0 && !SettingsManager.shared.shouldPauseCarouselNow && showAI && carouselPhase == 1 {
@@ -741,7 +741,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         let isAI4SStale = lastAI4SSync.map { Date().timeIntervalSince($0) > 30 } ?? true
         let hasAI4SAuth = !(SettingsManager.shared.casTgcCookie ?? "").isEmpty
             || !(SettingsManager.shared.ai4sSessionCookie ?? "").isEmpty
-        if isAI4SStale && hasAI4SAuth {
+        if AI4SModelService.shared.canAccessCampus && isAI4SStale && hasAI4SAuth {
             AI4SModelService.shared.refreshQuotaQuick(completion: nil)
         }
         CampusNetworkClient.shared.fetchOnlineDevices()
@@ -1119,7 +1119,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
     @objc private func openElectricityStatsAction() {
         if !SettingsManager.shared.isDormConfigured {
-            SettingsWindowController.shared.showSettings()
+            CampusMainWindowController.shared.showSettings()
             return
         }
         ElectricityService.shared.fetchData { _ in }
@@ -1165,7 +1165,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
 
     @objc private func oneClickLoginAction() {
         if SettingsManager.shared.portalPassword.isEmpty {
-            SettingsWindowController.shared.showSettings()
+            CampusMainWindowController.shared.showSettings()
             return
         }
         PortalAuthService.shared.login { success, msg in
@@ -1229,16 +1229,7 @@ public class MenubarController: NSObject, NSMenuDelegate, NetworkSpeedMonitorDel
         LoginWebViewController.shared.showLoginWindow()
     }
 
-    @objc private func changeInterval(_ sender: NSMenuItem) {
-        guard let interval = sender.representedObject as? Double else { return }
-        CampusNetworkClient.shared.updateInterval(interval)
 
-        if let parent = sender.menu {
-            for item in parent.items {
-                item.state = (item == sender) ? .on : .off
-            }
-        }
-    }
 
     @objc private func openWebAction() {
         if let url = URL(string: "https://xywzz.hfut.edu.cn:8443/Self/dashboard") {
@@ -1680,7 +1671,7 @@ private final class AI4SMenubarQuotaProgressBar: NSView {
         NSColor.labelColor.withAlphaComponent(0.10).setFill()
         trackPath.fill()
 
-        let clamped = max(0.0, min(1.0, ratio))
+        let clamped = ratio.isFinite ? max(0.0, min(1.0, ratio)) : 0.0
         guard clamped > 0 else { return }
         let fillWidth = max(trackRect.height, trackRect.width * CGFloat(clamped))
         let fillRect = NSRect(x: trackRect.minX, y: trackRect.minY, width: fillWidth, height: trackRect.height)
@@ -1732,14 +1723,14 @@ private final class MenubarQuotaCardView: NSView {
 
         headlineLabel.font = .monospacedDigitSystemFont(ofSize: 16.5, weight: .bold)
         headlineLabel.textColor = .labelColor
-        headlineLabel.frame = NSRect(x: pad, y: h - 54, width: 145, height: 22)
+        headlineLabel.frame = NSRect(x: pad, y: h - 54, width: 118, height: 22)
         addSubview(headlineLabel)
 
         detailLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.alignment = .right
         detailLabel.lineBreakMode = .byTruncatingMiddle
-        detailLabel.frame = NSRect(x: pad + 125, y: h - 50, width: w - pad * 2 - 125, height: 15)
+        detailLabel.frame = NSRect(x: pad + 124, y: h - 50, width: w - pad * 2 - 124, height: 15)
         addSubview(detailLabel)
 
         progressBar.frame = NSRect(x: pad, y: h - 71, width: w - pad * 2, height: 7)
@@ -1748,7 +1739,7 @@ private final class MenubarQuotaCardView: NSView {
         footerLeftLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         footerLeftLabel.textColor = .tertiaryLabelColor
         footerLeftLabel.lineBreakMode = .byTruncatingTail
-        footerLeftLabel.frame = NSRect(x: pad, y: 12, width: 188, height: 15)
+        footerLeftLabel.frame = NSRect(x: pad, y: 12, width: 170, height: 15)
         addSubview(footerLeftLabel)
 
         footerRightLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
@@ -1873,6 +1864,8 @@ private final class MenubarQuotaCardView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt) else { return }
         onClick?()
     }
 }

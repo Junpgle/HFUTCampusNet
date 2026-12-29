@@ -9,6 +9,7 @@ public final class CampusCardExportDialog: NSObject, NSTextFieldDelegate {
 
     private let alert = NSAlert()
     private var exportButton: NSButton!
+    private var cloudSyncButton: NSButton!
 
     private var presetPopup: NSPopUpButton!
     private var startDatePicker: NSDatePicker!
@@ -18,6 +19,7 @@ public final class CampusCardExportDialog: NSObject, NSTextFieldDelegate {
     private var directionPopup: NSPopUpButton!
     private var formatPopup: NSPopUpButton!
     private var neutralRechargeCheck: NSButton!
+    private var syncBalanceCheck: NSButton!
     private var previewLabel: NSTextField!
 
     private var isUpdatingControls = false
@@ -54,14 +56,15 @@ public final class CampusCardExportDialog: NSObject, NSTextFieldDelegate {
 
     private func setupDialog() {
         alert.messageText = "导出校园一卡通账单"
-        alert.informativeText = "支持按日期、商家关键字、场景与收支筛选，并默认导出为兼容微信支付对账单的 CSV 格式。"
+        alert.informativeText = "支持按日期、商家关键字、场景与收支筛选，可导出本地文件或直接云同步到 CountDownTodo。"
         alert.alertStyle = .informational
 
         exportButton = alert.addButton(withTitle: "选择保存位置...")
+        cloudSyncButton = alert.addButton(withTitle: "云同步到 CountDownTodo")
         alert.addButton(withTitle: "取消")
 
         let width: CGFloat = 460
-        let height: CGFloat = 256
+        let height: CGFloat = 286
         let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
 
         let labelW: CGFloat = 92
@@ -160,7 +163,19 @@ public final class CampusCardExportDialog: NSObject, NSTextFieldDelegate {
         neutralRechargeCheck.font = NSFont.systemFont(ofSize: 12)
         container.addSubview(neutralRechargeCheck)
 
-        // 7. 实时预览统计
+        // 7. 云同步余额快照选项
+        y -= 28
+        syncBalanceCheck = NSButton(
+            checkboxWithTitle: "云同步时同时更新 CountDownTodo「\(SettingsManager.shared.cdtAccountName)」余额",
+            target: self,
+            action: nil
+        )
+        syncBalanceCheck.frame = NSRect(x: fieldX, y: y, width: fieldW, height: 22)
+        syncBalanceCheck.state = SettingsManager.shared.cdtSyncBalanceSnapshot ? .on : .off
+        syncBalanceCheck.font = NSFont.systemFont(ofSize: 12)
+        container.addSubview(syncBalanceCheck)
+
+        // 8. 实时预览统计
         y -= 48
         let previewBox = NSBox(frame: NSRect(x: 0, y: y, width: width, height: 38))
         previewBox.boxType = .custom
@@ -287,7 +302,7 @@ public final class CampusCardExportDialog: NSObject, NSTextFieldDelegate {
     private func updatePreview() {
         let filter = currentFilter()
         let options = currentOptions()
-        neutralRechargeCheck.isEnabled = (options.format != .json)
+        neutralRechargeCheck.isEnabled = true
 
         let matched = filter.apply(to: transactions)
         let summary = CampusCardBillExporter.summarize(
@@ -299,6 +314,7 @@ public final class CampusCardExportDialog: NSObject, NSTextFieldDelegate {
             previewLabel.stringValue = "当前筛选条件下没有匹配的交易流水"
             previewLabel.textColor = .systemOrange
             exportButton.isEnabled = false
+            cloudSyncButton.isEnabled = false
         } else {
             previewLabel.stringValue = String(
                 format: "命中 %d 笔流水 · 支出 ¥%.2f (%d笔) · 收入 ¥%.2f (%d笔) · 不计收支 ¥%.2f (%d笔)",
@@ -312,11 +328,24 @@ public final class CampusCardExportDialog: NSObject, NSTextFieldDelegate {
             )
             previewLabel.textColor = .labelColor
             exportButton.isEnabled = true
+            cloudSyncButton.isEnabled = true
         }
     }
 
     private func run(attachedTo parentWindow: NSWindow?) {
         let response = alert.runModal()
+        if response == .alertSecondButtonReturn {
+            let filter = currentFilter()
+            let options = currentOptions()
+            let syncBalance = (syncBalanceCheck.state == .on)
+            handleCloudSync(
+                filter: filter,
+                treatRechargeAsNeutral: options.treatRechargeAsNeutral,
+                syncBalanceSnapshot: syncBalance,
+                attachedTo: parentWindow
+            )
+            return
+        }
         guard response == .alertFirstButtonReturn else { return }
 
         let filter = currentFilter()
@@ -381,5 +410,100 @@ public final class CampusCardExportDialog: NSObject, NSTextFieldDelegate {
         } else {
             handle(done.runModal())
         }
+    }
+
+    private func handleCloudSync(
+        filter: CampusCardBillFilter,
+        treatRechargeAsNeutral: Bool,
+        syncBalanceSnapshot: Bool,
+        attachedTo parentWindow: NSWindow?
+    ) {
+        if !SettingsManager.shared.isCountDownTodoConfigured {
+            guard promptQuickCountDownTodoConfig() else { return }
+        }
+        SettingsManager.shared.cdtSyncBalanceSnapshot = syncBalanceSnapshot
+
+        let token = SettingsManager.shared.cdtAuthToken
+        let accountName = SettingsManager.shared.cdtAccountName
+
+        CountDownTodoSyncService.shared.syncBills(
+            transactions: transactions,
+            cardData: cardData,
+            filter: filter,
+            treatRechargeAsNeutral: treatRechargeAsNeutral,
+            syncBalanceSnapshot: syncBalanceSnapshot,
+            token: token,
+            accountName: accountName
+        ) { result in
+            let done = NSAlert()
+            switch result {
+            case .success(let summary):
+                done.messageText = "已同步到 CountDownTodo"
+                done.informativeText = summary.summaryText
+                done.alertStyle = .informational
+            case .failure(let error):
+                done.messageText = "云同步失败"
+                done.informativeText = error.localizedDescription
+                done.alertStyle = .warning
+            }
+            done.addButton(withTitle: "好")
+            if let window = parentWindow, window.isVisible {
+                done.beginSheetModal(for: window, completionHandler: nil)
+            } else {
+                done.runModal()
+            }
+        }
+    }
+
+    private func promptQuickCountDownTodoConfig() -> Bool {
+        let cfgAlert = NSAlert()
+        cfgAlert.messageText = "配置 CountDownTodo 云同步"
+        cfgAlert.informativeText = "请在 CountDownTodo「设置 → 云端 MCP」创建读写 Token 并勾选「个人记账」模块后粘贴到下方。"
+        cfgAlert.alertStyle = .informational
+        cfgAlert.addButton(withTitle: "保存并同步")
+        cfgAlert.addButton(withTitle: "取消")
+
+        let width: CGFloat = 400
+        let height: CGFloat = 70
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+
+        func addRowLabel(_ text: String, y: CGFloat) {
+            let lbl = NSTextField(labelWithString: text)
+            lbl.frame = NSRect(x: 0, y: y + 2, width: 84, height: 18)
+            lbl.alignment = .right
+            lbl.font = NSFont.systemFont(ofSize: 12)
+            box.addSubview(lbl)
+        }
+
+        addRowLabel("同步 Token：", y: 40)
+        let tokenField = NSSecureTextField(frame: NSRect(x: 90, y: 38, width: width - 90, height: 24))
+        tokenField.stringValue = SettingsManager.shared.cdtAuthToken
+        tokenField.placeholderString = "cdt_mcp_..."
+        box.addSubview(tokenField)
+
+        addRowLabel("记账账户名：", y: 6)
+        let accountField = NSTextField(frame: NSRect(x: 90, y: 4, width: width - 90, height: 24))
+        accountField.stringValue = SettingsManager.shared.cdtAccountName
+        accountField.placeholderString = CountDownTodoBillMapper.defaultAccountName
+        box.addSubview(accountField)
+
+        cfgAlert.accessoryView = box
+        guard cfgAlert.runModal() == .alertFirstButtonReturn else { return false }
+
+        let trimmedToken = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            let warn = NSAlert()
+            warn.messageText = "请填写同步 Token"
+            warn.informativeText = "同步 Token 不能为空。"
+            warn.alertStyle = .warning
+            warn.addButton(withTitle: "好")
+            warn.runModal()
+            return false
+        }
+
+        SettingsManager.shared.cdtAuthToken = trimmedToken
+        let trimmedAccount = accountField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        SettingsManager.shared.cdtAccountName = trimmedAccount.isEmpty ? CountDownTodoBillMapper.defaultAccountName : trimmedAccount
+        return true
     }
 }

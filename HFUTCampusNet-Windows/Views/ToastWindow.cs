@@ -124,6 +124,7 @@ public sealed class ToastWindow
             _bodyText.Visibility = string.IsNullOrWhiteSpace(body) ? Visibility.Collapsed : Visibility.Visible;
 
             _timer.Stop();
+            var gen = ++_animGen;
 
             // 先以透明显示并完成布局，量出真实高度后再定位，避免先闪在屏幕左上角
             _window.Opacity = 0;
@@ -149,14 +150,18 @@ public sealed class ToastWindow
         }
     }
 
+    private int _animGen;
+
     private void Dismiss()
     {
         if (!_window.IsVisible) return;
         _timer.Stop();
+        var gen = ++_animGen;
 
         var fade = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(320));
         fade.Completed += (_, _) =>
         {
+            if (gen != _animGen) return;
             try { _window.Hide(); } catch { }
         };
         _window.BeginAnimation(Window.OpacityProperty, fade);

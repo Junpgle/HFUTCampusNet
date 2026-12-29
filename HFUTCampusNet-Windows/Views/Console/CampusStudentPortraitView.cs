@@ -192,8 +192,9 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
         var stats = d.CourseTypeStats ?? new List<StudentPortraitCourseTypeStat>();
         var awards = d.AwardList ?? new List<StudentPortraitAwardItem>();
 
+        var latestGpa = points.OrderBy(p => p.Semester, StringComparer.Ordinal).LastOrDefault();
         var kpiRow = BuildKpiRow(
-            ("最新绩点", points.Count > 0 ? $"{points[^1].Gpa:F2}" : "--", ThemeManager.Shared.ColorPurple),
+            ("最新绩点", latestGpa != null ? $"{latestGpa.Gpa:F2}" : "--", ThemeManager.Shared.ColorPurple),
             ("累计学分", d.CompletedCredits.HasValue ? $"{d.CompletedCredits.Value:F1} 分" : "--", ThemeManager.Shared.ColorBlue),
             ("累计获奖", $"{d.AwardSummary?.TotalCount ?? 0} 项", ThemeManager.Shared.ColorOrange));
         if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
@@ -283,9 +284,10 @@ public sealed class CampusStudentPortraitView : System.Windows.Controls.UserCont
               + d.SecondClass.SkillsProjectStars + d.SecondClass.IdeologicalStars
             : null;
 
+        var latestTest = tests.OrderBy(t => t.Year).LastOrDefault();
         var kpiRow = BuildKpiRow(
             ("志愿工时", d.VolunteerCompare != null ? $"{d.VolunteerCompare.MyTotalHours:F1} 小时" : "--", ThemeManager.Shared.ColorGreen),
-            ("最新体测", tests.Count > 0 ? $"{tests[^1].MyScore:F1} 分" : "--", ThemeManager.Shared.ColorBlue),
+            ("最新体测", latestTest != null ? $"{latestTest.MyScore:F1} 分" : "--", ThemeManager.Shared.ColorBlue),
             ("第二课堂", scStars.HasValue ? $"{scStars.Value} 星" : "--", ThemeManager.Shared.ColorIndigo));
         if (animate) CampusMotion.ApplyStaggeredAppear(kpiRow, 0);
         AddWithSpacing(root, kpiRow, 16);

@@ -342,7 +342,7 @@ public sealed class HistoryBarChartControl : FrameworkElement
             return;
         }
 
-        double maxVal = Math.Max(_items.Max(i => i.Value), 0.05);
+        double maxVal = Math.Max(_items.Select(i => i.Value).Where(v => double.IsFinite(v) && v >= 0).DefaultIfEmpty(0.05).Max(), 0.05);
         double chartTop = 28;
         double chartBottom = h - 28;
         double chartHeight = Math.Max(10.0, chartBottom - chartTop);
@@ -373,7 +373,8 @@ public sealed class HistoryBarChartControl : FrameworkElement
             var item = _items[i];
             double centerX = 20.0 + slotWidth * i + slotWidth / 2.0;
             double barX = centerX - barWidth / 2.0;
-            double ratio = Math.Clamp(item.Value / maxVal, 0.0, 1.0);
+            double safeVal = double.IsFinite(item.Value) && item.Value >= 0 ? item.Value : 0.0;
+            double ratio = Math.Clamp(safeVal / maxVal, 0.0, 1.0);
             double barH = Math.Max(4.0, chartHeight * ratio);
             double barY = chartBottom - barH;
 
@@ -728,6 +729,7 @@ public sealed class HistoryStatsWindow : Window
         AppEvents.StudentPortraitUpdated += () => AppEvents.InvokeOnUI(ReloadData);
 
         UpdateSegmentButtonStyles();
+        ThemeManager.Shared.ApplyComboBoxTheme(_ehallSubModeCombo);
         ApplyToolbarButtonTheme(_settingsBtn, isPrimary: false);
         ApplyToolbarButtonTheme(_exportBtn, isPrimary: false);
         ApplyToolbarButtonTheme(_ssoBtn, isPrimary: false);
@@ -788,9 +790,11 @@ public sealed class HistoryStatsWindow : Window
         }
 
         UpdateSegmentButtonStyles();
+        ThemeManager.Shared.ApplyComboBoxTheme(_ehallSubModeCombo);
         ApplyToolbarButtonTheme(_settingsBtn, isPrimary: false);
         ApplyToolbarButtonTheme(_exportBtn, isPrimary: false);
         ApplyToolbarButtonTheme(_ssoBtn, isPrimary: false);
+        ApplyToolbarButtonTheme(_ehallAuthBtn, isPrimary: false);
         ApplyToolbarButtonTheme(_refreshBtn, isPrimary: true);
     }
 
@@ -942,6 +946,10 @@ public sealed class HistoryStatsWindow : Window
                 ReloadData();
             }
         }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"EHALL 授权失败：{ex.Message}", "EHALL 授权提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
         finally
         {
             _ehallAuthBtn.IsEnabled = true;
@@ -1063,6 +1071,7 @@ public sealed class HistoryStatsWindow : Window
         {
             SettingsManager.Shared.CampusCardDailyBudget = 30.0;
             SettingsManager.Shared.CampusCardLowWarningThreshold = 15.0;
+            SettingsManager.Shared.Save();
             ReloadData();
             AppEvents.RaiseCampusCardUpdated();
             dialog.Close();
@@ -1080,6 +1089,7 @@ public sealed class HistoryStatsWindow : Window
                 SettingsManager.Shared.CampusCardDailyBudget = b;
             if (double.TryParse(threshBox.Text.Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out double t) && t > 0)
                 SettingsManager.Shared.CampusCardLowWarningThreshold = t;
+            SettingsManager.Shared.Save();
             ReloadData();
             AppEvents.RaiseCampusCardUpdated();
             dialog.Close();
@@ -1430,11 +1440,26 @@ public sealed class HistoryStatsWindow : Window
                 {
                     if (data.SecondClass is { } secondClass)
                     {
-                        SetCard(0, "第二课堂必修等级", $"{secondClass.RequiredLevel} 级", "成绩单考核已合格达标", Color.FromRgb(52, 199, 89));
-                        SetCard(1, "第二课堂选修等级", $"{secondClass.ElectiveLevel} 级", "选修学时积分已达标", Color.FromRgb(10, 132, 255));
+                        var dims = new (string Name, int Stars)[]
+                        {
+                            ("科创", secondClass.TechInnovationStars),
+                            ("体育", secondClass.SportsFitnessStars),
+                            ("公益", secondClass.PublicWelfareStars),
+                            ("劳动", secondClass.LaborPracticeStars),
+                            ("文艺", secondClass.ArtsCultureStars),
+                            ("技能", secondClass.SkillsProjectStars),
+                            ("实践", secondClass.SocialPracticeStars),
+                            ("思政", secondClass.IdeologicalStars)
+                        };
+                        var topDims = dims.OrderByDescending(d => d.Stars).Take(2).ToList();
+                        var topText = topDims.Count > 0 ? string.Join(" / ", topDims.Select(d => $"{d.Name} {Math.Max(0, d.Stars)}★")) : "--";
+                        int totalStars = dims.Sum(d => Math.Max(0, d.Stars));
+                        string evalText = totalStars >= 32 ? "综合优秀" : (totalStars >= 20 ? "综合良好" : (totalStars > 0 ? "持续积累中" : "暂无星级记录"));
+                        SetCard(0, "第二课堂必修等级", $"{secondClass.RequiredLevel} 级", "成绩单必修模块等级", Color.FromRgb(52, 199, 89));
+                        SetCard(1, "第二课堂选修等级", $"{secondClass.ElectiveLevel} 级", "成绩单选修模块等级", Color.FromRgb(10, 132, 255));
                         string starsSummary = $"科创 {secondClass.TechInnovationStars}★ · 健身 {secondClass.SportsFitnessStars}★ · 公益 {secondClass.PublicWelfareStars}★";
-                        SetCard(2, "顶尖优势特长维度", "科创 / 体育 5★", starsSummary, Color.FromRgb(255, 159, 10));
-                        SetCard(3, "综合素养整体评定", "综合优秀", "德智体美劳全面发展", Color.FromRgb(175, 82, 222));
+                        SetCard(2, "优势特长维度", topText, starsSummary, Color.FromRgb(255, 159, 10));
+                        SetCard(3, "综合星级评定", evalText, $"八大维度共 {totalStars}★", Color.FromRgb(175, 82, 222));
                     }
                     else
                     {
@@ -1463,9 +1488,11 @@ public sealed class HistoryStatsWindow : Window
                 {
                     var comp = data.VolunteerCompare;
                     double myHours = comp?.MyTotalHours ?? (data.VolunteerWelfare?.Sum(x => x.Hours) ?? 0.0);
-                    double avgHours = comp?.AvgTotalHours ?? 36.15;
-                    string multipleStr = avgHours > 0 ? $" · {myHours / avgHours:F1}倍" : "";
-                    SetCard(0, "累计志愿服务工时", $"{myHours:F1} 小时", $"全校均值 {avgHours:F1} 小时{multipleStr}", Color.FromRgb(52, 199, 89));
+                    double? avgHours = comp is { AvgTotalHours: > 0 } ? comp.AvgTotalHours : null;
+                    string avgSub = avgHours.HasValue
+                        ? $"全校均值 {avgHours.Value:F1} 小时 · {myHours / avgHours.Value:F1}倍"
+                        : "全校均值 --";
+                    SetCard(0, "累计志愿服务工时", $"{myHours:F1} 小时", avgSub, Color.FromRgb(52, 199, 89));
 
                     int myTimes = comp?.MyTimes ?? 0;
                     double avgTimes = comp?.AvgTimes ?? 0.0;
@@ -2123,8 +2150,8 @@ public sealed class HistoryStatsWindow : Window
                             Col1 = "第二课堂达标考核",
                             Col2 = "第二课堂成绩单必修与选修学时达标",
                             Col3 = $"必修 {sc.RequiredLevel} 级 · 选修 {sc.ElectiveLevel} 级",
-                            Col4 = "考核合格达标",
-                            Col5 = "第二课堂成绩单考核通过",
+                            Col4 = "成绩单等级汇总",
+                            Col5 = (sc.RequiredLevel <= 0 && sc.ElectiveLevel <= 0) ? "待同步" : "已同步二课成绩单",
                             Col3Foreground = PortraitOrange,
                             Col5Foreground = PortraitGreen
                         }

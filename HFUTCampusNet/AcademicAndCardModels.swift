@@ -767,14 +767,19 @@ public struct CampusCardTransaction: Codable, Identifiable, Equatable {
             let start = dateTimeString.index(dateTimeString.startIndex, offsetBy: 11)
             let end = dateTimeString.index(dateTimeString.startIndex, offsetBy: 19)
             return String(dateTimeString[start..<end])
+        } else if dateTimeString.count >= 16 {
+            let start = dateTimeString.index(dateTimeString.startIndex, offsetBy: 11)
+            let end = dateTimeString.index(dateTimeString.startIndex, offsetBy: 16)
+            return String(dateTimeString[start..<end])
         }
         return dateTimeString
     }
 
     public var hourOfDay: Int? {
-        let t = timeOnlyString
-        guard t.count >= 2 else { return nil }
-        return Int(t.prefix(2))
+        guard dateTimeString.count >= 13 else { return nil }
+        let start = dateTimeString.index(dateTimeString.startIndex, offsetBy: 11)
+        let end = dateTimeString.index(dateTimeString.startIndex, offsetBy: 13)
+        return Int(dateTimeString[start..<end])
     }
 
     public var isRecharge: Bool {

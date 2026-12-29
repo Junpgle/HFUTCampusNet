@@ -76,9 +76,11 @@ struct CampusCardBillExporterTests {
         let incomeFilter = CampusCardBillFilter(direction: .incomeAndRefund)
         assertEqual(incomeFilter.apply(to: sampleTransactions).map(\.id), ["ORD-004", "ORD-003"], "Income/refund filter should include recharge and refund")
 
-        // 4. 场景分类筛选
-        let sceneFilter = CampusCardBillFilter(sceneTag: "超市购物")
-        assertEqual(sceneFilter.apply(to: sampleTransactions).map(\.id), ["ORD-002"], "Scene tag filter should match 超市购物")
+        // 4. 场景分类筛选（普通支出按餐段归类：18:30 -> 晚餐 · 餐饮，12:15 -> 午餐 · 餐饮）
+        let dinnerFilter = CampusCardBillFilter(sceneTag: "晚餐 · 餐饮")
+        assertEqual(dinnerFilter.apply(to: sampleTransactions).map(\.id), ["ORD-002"], "Scene tag filter should match 晚餐 · 餐饮")
+        let lunchFilter = CampusCardBillFilter(sceneTag: "午餐 · 餐饮")
+        assertEqual(lunchFilter.apply(to: sampleTransactions).map(\.id), ["ORD-001"], "Scene tag filter should match 午餐 · 餐饮")
 
         // 5. 微信账单兼容 CSV 格式验证（圈存记为不计收支）
         let fixedDate = Date(timeIntervalSince1970: 1794715200)

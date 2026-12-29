@@ -1057,8 +1057,14 @@ public sealed class CampusOnboardingWindow : Window
     {
         var s = SettingsManager.Shared;
         var prevDorm = (s.DormCampus, s.DormBuilding, s.DormRoom, s.DormEndNumber);
+        var prevUsername = (s.PortalUsername ?? string.Empty).Trim();
+        var newUsername = _portalUsername.Trim();
 
-        s.PortalUsername = _portalUsername.Trim();
+        s.PortalUsername = newUsername;
+        if (!string.IsNullOrEmpty(prevUsername) && !string.Equals(prevUsername, newUsername, StringComparison.OrdinalIgnoreCase))
+        {
+            SettingsWindow.InvalidateAccountScopedData();
+        }
         s.PortalPassword = _portalPassword;
         s.CasPassword = _casPassword;
         s.AutoLoginPortal = _autoLoginPortal;

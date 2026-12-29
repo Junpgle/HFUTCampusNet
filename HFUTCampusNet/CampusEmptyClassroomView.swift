@@ -114,6 +114,7 @@ public struct CampusEmptyClassroomView: View {
             .padding(.bottom, 10)
 
             if isLoading && allRows.isEmpty {
+                WebVPNNotice(isAI4S: false)
                 VStack(spacing: 12) {
                     ProgressView().controlSize(.large)
                     Text("正在加载空教室数据...")
@@ -124,6 +125,7 @@ public struct CampusEmptyClassroomView: View {
                 .liquidGlassCard(cornerRadius: 18)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if filteredRows.isEmpty {
+                WebVPNNotice(isAI4S: false)
                 VStack(spacing: 10) {
                     Image(systemName: "building.2")
                         .font(.system(size: 28))
@@ -137,6 +139,7 @@ public struct CampusEmptyClassroomView: View {
                 sharedTimeScaleHeader
                 ScrollView {
                     LazyVStack(spacing: 8) {
+                        WebVPNNotice(isAI4S: false)
                         ForEach(filteredRows) { row in
                             ClassroomCardRow(
                                 row: row,
@@ -649,14 +652,27 @@ public struct CampusEmptyClassroomView: View {
         loadGeneration &+= 1
         let gen = loadGeneration
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            let service = EmptyClassroomService.shared
-            let curRecord = SettingsManager.shared.currentStudyRoom
-            let nextRecord = SettingsManager.shared.nextDayStudyRoom
-            let pinned = service.currentStudyRoomItem(on: EmptyClassroomService.todayDateString())
-            let pinnedId = curRecord?.roomId
-            let nextId = nextRecord?.roomId
+        // 在主线程快照 EmptyClassroomService 的可变缓存数据，避免后台线程与主线程发生 Swift Dictionary 数据竞争
+        let service = EmptyClassroomService.shared
+        let curRecord = SettingsManager.shared.currentStudyRoom
+        let nextRecord = SettingsManager.shared.nextDayStudyRoom
+        let pinned = service.currentStudyRoomItem(on: EmptyClassroomService.todayDateString())
+        let pinnedId = curRecord?.roomId
+        let nextId = nextRecord?.roomId
 
+        let switchInfo: (ClassroomOccupation?, Bool, Int?, [RecommendedSwitchRoom])
+        if let cur = pinned {
+            let curCampus = StudyCampus(rawValue: curRecord?.campusAssoc ?? campus.rawValue) ?? campus
+            switchInfo = service.nearbySwitchRecommendations(for: cur, campus: curCampus, limit: 3)
+        } else {
+            switchInfo = (nil, false, nil, [])
+        }
+        let recsToday = service.recommendedTodayAllDayFreeRooms(campus: campus, limit: 6)
+            .filter { Self.isPreferredStudyRoom($0, preferredIds: prefIds, campus: campus) }
+        let recTomorrow = service.buildTomorrowRecommendation(campus: campus, limit: 5)
+        let syncShort = service.formattedShortLastSync(for: campus)
+
+        DispatchQueue.global(qos: .userInitiated).async {
             let effectiveRooms: [EmptyClassroomItem]
             if activeBuildingId == nil {
                 effectiveRooms = rooms.filter {
@@ -667,19 +683,6 @@ public struct CampusEmptyClassroomView: View {
             } else {
                 effectiveRooms = rooms
             }
-
-            let switchInfo: (ClassroomOccupation?, Bool, Int?, [RecommendedSwitchRoom])
-            if let cur = pinned {
-                let curCampus = StudyCampus(rawValue: curRecord?.campusAssoc ?? campus.rawValue) ?? campus
-                switchInfo = service.nearbySwitchRecommendations(for: cur, campus: curCampus, limit: 3)
-            } else {
-                switchInfo = (nil, false, nil, [])
-            }
-
-            let recsToday = service.recommendedTodayAllDayFreeRooms(campus: campus, limit: 6)
-                .filter { Self.isPreferredStudyRoom($0, preferredIds: prefIds, campus: campus) }
-            let recTomorrow = service.buildTomorrowRecommendation(campus: campus, limit: 5)
-            let syncShort = service.formattedShortLastSync(for: campus)
 
             let builtRows: [ClassroomDisplayRow] = effectiveRooms.map { room in
                 let s = room.statusSummary(isToday: todayFlag, nowMin: nowMin)
@@ -758,6 +761,7 @@ public struct CampusEmptyClassroomView: View {
                 guard self.selectedCampus == campus,
                       self.selectedDateString == dateStr,
                       self.selectedBuildingId == targetBuildingId else {
+                    if forceRefresh { self.store.isRefreshingEmptyRooms = false }
                     return
                 }
 

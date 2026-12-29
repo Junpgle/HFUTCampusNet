@@ -154,6 +154,7 @@ public enum CampusCardBillExporter {
     private static let exportTimestampFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = CourseCalendarHelper.beijingCalendar.timeZone
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return df
     }()
@@ -161,6 +162,7 @@ public enum CampusCardBillExporter {
     private static let filenameDateFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = CourseCalendarHelper.beijingCalendar.timeZone
         df.dateFormat = "yyyyMMdd"
         return df
     }()
@@ -168,6 +170,7 @@ public enum CampusCardBillExporter {
     public static func dateString(from date: Date) -> String {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = CourseCalendarHelper.beijingCalendar.timeZone
         df.dateFormat = "yyyy-MM-dd"
         return df.string(from: date)
     }
@@ -197,7 +200,7 @@ public enum CampusCardBillExporter {
         var neutralRMB = 0.0
 
         for tx in transactions {
-            let amount = abs(tx.amountRMB)
+            let amount = tx.amountRMB.isFinite ? abs(tx.amountRMB) : 0.0
             switch wechatDirection(for: tx, treatRechargeAsNeutral: treatRechargeAsNeutral) {
             case "支出":
                 expenseCount += 1
@@ -228,10 +231,9 @@ public enum CampusCardBillExporter {
         date: Date = Date()
     ) -> String {
         let stamp = filenameDateFormatter.string(from: date)
-        let keyword = filter.merchantKeyword
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
+        let rawKeyword = filter.merchantKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let badChars = CharacterSet(charactersIn: "\\/:*?\"<>|\r\n").union(.controlCharacters)
+        let keyword = String(rawKeyword.unicodeScalars.map { badChars.contains($0) ? "-" : Character($0) })
         if keyword.isEmpty {
             return "校园一卡通账单_\(format.filenameTag)_\(stamp).\(format.fileExtension)"
         }
@@ -336,7 +338,7 @@ public enum CampusCardBillExporter {
 
         var lines: [String] = [
             "微信支付账单明细,,,,,,,,",
-            "微信昵称：[\(holderPart)],,,,,,,,",
+            "\(csvEscape("微信昵称：[\(holderPart)]")),,,,,,,,",
             "起始时间：[\(startStr) 00:00:00] 终止时间：[\(endStr) 23:59:59],,,,,,,,",
             "导出类型：[\(filter.direction.displayName)],,,,,,,,",
             "导出时间：[\(exportTimeStr)],,,,,,,,",
@@ -363,10 +365,11 @@ public enum CampusCardBillExporter {
             let counterparty = tx.cleanMerchantName
             let product = tx.sceneCategoryTag
             let direction = wechatDirection(for: tx, treatRechargeAsNeutral: options.treatRechargeAsNeutral)
-            let amountText = String(format: "¥%.2f", abs(tx.amountRMB))
+            let safeAmount = tx.amountRMB.isFinite ? abs(tx.amountRMB) : 0.0
+            let amountText = String(format: "¥%.2f", safeAmount)
             let status = wechatStatus(for: tx)
             let note: String
-            if let balance = tx.balanceAfterRMB {
+            if let balance = tx.balanceAfterRMB, balance.isFinite {
                 note = String(format: "余额 ¥%.2f | %@", balance, tx.merchantName)
             } else {
                 note = tx.merchantName.isEmpty ? "/" : tx.merchantName
@@ -401,8 +404,9 @@ public enum CampusCardBillExporter {
 
         for tx in transactions {
             let direction = wechatDirection(for: tx, treatRechargeAsNeutral: treatRechargeAsNeutral)
-            let amountText = String(format: "%.2f", abs(tx.amountRMB))
-            let balanceText = tx.balanceAfterRMB.map { String(format: "%.2f", $0) } ?? ""
+            let safeAmount = tx.amountRMB.isFinite ? abs(tx.amountRMB) : 0.0
+            let amountText = String(format: "%.2f", safeAmount)
+            let balanceText = tx.balanceAfterRMB.flatMap { $0.isFinite ? String(format: "%.2f", $0) : nil } ?? ""
             let row = [
                 tx.dateTimeString,
                 tx.id,

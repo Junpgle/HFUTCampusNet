@@ -163,14 +163,14 @@ public static class CampusMotion
 
         var (scaleTf, translateTf) = EnsureMotionTransforms(visualTarget);
         var borderSurface = strokeTarget ?? (element is Border b ? LiquidGlassUI.TryGetGlassCardSurface(b) : null);
-        Brush? normalBorder = borderSurface?.BorderBrush;
+        Brush? normalBorder = null;
         Brush? hoverBorder = accent.HasValue ? LiquidGlassUI.FrozenBrush(LiquidGlassUI.WithAlpha(accent.Value, 76)) : null;
 
         element.MouseEnter += (_, _) =>
         {
             if (borderSurface != null && hoverBorder != null)
             {
-                normalBorder ??= borderSurface.BorderBrush;
+                normalBorder = borderSurface.BorderBrush;
                 borderSurface.BorderBrush = hoverBorder;
             }
 
@@ -192,6 +192,7 @@ public static class CampusMotion
             if (borderSurface != null && normalBorder != null)
             {
                 borderSurface.BorderBrush = normalBorder;
+                normalBorder = null;
             }
 
             if (ReduceMotion)

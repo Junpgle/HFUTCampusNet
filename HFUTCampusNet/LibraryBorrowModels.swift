@@ -2,6 +2,10 @@ import Foundation
 import AppKit
 import CryptoKit
 
+public extension Notification.Name {
+    static let libraryBorrowDidUpdate = Notification.Name("LibraryBorrowDidUpdateNotification")
+}
+
 private struct AccountScopedLibraryBorrowCache: Codable {
     let accountKey: String
     let books: [CampusBorrowedBook]
@@ -287,6 +291,7 @@ public final class LibraryBorrowManager {
 
         let cancellation = Self.cancelledError()
         DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .libraryBorrowDidUpdate, object: nil)
             self.onDataChanged?()
             completions.forEach { $0(.failure(cancellation)) }
         }
@@ -515,7 +520,7 @@ public final class LibraryBorrowManager {
         req.setValue(authHeader, forHTTPHeaderField: "authorization")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+        URLSession.shared.campusQuery(with: req) { [weak self] data, response, error in
             guard let self else { return }
             guard self.isCurrentSyncGeneration(generation) else {
                 completion(.failure(Self.cancelledError()))
@@ -642,7 +647,7 @@ public final class LibraryBorrowManager {
         req.setValue(authHeader, forHTTPHeaderField: "authorization")
         req.httpBody = "{}".data(using: .utf8)
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+        URLSession.shared.campusQuery(with: req) { [weak self] data, _, _ in
             guard let self, let data = data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let list = json["data"] as? [[String: Any]] else { return }
@@ -673,6 +678,9 @@ public final class LibraryBorrowManager {
                     self.totalBookshelfStatsCount = bookshelfCount
                 }
                 self.stateLock.unlock()
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .libraryBorrowDidUpdate, object: nil)
+                }
                 self.onDataChanged?()
             }
         }.resume()
@@ -691,6 +699,7 @@ public final class LibraryBorrowManager {
             }
             defaults.set(data, forKey: storageKey)
             DispatchQueue.main.async { [weak self] in
+                NotificationCenter.default.post(name: .libraryBorrowDidUpdate, object: nil)
                 self?.onDataChanged?()
             }
         } catch {

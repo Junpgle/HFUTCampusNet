@@ -803,19 +803,15 @@ public class SettingsWindow : Window
     /// 学号切换检测：一旦信息门户学号发生变化，立即清空上一账号的会话、令牌与本地缓存，
     /// 避免课表、成绩、图书馆借阅与学生画像数据跨账号串号。
     /// </summary>
-    private void HandleAccountSwitchIfNeeded()
+    public static void InvalidateAccountScopedData()
     {
         var s = SettingsManager.Shared;
-        var current = s.PortalUsername;
-        if (string.IsNullOrEmpty(_initialUsername) || string.IsNullOrEmpty(current) || current == _initialUsername)
-            return;
-        _initialUsername = current;
-
         s.SessionCookie = "";
         s.CourseSessionCookie = "";
         s.CasTgcCookie = "";
         s.HuixinAuthToken = null;
         s.EhallAuthToken = null;
+        s.OneFormAuthToken = null;
         s.LibraryToken = null;
         s.LibraryUserName = null;
         s.LibraryBorrowCount = 0;
@@ -838,10 +834,21 @@ public class SettingsWindow : Window
         AcademicService.Shared.CancelPendingRequests();
         StudentPortraitEatService.Shared.CancelPendingRequests();
         LibrarySearchService.Shared.CancelPendingRequests();
+        EmptyClassroomService.Shared.CancelPendingRequests();
         CampusNetworkClient.Shared.CancelPendingRequests();
-
-        UpdateCookieStatusLabel();
         AppEvents.RaiseAuthStatusUpdated();
+    }
+
+    private void HandleAccountSwitchIfNeeded()
+    {
+        var s = SettingsManager.Shared;
+        var current = s.PortalUsername;
+        if (string.IsNullOrEmpty(_initialUsername) || string.IsNullOrEmpty(current) || current == _initialUsername)
+            return;
+        _initialUsername = current;
+
+        InvalidateAccountScopedData();
+        UpdateCookieStatusLabel();
     }
 
     private void UpdateCookieStatusLabel()
@@ -1259,11 +1266,14 @@ public class UnifiedLoginWebWindow : Window
             Hide();
         };
 
-        InitWebView();
+        _ = EnsureWebViewInitializedAsync();
         ThemeManager.Shared.ApplyWindowTheme(this);
         ApplyTheme();
         ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(ApplyTheme);
     }
+
+    private Task? _webViewInitTask;
+    private bool _webViewHandlersAttached;
 
     private static Button CreateAuthToolbarButton(string title, bool isPrimary)
     {
@@ -1362,18 +1372,33 @@ public class UnifiedLoginWebWindow : Window
         _hasInterceptedAuth = false;
         Show();
         Activate();
-        if (!string.IsNullOrEmpty(targetUrl) && _webView.CoreWebView2 != null)
+        try
         {
-            _webView.CoreWebView2.Navigate(targetUrl);
+            await EnsureWebViewInitializedAsync();
+            if (_webView.CoreWebView2 == null) return;
+            if (!string.IsNullOrEmpty(targetUrl))
+            {
+                _webView.CoreWebView2.Navigate(targetUrl);
+            }
+            else
+            {
+                await ClearCasLoginCookiesAsync();
+                _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login");
+            }
         }
-        else if (_webView.CoreWebView2 != null)
+        catch (Exception ex)
         {
-            await ClearCasLoginCookiesAsync();
-            _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login");
+            _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
         }
     }
 
-    private async void InitWebView()
+    private Task EnsureWebViewInitializedAsync()
+    {
+        _webViewInitTask ??= InitWebViewCoreAsync();
+        return _webViewInitTask;
+    }
+
+    private async Task InitWebViewCoreAsync()
     {
         try
         {
@@ -1381,12 +1406,17 @@ public class UnifiedLoginWebWindow : Window
             var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
             await _webView.EnsureCoreWebView2Async(env);
 
-            _webView.CoreWebView2.NavigationStarting += OnNavigationStarting;
-            _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
-            _webView.CoreWebView2.SourceChanged += (_, _) => _ = CheckCookiesAndCompleteAsync(force: false);
+            if (!_webViewHandlersAttached)
+            {
+                _webViewHandlersAttached = true;
+                _webView.CoreWebView2.NavigationStarting += OnNavigationStarting;
+                _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
+                _webView.CoreWebView2.SourceChanged += (_, _) => _ = CheckCookiesAndCompleteAsync(force: false);
+            }
         }
         catch (Exception ex)
         {
+            _webViewInitTask = null;
             _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
             _statusDetailText.Text = "请检查 WebView2 Runtime 是否可用，然后重新加载页面";
             _progressBar.Visibility = Visibility.Collapsed;
@@ -1407,9 +1437,17 @@ public class UnifiedLoginWebWindow : Window
         Show();
         Activate();
 
-        await _webView.EnsureCoreWebView2Async();
-        await ClearCasLoginCookiesAsync();
-        _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login");
+        try
+        {
+            await EnsureWebViewInitializedAsync();
+            if (_webView.CoreWebView2 == null) return;
+            await ClearCasLoginCookiesAsync();
+            _webView.CoreWebView2.Navigate("https://cas.hfut.edu.cn/cas/login");
+        }
+        catch (Exception ex)
+        {
+            _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
+        }
     }
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
@@ -1635,14 +1673,22 @@ public class UnifiedLoginWebWindow : Window
                         using var innerDoc = JsonDocument.Parse(elem.GetString()!);
                         if (innerDoc.RootElement.TryGetProperty("stdId", out var idProp) && !string.IsNullOrWhiteSpace(idProp.GetString()))
                         {
-                            SettingsManager.Shared.PortalUsername = idProp.GetString()!;
-                            SettingsManager.Shared.Save();
+                            var newId = idProp.GetString()!.Trim();
+                            if (string.IsNullOrWhiteSpace(SettingsManager.Shared.PortalUsername))
+                            {
+                                SettingsManager.Shared.PortalUsername = newId;
+                                SettingsManager.Shared.Save();
+                            }
                         }
                     }
                     else if (elem.TryGetProperty("stdId", out var idProp) && !string.IsNullOrWhiteSpace(idProp.GetString()))
                     {
-                        SettingsManager.Shared.PortalUsername = idProp.GetString()!;
-                        SettingsManager.Shared.Save();
+                        var newId = idProp.GetString()!.Trim();
+                        if (string.IsNullOrWhiteSpace(SettingsManager.Shared.PortalUsername))
+                        {
+                            SettingsManager.Shared.PortalUsername = newId;
+                            SettingsManager.Shared.Save();
+                        }
                     }
                 }
             }
@@ -1876,7 +1922,7 @@ public class LoginWebWindow : Window
             Hide();
         };
 
-        InitWebView();
+        _ = EnsureSelfServiceWebViewInitializedAsync();
         ThemeManager.Shared.ApplyWindowTheme(this);
         ApplyTheme();
         ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(ApplyTheme);
@@ -1898,7 +1944,16 @@ public class LoginWebWindow : Window
         }
     }
 
-    private async void InitWebView()
+    private Task? _selfServiceWebViewInitTask;
+    private bool _selfServiceWebViewHandlersAttached;
+
+    private Task EnsureSelfServiceWebViewInitializedAsync()
+    {
+        _selfServiceWebViewInitTask ??= InitSelfServiceWebViewCoreAsync();
+        return _selfServiceWebViewInitTask;
+    }
+
+    private async Task InitSelfServiceWebViewCoreAsync()
     {
         try
         {
@@ -1906,22 +1961,27 @@ public class LoginWebWindow : Window
             var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
             await _webView.EnsureCoreWebView2Async(env);
 
-            // 证书错误处理与 HTTP 通道同策略：仅对 IP 直连的校内网关放行，
-            // 域名站点（cas / ehall / xywzz 等）证书链均有效，不放行才是安全的。
-            _webView.CoreWebView2.ServerCertificateErrorDetected += (_, args) =>
+            if (!_selfServiceWebViewHandlersAttached)
             {
-                var host = Uri.TryCreate(args.RequestUri, UriKind.Absolute, out var uri) ? uri.Host : string.Empty;
-                System.Net.IPAddress? parsedIp;
-                var isIpLiteral = System.Net.IPAddress.TryParse(host.Trim('[', ']'), out parsedIp);
-                args.Action = isIpLiteral
-                    ? CoreWebView2ServerCertificateErrorAction.AlwaysAllow
-                    : CoreWebView2ServerCertificateErrorAction.Cancel;
-            };
+                _selfServiceWebViewHandlersAttached = true;
+                // 证书错误处理与 HTTP 通道同策略：仅对 IP 直连的校内网关放行，
+                // 域名站点（cas / ehall / xywzz 等）证书链均有效，不放行才是安全的。
+                _webView.CoreWebView2.ServerCertificateErrorDetected += (_, args) =>
+                {
+                    var host = Uri.TryCreate(args.RequestUri, UriKind.Absolute, out var uri) ? uri.Host : string.Empty;
+                    System.Net.IPAddress? parsedIp;
+                    var isIpLiteral = System.Net.IPAddress.TryParse(host.Trim('[', ']'), out parsedIp);
+                    args.Action = isIpLiteral
+                        ? CoreWebView2ServerCertificateErrorAction.AlwaysAllow
+                        : CoreWebView2ServerCertificateErrorAction.Cancel;
+                };
 
-            _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
+                _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
+            }
         }
         catch (Exception ex)
         {
+            _selfServiceWebViewInitTask = null;
             _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
         }
     }
@@ -1933,9 +1993,17 @@ public class LoginWebWindow : Window
         Show();
         Activate();
 
-        await _webView.EnsureCoreWebView2Async();
-        _statusText.Text = "正在连接校园网自服务系统，若已保存账号密码将自动填充...";
-        _webView.CoreWebView2.Navigate("https://xywzz.hfut.edu.cn:8443/Self/login/?302=LI");
+        try
+        {
+            await EnsureSelfServiceWebViewInitializedAsync();
+            if (_webView.CoreWebView2 == null) return;
+            _statusText.Text = "正在连接校园网自服务系统，若已保存账号密码将自动填充...";
+            _webView.CoreWebView2.Navigate("https://xywzz.hfut.edu.cn:8443/Self/login/?302=LI");
+        }
+        catch (Exception ex)
+        {
+            _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
+        }
     }
 
     public void ShowLoginWindow() => ShowWindow();
@@ -2254,7 +2322,7 @@ public class CourseLoginWebWindow : Window
             Hide();
         };
 
-        InitWebView();
+        _ = EnsureCourseWebViewInitializedAsync();
         ThemeManager.Shared.ApplyWindowTheme(this);
         ApplyTheme();
         ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(ApplyTheme);
@@ -2276,20 +2344,34 @@ public class CourseLoginWebWindow : Window
         }
     }
 
+    private Task? _courseWebViewInitTask;
+    private bool _courseWebViewHandlersAttached;
+    private bool _hasAppliedCurrentExtraction;
     private bool _isExtracting = false;
 
-    private async void InitWebView()
+    private Task EnsureCourseWebViewInitializedAsync()
+    {
+        _courseWebViewInitTask ??= InitCourseWebViewCoreAsync();
+        return _courseWebViewInitTask;
+    }
+
+    private async Task InitCourseWebViewCoreAsync()
     {
         try
         {
             string userDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HFUTCampusNet", "WebView2_Course");
             var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
             await _webView.EnsureCoreWebView2Async(env);
-            _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
-            _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+            if (!_courseWebViewHandlersAttached)
+            {
+                _courseWebViewHandlersAttached = true;
+                _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
+                _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+            }
         }
         catch (Exception ex)
         {
+            _courseWebViewInitTask = null;
             _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
         }
     }
@@ -2297,15 +2379,24 @@ public class CourseLoginWebWindow : Window
     public async void ShowWindow()
     {
         _isExtracting = false;
+        _hasAppliedCurrentExtraction = false;
         if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
         Show();
         Activate();
 
-        await _webView.EnsureCoreWebView2Async();
-        _statusText.Text = "请登录教务系统（如已登录将自动同步课表与考试）...";
-        // 对齐 Mac 端：直接导航至课表页，教务系统会自动无缝重定向到统一认证登录，登录后携票据自动跳回
-        _webView.CoreWebView2.Navigate("http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
+        try
+        {
+            await EnsureCourseWebViewInitializedAsync();
+            if (_webView.CoreWebView2 == null) return;
+            _statusText.Text = "请登录教务系统（如已登录将自动同步课表与考试）...";
+            // 对齐 Mac 端：直接导航至课表页，教务系统会自动无缝重定向到统一认证登录，登录后携票据自动跳回
+            _webView.CoreWebView2.Navigate("http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table");
+        }
+        catch (Exception ex)
+        {
+            _statusText.Text = $"WebView2 初始化失败: {ex.Message}";
+        }
     }
 
     public void ShowLoginWindow() => ShowWindow();
@@ -2350,7 +2441,14 @@ public class CourseLoginWebWindow : Window
                 {
                     string u = root.TryGetProperty("username", out var uE) ? uE.GetString() ?? "" : "";
                     string p = root.TryGetProperty("password", out var pE) ? pE.GetString() ?? "" : "";
-                    if (!string.IsNullOrWhiteSpace(u)) SettingsManager.Shared.PortalUsername = u.Trim();
+                    if (!string.IsNullOrWhiteSpace(u))
+                    {
+                        var newId = u.Trim();
+                        var prevId = (SettingsManager.Shared.PortalUsername ?? string.Empty).Trim();
+                        SettingsManager.Shared.PortalUsername = newId;
+                        if (!string.IsNullOrEmpty(prevId) && !string.Equals(prevId, newId, StringComparison.Ordinal))
+                            SettingsWindow.InvalidateAccountScopedData();
+                    }
                     if (!string.IsNullOrWhiteSpace(p)) SettingsManager.Shared.CasPassword = p.Trim();
                     SettingsManager.Shared.Save();
                     return;
@@ -2454,6 +2552,8 @@ public class CourseLoginWebWindow : Window
 
                 if (schedule != null && schedule.Lessons.Count > 0)
                 {
+                    if (_hasAppliedCurrentExtraction) return;
+                    _hasAppliedCurrentExtraction = true;
                     _statusText.Text = $"🎉 成功同步 {schedule.Lessons.Count} 节课程！正在同步期末考试、成绩单与空教室...";
                     
                     _ = Task.Run(async () =>
@@ -2716,7 +2816,7 @@ public class CourseLoginWebWindow : Window
     public async Task TriggerInPageExtractionAsync()
     {
         if (_webView.CoreWebView2 == null) return;
-        if (_isExtracting) return;
+        if (_isExtracting || _hasAppliedCurrentExtraction) return;
         _isExtracting = true;
         _statusText.Text = "⏳ 正在通过页面上下文提取课表、考试与成绩数据...";
 
@@ -3187,6 +3287,8 @@ public class CourseLoginWebWindow : Window
 
                     if (schedule != null && schedule.Lessons.Count > 0)
                     {
+                        if (_hasAppliedCurrentExtraction) return;
+                        _hasAppliedCurrentExtraction = true;
                         AppEvents.RaiseAuthStatusUpdated();
                         _statusText.Text = $"🎉 成功同步 {schedule.Lessons.Count} 节课程！正在同步期末考试、成绩单与空教室...";
 

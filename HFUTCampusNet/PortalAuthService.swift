@@ -176,7 +176,6 @@ public class PortalAuthService: NSObject, URLSessionDelegate {
     /// 执行校园网自动登录
     public func login(username: String? = nil, password: String? = nil, completion: @escaping (Bool, String) -> Void) {
         let generation = beginLoginAttempt()
-        CampusNetworkClient.shared.clearManualLogout()
         let user = (username ?? SettingsManager.shared.portalUsername).trimmingCharacters(in: .whitespacesAndNewlines)
         let pass = (password ?? SettingsManager.shared.portalPassword).trimmingCharacters(in: .whitespacesAndNewlines)
         let tracksSavedCredentials =
@@ -210,6 +209,7 @@ public class PortalAuthService: NSObject, URLSessionDelegate {
             }
             if case .online(let uid, _, _, _, _) = status,
                uid == user {
+                CampusNetworkClient.shared.clearManualLogout()
                 completion(true, "当前设备已认证在线（学号: \(uid)），网络通畅！")
                 return
             }
@@ -285,7 +285,13 @@ public class PortalAuthService: NSObject, URLSessionDelegate {
 
             let html = PortalAuthService.decodeHTMLString(from: data)
             if html.contains("Dr.COMWebLoginID_1.htm") || html.contains("DispTFM") {
-                completion(true, "登录成功！设备已认证上线")
+                let onlineUid = (self.extractVariable(name: "uid", from: html) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !onlineUid.isEmpty && onlineUid != user {
+                    completion(false, "当前网关在线账号为 \(onlineUid)，与提交学号 \(user) 不一致")
+                } else {
+                    CampusNetworkClient.shared.clearManualLogout()
+                    completion(true, "登录成功！设备已认证上线")
+                }
             } else if html.contains("msga='") {
                 let rawMsg = self.extractVariable(name: "msga", from: html) ?? ""
                 let friendlyMsg: String
@@ -318,8 +324,14 @@ public class PortalAuthService: NSObject, URLSessionDelegate {
                             return
                         }
                         switch status {
-                        case .online:
-                            completion(true, "登录成功！网络已连通")
+                        case .online(let onlineUid, _, _, _, _):
+                            let trimmedUid = onlineUid.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmedUid.isEmpty && trimmedUid != user {
+                                completion(false, "当前网关在线账号为 \(trimmedUid)，与提交学号 \(user) 不一致")
+                            } else {
+                                CampusNetworkClient.shared.clearManualLogout()
+                                completion(true, "登录成功！网络已连通")
+                            }
                         case .offline(let reason):
                             completion(false, "登录未成功: \(reason)")
                         case .notInCampusNet:
@@ -348,11 +360,13 @@ public class PortalAuthService: NSObject, URLSessionDelegate {
 
         let task = session.dataTask(with: request) { _, response, error in
             if let error = error {
+                CampusNetworkClient.shared.markManualLogoutFailed()
                 completion(false, "注销失败: \(error.localizedDescription)")
                 return
             }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else {
+                CampusNetworkClient.shared.markManualLogoutFailed()
                 completion(false, "注销失败（HTTP \(status)）")
                 return
             }

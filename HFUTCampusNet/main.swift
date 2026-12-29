@@ -19,6 +19,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, CampusNetworkClientDelegate 
         }
 
         // 无论如何都启动监测引擎！
+        WebVPNWindow.shared.restoreSession()
+        AI4SLocalProxy.shared.restore()
         CampusNetworkClient.shared.startMonitoring()
         ElectricityService.shared.fetchData { _ in }
         CampusCardService.shared.fetchData { _ in }
@@ -27,11 +29,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, CampusNetworkClientDelegate 
         }
         AcademicService.shared.startMonitoring()
         EmptyClassroomService.shared.startMonitoring()
-        if !(SettingsManager.shared.casTgcCookie ?? "").isEmpty
-            || !(SettingsManager.shared.ai4sSessionCookie ?? "").isEmpty {
-            AI4SModelService.shared.refreshQuotaQuick(completion: nil)
-        }
-
         if ProcessInfo.processInfo.arguments.contains("--show-main") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 CampusMainWindowController.shared.show(section: .dashboard)
@@ -40,7 +37,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CampusNetworkClientDelegate 
 
         if ProcessInfo.processInfo.arguments.contains("--show-settings") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                SettingsWindowController.shared.showSettings()
+                CampusMainWindowController.shared.showSettings()
             }
         }
 

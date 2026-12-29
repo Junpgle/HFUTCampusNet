@@ -8,7 +8,12 @@ public extension Notification.Name {
 public class CourseScheduleService {
     public static let shared = CourseScheduleService()
 
-    public private(set) var currentSchedule: CourseScheduleData?
+    private var _currentSchedule: CourseScheduleData?
+    public var currentSchedule: CourseScheduleData? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _currentSchedule
+    }
 
     private let stateLock = NSLock()
     private var scheduleGeneration = 0
@@ -59,7 +64,9 @@ public class CourseScheduleService {
                 print("⚠️ 忽略与当前教务账号不匹配的课表缓存")
                 return
             }
-            self.currentSchedule = schedule
+            stateLock.lock()
+            self._currentSchedule = schedule
+            stateLock.unlock()
         } catch {
             print("⚠️ 读取本地课表缓存失败: \(error)")
         }
@@ -81,7 +88,7 @@ public class CourseScheduleService {
             return false
         }
         metadataUpdate?()
-        currentSchedule = schedule
+        _currentSchedule = schedule
 
         var shouldNotify = false
         do {
@@ -106,7 +113,7 @@ public class CourseScheduleService {
     public func clearSchedule() {
         stateLock.lock()
         scheduleGeneration &+= 1
-        self.currentSchedule = nil
+        self._currentSchedule = nil
         try? fileManager.removeItem(at: cacheFileURL)
         stateLock.unlock()
         DispatchQueue.main.async {
@@ -139,7 +146,10 @@ public class CourseScheduleService {
         guard scheduleGeneration == generation else { return false }
 
         for cookie in cookies {
-            HTTPCookieStorage.shared.setCookie(cookie)
+            let dom = cookie.domain.lowercased()
+            if dom.contains("jxglstu.hfut.edu.cn") {
+                HTTPCookieStorage.shared.setCookie(cookie)
+            }
         }
         SettingsManager.shared.courseSessionCookie = cookieHeader
         if let studentId, !studentId.isEmpty {
@@ -489,12 +499,12 @@ public class CourseScheduleService {
         req.setValue("application/json, text/javascript, */*; q=0.01", forHTTPHeaderField: "Accept")
 
         let requestCookieHeader = cookieHeader ?? buildCookieHeader()
+        req.httpShouldHandleCookies = false
         if let requestCookieHeader {
-            req.httpShouldHandleCookies = false
             req.setValue(requestCookieHeader, forHTTPHeaderField: "Cookie")
         }
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+        URLSession.shared.campusQuery(with: req) { [weak self] data, response, error in
             if let error = error {
                 completion(.failure(CourseSyncError.networkError(error.localizedDescription)))
                 return
@@ -588,8 +598,8 @@ public class CourseScheduleService {
         req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
 
         let requestCookieHeader = cookieHeader ?? buildCookieHeader()
+        req.httpShouldHandleCookies = false
         if let requestCookieHeader {
-            req.httpShouldHandleCookies = false
             req.setValue(requestCookieHeader, forHTTPHeaderField: "Cookie")
         }
 
@@ -610,7 +620,7 @@ public class CourseScheduleService {
         }
         req.httpBody = bodyData
 
-        URLSession.shared.dataTask(with: req) { data, response, error in
+        URLSession.shared.campusQuery(with: req) { data, response, error in
             if let error = error {
                 completion(.failure(CourseSyncError.networkError(error.localizedDescription)))
                 return

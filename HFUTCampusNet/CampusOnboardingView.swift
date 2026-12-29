@@ -106,7 +106,7 @@ public final class CampusOnboardingWindowController: NSWindowController, NSWindo
             NSApp.activate(ignoringOtherApps: true)
             window?.makeKeyAndOrderFront(nil)
         } else {
-            SettingsWindowController.shared.showSettings()
+            CampusMainWindowController.shared.showSettings()
         }
     }
 }
@@ -884,11 +884,24 @@ struct CampusOnboardingView: View {
     private func persistAllSettings() {
         let s = SettingsManager.shared
         let prevDorm = (s.dormCampus, s.dormBuilding, s.dormRoom, s.dormEndNumber)
+        let prevUsername = s.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevStudentId = s.courseStudentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newUsername = portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        s.portalUsername = portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        s.portalUsername = newUsername
         s.portalPassword = portalPassword
         s.casPassword = casPassword
         s.autoLoginPortal = autoLoginPortal
+        if newUsername != prevUsername {
+            SettingsWindowController.shared.handleExternalAccountSwitch(
+                previousUsername: prevUsername,
+                previousStudentID: prevStudentId,
+                preserveCourseStudentID: false,
+                preserveUnifiedLoginSession: false,
+                preservePortalPassword: true,
+                preserveCasPassword: true
+            )
+        }
 
         s.dormCampus = dormCampus
         s.dormBuilding = dormBuilding.trimmingCharacters(in: .whitespacesAndNewlines)

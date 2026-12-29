@@ -10,9 +10,16 @@ private struct AccountScopedCampusCardCache: Codable {
 public class CampusCardService {
     public static let shared = CampusCardService()
 
-    public private(set) var latestData: CampusCardData?
+    private var _latestData: CampusCardData?
+    public var latestData: CampusCardData? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _latestData
+    }
     private let stateLock = NSLock()
     private var dataGeneration = 0
+    private var isFetching = false
+    private var pendingCompletions: [(Result<CampusCardData, Error>) -> Void] = []
 
     private let cacheURL: URL = {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -33,14 +40,16 @@ public class CampusCardService {
               cached.accountKey == Self.cacheAccountKey(for: username) else {
             return
         }
-        self.latestData = cached.data
+        stateLock.lock()
+        _latestData = cached.data
+        stateLock.unlock()
     }
 
     private func saveCachedData(_ data: CampusCardData, generation: Int) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard dataGeneration == generation else { return false }
-        latestData = data
+        _latestData = data
         let username = SettingsManager.shared.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         let cache = AccountScopedCampusCardCache(accountKey: Self.cacheAccountKey(for: username), data: data)
         if preserveLegacyCacheBackup(), let encoded = try? JSONEncoder().encode(cache) {
@@ -77,11 +86,16 @@ public class CampusCardService {
     public func clearCache() {
         stateLock.lock()
         dataGeneration &+= 1
-        latestData = nil
+        _latestData = nil
+        isFetching = false
+        let completions = pendingCompletions
+        pendingCompletions.removeAll()
         try? FileManager.default.removeItem(at: cacheURL)
         stateLock.unlock()
+        let err = Self.cancelledError()
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .campusCardDidUpdate, object: nil)
+            completions.forEach { $0(.failure(err)) }
         }
     }
 
@@ -91,27 +105,23 @@ public class CampusCardService {
         return dataGeneration == generation
     }
 
-    private func beginFetchGeneration() -> Int {
-        stateLock.lock()
-        dataGeneration &+= 1
-        let generation = dataGeneration
-        stateLock.unlock()
-        return generation
-    }
-
-    private func clearHuixinToken(generation: Int) -> Bool {
+    private func clearHuixinToken(failedToken: String, generation: Int) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard dataGeneration == generation else { return false }
-        SettingsManager.shared.huixinAuthToken = nil
+        let current = SettingsManager.shared.huixinAuthToken.map { ElectricityService.synjonesAuthHeaderValue(for: $0) }
+        let failed = ElectricityService.synjonesAuthHeaderValue(for: failedToken)
+        if current == nil || current == failed {
+            SettingsManager.shared.huixinAuthToken = nil
+        }
         return true
     }
 
     private func cachedTransactions(account: String, generation: Int) -> [CampusCardTransaction] {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard dataGeneration == generation, latestData?.cardAccount == account else { return [] }
-        return latestData?.transactions ?? []
+        guard dataGeneration == generation, _latestData?.cardAccount == account else { return [] }
+        return _latestData?.transactions ?? []
     }
 
     private static func cancelledError() -> NSError {
@@ -119,23 +129,51 @@ public class CampusCardService {
                 userInfo: [NSLocalizedDescriptionKey: "账号已切换，本次校园卡同步已取消"])
     }
 
-    /// 拉取校园卡余额与近期消费账单（自动复用或静默获取慧新易校 Token）
+    private func finishFetch(_ result: Result<CampusCardData, Error>, generation: Int) {
+        stateLock.lock()
+        guard dataGeneration == generation else {
+            stateLock.unlock()
+            return
+        }
+        isFetching = false
+        let completions = pendingCompletions
+        pendingCompletions.removeAll()
+        stateLock.unlock()
+        DispatchQueue.main.async {
+            completions.forEach { $0(result) }
+        }
+    }
+
+    /// 拉取校园卡余额与近期消费账单（自动复用或静默获取慧新易校 Token，并发请求自动合并）
     public func fetchData(completion: ((Result<CampusCardData, Error>) -> Void)? = nil) {
-        let generation = beginFetchGeneration()
+        stateLock.lock()
+        if let completion {
+            pendingCompletions.append(completion)
+        }
+        if isFetching {
+            stateLock.unlock()
+            return
+        }
+        isFetching = true
+        let generation = dataGeneration
+        stateLock.unlock()
+
+        let done: (Result<CampusCardData, Error>) -> Void = { [weak self] result in
+            self?.finishFetch(result, generation: generation)
+        }
 
         if let token = SettingsManager.shared.huixinAuthToken, !token.isEmpty {
-            executeCardQuery(token: token, allowRetry: true, generation: generation, completion: completion)
+            executeCardQuery(token: token, allowRetry: true, generation: generation, completion: done)
         } else {
             ElectricityService.shared.obtainHuiXinToken { [weak self] result in
                 guard let self, self.isCurrentGeneration(generation) else {
-                    DispatchQueue.main.async { completion?(.failure(Self.cancelledError())) }
                     return
                 }
                 switch result {
                 case .success(let token):
-                    self.executeCardQuery(token: token, allowRetry: false, generation: generation, completion: completion)
+                    self.executeCardQuery(token: token, allowRetry: false, generation: generation, completion: done)
                 case .failure(let err):
-                    DispatchQueue.main.async { completion?(.failure(err)) }
+                    done(.failure(err))
                 }
             }
         }
@@ -163,7 +201,7 @@ public class CampusCardService {
         cardReq.setValue(authHeader, forHTTPHeaderField: "Authorization")
         cardReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
 
-        URLSession.shared.dataTask(with: cardReq) { [weak self] data, response, error in
+        URLSession.shared.campusQuery(with: cardReq) { [weak self] data, response, error in
             guard let self = self else { return }
             guard self.isCurrentGeneration(generation) else {
                 DispatchQueue.main.async { completion?(.failure(Self.cancelledError())) }
@@ -180,7 +218,7 @@ public class CampusCardService {
             let jsonCode = json?["code"] as? Int ?? httpStatus
 
             if httpStatus == 401 || httpStatus == 403 || jsonCode == 401 || jsonCode == 403 {
-                guard self.clearHuixinToken(generation: generation) else {
+                guard self.clearHuixinToken(failedToken: token, generation: generation) else {
                     DispatchQueue.main.async { completion?(.failure(Self.cancelledError())) }
                     return
                 }
@@ -280,6 +318,7 @@ public class CampusCardService {
                         return
                     }
                     self.checkLowBalanceWarning(cardData)
+                    CountDownTodoSyncService.shared.autoSyncIfEnabled(cardData: cardData)
                     NotificationCenter.default.post(name: .campusCardDidUpdate, object: cardData)
                     completion?(.success(cardData))
                 }
@@ -321,7 +360,7 @@ public class CampusCardService {
         req.setValue(authHeader, forHTTPHeaderField: "Authorization")
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+        URLSession.shared.campusQuery(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
             guard self.isCurrentGeneration(generation) else {
                 completion(accumulated)
@@ -348,9 +387,11 @@ public class CampusCardService {
                 let jnTimeStr = (rec["jndatetimeStr"] as? String) ?? (rec["effectdateStr"] as? String) ?? ""
                 let tranAmtFen = Self.integerValue(rec["tranamt"]) ?? 0
                 let cardBalFen = Self.integerValue(rec["cardBalance"])
-                let orderId = (rec["orderId"] as? String)
-                    ?? (rec["orderId"] as? NSNumber)?.stringValue
-                    ?? "tx-\(jnTimeStr)|\(resume)|\(turnoverType)|\(tranAmtFen)|\(cardBalFen ?? -1)"
+                let rawOrderId = ((rec["orderId"] as? String) ?? (rec["orderId"] as? NSNumber)?.stringValue)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let orderId = (rawOrderId?.isEmpty == false)
+                    ? rawOrderId!
+                    : "tx-\(jnTimeStr)|\(resume)|\(turnoverType)|\(tranAmtFen)|\(cardBalFen ?? -1)"
 
                 let amountRMB = Double(abs(tranAmtFen)) / 100.0
                 let balAfterRMB = cardBalFen.map { Double($0) / 100.0 }
@@ -366,21 +407,27 @@ public class CampusCardService {
                 list.append(item)
             }
 
+            let previousUniqueCount = self.mergeTransactions(accumulated).count
             let combined = accumulated + list
             let total = Self.integerValue(dataObj["total"])
             let totalPages = Self.integerValue(dataObj["pages"])
-            let uniqueCount = self.mergeTransactions(combined).count
+            let mergedCombined = self.mergeTransactions(combined)
+            let uniqueCount = mergedCombined.count
             let hasTotal = total.map { $0 > 0 } ?? false
             let hasPageCount = totalPages.map { $0 > 0 } ?? false
-            let metadataShowsMore = (hasTotal && uniqueCount < (total ?? 0)) ||
-                (hasPageCount && page < (totalPages ?? 0))
+            let metadataShowsMore: Bool = {
+                if hasPageCount { return page < (totalPages ?? 0) }
+                if hasTotal { return uniqueCount < (total ?? 0) }
+                return false
+            }()
             let hasPaginationMetadata = hasTotal || hasPageCount
             let reachedEnd = records.isEmpty ||
+                uniqueCount == previousUniqueCount ||
                 (hasPaginationMetadata && !metadataShowsMore) ||
                 (!hasPaginationMetadata && records.count < size) ||
                 page >= maximumPages
             if reachedEnd {
-                completion(self.mergeTransactions(combined))
+                completion(mergedCombined)
             } else {
                 self.fetchTransactions(
                     authHeader: authHeader,

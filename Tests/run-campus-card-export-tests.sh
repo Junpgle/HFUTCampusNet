@@ -13,6 +13,8 @@ swiftc \
     "$ROOT/HFUTCampusNet/ElectricityModels.swift" \
     "$ROOT/HFUTCampusNet/CourseModels.swift" \
     "$ROOT/HFUTCampusNet/EmptyClassroomModels.swift" \
+    "$ROOT/HFUTCampusNet/WebVPN.swift" \
+    "$ROOT/HFUTCampusNet/WebVPNQuery.swift" \
     "$ROOT/HFUTCampusNet/LibraryBorrowModels.swift" \
     "$ROOT/HFUTCampusNet/CampusCalendarService.swift" \
     "$ROOT/HFUTCampusNet/CourseScheduleService.swift" \

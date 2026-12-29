@@ -71,10 +71,46 @@ public final class CampusAppStore: ObservableObject {
     @Published public var isLoggingInPortal: Bool = false
     @Published public var isLoggingOutPortal: Bool = false
 
+    var canLoginPortal: Bool {
+        switch portalLoginState {
+        case .expired, .notLoggedIn: return true
+        default: return false
+        }
+    }
+
+    var portalLabel: String {
+        switch portalLoginState {
+        case .valid: return "校园网已登录"
+        case .expired, .notLoggedIn: return "校园网未登录"
+        case .unreachable, .notApplicable: return "未连接校园网"
+        case .unknown, .checking: return "校园网检测中"
+        }
+    }
+
+    /// 统一身份认证当前是否处于有效会话（总览页「统一身份认证」按钮据此显示已认证并置灰）。
+    var isUnifiedSSOAuthenticated: Bool {
+        if case .valid = casLoginState { return true }
+        return false
+    }
+
+    var portalButtonTitle: String {
+        if isLoggingInPortal { return "登录中…" }
+        if case .unreachable = portalLoginState { return "请连接校园网" }
+        return canLoginPortal ? "一键登录校园网" : "检测校园网中…"
+    }
+
+    func applyPortalStatus(_ status: PortalStatus) {
+        switch status {
+        case .online(let uid, _, _, _, _): portalLoginState = .valid("已在线 · \(uid)")
+        case .offline(let reason): portalLoginState = .expired("网关未认证：\(reason)")
+        case .notInCampusNet: portalLoginState = .unreachable("未连接校园网")
+        }
+    }
+
     public var isPortalOnline: Bool {
         switch portalLoginState {
         case .valid: return true
-        case .expired, .notLoggedIn, .unreachable: return false
+        case .expired, .notLoggedIn, .unreachable, .notApplicable: return false
         case .unknown, .checking: return networkData.isLoggedIn
         }
     }
@@ -105,6 +141,8 @@ public final class CampusAppStore: ObservableObject {
             .campusCardDidUpdate,
             .academicDataDidUpdate,
             .ai4sModelsDidUpdate,
+            .studentPortraitDidUpdate,
+            .libraryBorrowDidUpdate,
             .historyStatsDidUpdate,
             .powerModeConfigDidChange,
             .powerSourceDidChange
@@ -121,6 +159,15 @@ public final class CampusAppStore: ObservableObject {
             }
             observers.append(token)
         }
+    }
+
+    public func resetAccountScopedUIState() {
+        casLoginState = .unknown
+        portalLoginState = .unknown
+        selfServiceLoginState = .unknown
+        lastAuthCheckTime = nil
+        ai4sSelectedPlaygroundModel = ""
+        syncAllSnapshots()
     }
 
     public func syncAllSnapshots() {
@@ -468,14 +515,7 @@ public final class CampusAppStore: ObservableObject {
         group.enter()
         PortalAuthService.shared.checkStatus { [weak self] status in
             Task { @MainActor [weak self] in
-                switch status {
-                case .online(let uid, _, _, _, _):
-                    self?.portalLoginState = .valid("已在线 · \(uid)")
-                case .offline(let reason):
-                    self?.portalLoginState = .expired("网关未认证：\(reason)")
-                case .notInCampusNet:
-                    self?.portalLoginState = .unreachable("未连接校园网")
-                }
+                self?.applyPortalStatus(status)
                 group.leave()
             }
         }
@@ -490,6 +530,8 @@ public final class CampusAppStore: ObservableObject {
                     self?.selfServiceLoginState = .expired(res.summary)
                 case .failed:
                     self?.selfServiceLoginState = .unreachable(res.summary)
+                case .skipped:
+                    self?.selfServiceLoginState = .notApplicable(res.summary)
                 case .idle, .checking:
                     self?.selfServiceLoginState = .unknown
                 }

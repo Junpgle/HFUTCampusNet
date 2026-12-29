@@ -82,8 +82,11 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
     private UIElement BuildNetworkSection(bool animate)
     {
         var root = new StackPanel();
-        double todayMB = Math.Max(0, _store.TodayFlowMB);
-        double monthMB = Math.Max(0, Math.Max(_store.NetworkData.UsedMB ?? 0, CampusHistoryManager.Shared.CurrentMonthUsedFlowMB));
+        double rawTodayMB = _store.TodayFlowMB;
+        double todayMB = double.IsFinite(rawTodayMB) ? Math.Max(0, rawTodayMB) : 0;
+        double rawUsedMB = _store.NetworkData.UsedMB ?? 0;
+        double rawHistMB = CampusHistoryManager.Shared.CurrentMonthUsedFlowMB;
+        double monthMB = Math.Max(0, Math.Max(double.IsFinite(rawUsedMB) ? rawUsedMB : 0, double.IsFinite(rawHistMB) ? rawHistMB : 0));
         var records = CampusHistoryManager.Shared.GetPastDaysFlowRecords(30).OrderByDescending(r => r.DateString, StringComparer.Ordinal).ToList();
 
         var kpiRow = BuildKpiRow(
@@ -377,8 +380,7 @@ public sealed class CampusUsageStatsView : System.Windows.Controls.UserControl
         var tx = card?.Transactions ?? new List<CampusCardTransaction>();
         var todayStr = EmptyClassroomService.TodayDateString();
         double todayExpense = tx.Where(t => t.IsExpense && t.DateOnlyString == todayStr).Sum(t => t.AmountRMB);
-        var monthPrefix = todayStr.Length >= 7 ? todayStr[..7] : todayStr;
-        double monthExpense = tx.Where(t => t.IsExpense && t.MonthPrefixString == monthPrefix).Sum(t => t.AmountRMB);
+        double monthExpense = card?.CurrentMonthSpentRMB() ?? 0.0;
         double budget = Math.Max(1.0, SettingsManager.Shared.CampusCardDailyBudget);
 
         var kpiRow = BuildKpiRow(

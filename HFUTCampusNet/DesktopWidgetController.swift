@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 
-public class DesktopWidgetController: NSWindowController, NetworkSpeedMonitorDelegate {
+public class DesktopWidgetController: NSWindowController, NetworkSpeedMonitorDelegate, NSWindowDelegate {
     public static let shared = DesktopWidgetController()
 
     private var visualEffectView: NSView!
@@ -54,6 +54,7 @@ public class DesktopWidgetController: NSWindowController, NetworkSpeedMonitorDel
         window.isMovableByWindowBackground = true
 
         super.init(window: window)
+        window.delegate = self
         setupUI(width: width, height: height)
         applyWindowLayerMode()
 
@@ -940,6 +941,12 @@ public class DesktopWidgetController: NSWindowController, NetworkSpeedMonitorDel
         updateSpeedDisplayForPowerState()
         startSpeedCarousel()
         NetworkSpeedMonitor.shared.evaluateState()
+    }
+
+    public func windowDidMove(_ notification: Notification) {
+        if let window = window {
+            SettingsManager.shared.widgetOrigin = window.frame.origin
+        }
     }
 
     public func toggleWidget() {

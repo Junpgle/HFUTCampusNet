@@ -12,14 +12,37 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
     public static let shared = CampusNetworkClient()
 
     public weak var delegate: CampusNetworkClientDelegate?
-    public private(set) var latestData: CampusNetworkData = CampusNetworkData()
+    // History readers must not wait for the UI or initialize the network client.
+    private static let devicesLock = NSLock()
+    private static var devices: [OnlineDeviceSession] = []
+    static var onlineDevicesSnapshot: [OnlineDeviceSession] {
+        devicesLock.lock()
+        defer { devicesLock.unlock() }
+        return devices
+    }
+
+    public private(set) var latestData: CampusNetworkData = CampusNetworkData() {
+        didSet {
+            Self.devicesLock.lock()
+            Self.devices = latestData.onlineDevices
+            Self.devicesLock.unlock()
+        }
+    }
 
     private let dashboardURL = URL(string: "https://xywzz.hfut.edu.cn:8443/Self/dashboard")!
     
-    // 快速心跳定时器（每 8 秒探测一次网关在线状态）
-    private var heartbeatTimer: Timer?
-    // 完整数据抓取定时器（默认每 5 分钟抓取一次自服务）
-    private var dashboardTimer: Timer?
+    private var monitoringTimers: [RefreshFeature: Timer] = [:]
+
+    private var pathGeneration = 0
+    private var campusIP: String?
+    private var adaptive = AdaptiveRefresh()
+    private var activityTimer: Timer?
+    private var boostedFeatures: Set<RefreshFeature> = []
+    private(set) var boostSummary = "" {
+        didSet {
+            if oldValue != boostSummary { NotificationCenter.default.post(name: .adaptiveRefreshChanged, object: nil) }
+        }
+    }
 
     private var isHeartbeating: Bool = false
     private var pendingForceDashboard: Bool = false
@@ -29,9 +52,10 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
     private var wasOffline: Bool = false
     private var isManuallyLoggedOut: Bool = false
     private var manualLogoutTimestamp: Date? = nil
+    private var manualLogoutFailed: Bool = false
     private var hasFetchedHuiXinFallback: Bool = false
     private var lastDashboardAttemptTime: Date? = nil
-    private var latestRedirectSessionId: String? = nil
+    private var redirectSessionIds: [Int: String] = [:]
     private var accountGeneration = 0
 
     private func isCurrentPortalAccount(_ username: String) -> Bool {
@@ -56,6 +80,10 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
     }
 
     public func clearAccountScopedData() {
+        campusIP = nil
+        AI4SModelService.shared.setCampusOnline(false)
+        adaptive = AdaptiveRefresh()
+        if isMonitoring { scheduleMonitoringTimers() }
         accountGeneration &+= 1
         isHeartbeating = false
         pendingForceDashboard = false
@@ -63,9 +91,10 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
         wasOffline = false
         isManuallyLoggedOut = false
         manualLogoutTimestamp = nil
+        manualLogoutFailed = false
         hasFetchedHuiXinFallback = false
         lastDashboardAttemptTime = nil
-        latestRedirectSessionId = nil
+        redirectSessionIds.removeAll()
         latestData = CampusNetworkData()
         if let usedMB = CampusHistoryManager.shared.currentMonthUsedFlowMB, usedMB > 0 {
             latestData.usedFlow = String(format: "%.0f M", usedMB)
@@ -98,6 +127,8 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
         if let bal = CampusHistoryManager.shared.latestFlowBalanceRMB {
             latestData.balance = String(format: "%.2f 元", bal)
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(recordChat), name: .campusChatStarted, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(recordBilling), name: .ai4sModelsDidUpdate, object: nil)
         setupSystemWakeListener()
         setupPathMonitor()
     }
@@ -112,54 +143,134 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
         scheduleMonitoringTimers()
     }
 
+    @objc private func recordChat() {
+        guard activityTimer != nil else { return }
+        adaptive.chat(at: Date())
+        scheduleMonitoringTimers()
+    }
+
+    @objc private func recordBilling() {
+        guard activityTimer != nil else { return }
+        if let snapshot = AI4SModelService.shared.latestSnapshot, let billing = snapshot.billing {
+            adaptive.observe(requests: billing.dailyRequestUsed, tokens: billing.dailyTokenUsed, at: snapshot.lastSyncTime)
+        }
+        scheduleMonitoringTimers()
+    }
+
+    private func setCampusIP(_ ip: String?) {
+        let path = pathMonitor?.currentPath
+        let online = ip != nil && path?.status == .satisfied && path?.isExpensive == false
+            && path?.usesInterfaceType(.cellular) == false
+        let confirmedIP = online ? ip : nil
+        guard campusIP != confirmedIP else { return }
+        campusIP = confirmedIP
+        stopActivityTimer()
+        let service = AI4SModelService.shared
+        service.setCampusOnline(online)
+        if isMonitoring { scheduleMonitoringTimers() }
+        if online { service.refreshQuotaQuick() }
+    }
+
+    private func sampleCampusTraffic(at now: Date) {
+        adaptive.sampleCampus(ip: campusIP, at: now) {
+            NetworkSpeedMonitor.shared.campusPackets(ip: $0)
+        }
+    }
+
+    private func configureActivityTimer() {
+        guard AdaptiveRefresh.enabled, campusIP != nil else {
+            stopActivityTimer()
+            return
+        }
+        guard activityTimer == nil else { return }
+        sampleCampusTraffic(at: Date())
+        // Only compare fresh billing samples from this campus session.
+        let timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            guard let self, self.isMonitoring, !self.isPausedForSleep else { return }
+            let now = Date()
+            self.sampleCampusTraffic(at: now)
+            let active = self.activeBoosts(at: now)
+            if self.boostedFeatures != active { self.scheduleMonitoringTimers() }
+        }
+        timer.tolerance = 2
+        activityTimer = timer
+    }
+
+    private func activeBoosts(at now: Date) -> Set<RefreshFeature> {
+        Set([RefreshFeature.dashboard, .quota].filter { adaptive.target($0, saving: false, at: now) != nil })
+    }
+
+    private func stopActivityTimer() {
+        boostedFeatures.removeAll()
+        activityTimer?.invalidate()
+        activityTimer = nil
+        adaptive = AdaptiveRefresh()
+        boostSummary = ""
+    }
+
     /// 仅重排定时器，不立即发起网络请求。
     private func scheduleMonitoringTimers() {
-        heartbeatTimer?.invalidate()
-        dashboardTimer?.invalidate()
-
-        let onBattery = SettingsManager.isOnBatteryPower()
-
-        // 心跳间隔：插电 30 秒，电池下按省电设置放宽（内核级 NWPathMonitor 已毫秒级重连，心跳无需频繁探测）
-        let heartbeatInterval = PowerSaver.heartbeatInterval(onBattery: onBattery)
-        let hTimer = Timer.scheduledTimer(withTimeInterval: heartbeatInterval, repeats: true) { [weak self] _ in
-            self?.performHeartbeatCheck()
-        }
-        hTimer.tolerance = PowerSaver.tolerance(for: heartbeatInterval)
-        heartbeatTimer = hTimer
-
-        // 自服务数据轮询：电池下按省电设置放宽，降低后台 TLS 握手与无线射频功耗
-        let interval = PowerSaver.dashboardInterval(onBattery: onBattery)
-        let divisor = PowerSaver.secondaryDivisor(onBattery: onBattery)
-        var pollCounter = 0
-        let dTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            self.fetchDashboardData()
-            pollCounter += 1
-            // 电费与一卡通每 N 个周期拉取一次（插电时 N = 1）
-            if pollCounter % divisor == 0 {
-                ElectricityService.shared.fetchData { _ in }
-                CampusCardService.shared.fetchData { _ in }
-                if !(SettingsManager.shared.casTgcCookie ?? "").isEmpty
-                    || !(SettingsManager.shared.ai4sSessionCookie ?? "").isEmpty {
-                    AI4SModelService.shared.refreshQuotaQuick(completion: nil)
-                }
+        configureActivityTimer()
+        let battery = SettingsManager.isOnBatteryPower()
+        let saving = PowerSaver.savingActive(onBattery: battery)
+        let now = Date()
+        boostedFeatures = activeBoosts(at: now)
+        var boosts: [String] = []
+        func schedule(_ feature: RefreshFeature, _ action: @escaping (CampusNetworkClient) -> Void) {
+            var interval = feature.interval(onBattery: battery)
+            if let target = adaptive.target(feature, saving: saving, at: now), target < interval {
+                interval = target
+                boosts.append((feature == .quota ? "AI4S" : "校园网") + "每\(Int(target))秒")
             }
+            if monitoringTimers[feature]?.timeInterval == interval { return }
+            let old = monitoringTimers.removeValue(forKey: feature)
+            var next = now.addingTimeInterval(interval)
+            if let old, old.timeInterval > interval { next = min(next, old.fireDate) }
+            old?.invalidate()
+            guard interval > 0 else { return }
+            let timer = Timer(fire: next, interval: interval, repeats: true) { [weak self] _ in
+                guard let self, self.isMonitoring, !self.isPausedForSleep else { return }
+                action(self)
+            }
+            timer.tolerance = PowerSaver.tolerance(for: interval)
+            RunLoop.main.add(timer, forMode: .common)
+            monitoringTimers[feature] = timer
         }
-        dTimer.tolerance = PowerSaver.tolerance(for: interval)
-        dashboardTimer = dTimer
+        schedule(.heartbeat) { $0.performHeartbeatCheck() }
+        schedule(.dashboard) { $0.fetchDashboardData() }
+        if AI4SModelService.shared.canAccessCampus {
+            schedule(.quota) { _ in AI4SModelService.shared.refreshQuotaQuick() }
+        } else {
+            monitoringTimers.removeValue(forKey: .quota)?.invalidate()
+        }
+        boostSummary = boosts.joined(separator: "、")
+        schedule(.electricity) { _ in ElectricityService.shared.fetchData { _ in } }
+        schedule(.card) { _ in CampusCardService.shared.fetchData { _ in } }
+        schedule(.courses) { _ in
+            guard SettingsManager.shared.courseTableEnabled else { return }
+            CourseScheduleService.shared.syncSchedule { _ in }
+        }
+        schedule(.library) { _ in LibraryBorrowManager.shared.syncWithRemote() }
+        schedule(.portrait) { _ in StudentPortraitEatService.shared.sync() }
+        schedule(.rooms) { _ in
+            EmptyClassroomService.shared.syncTodayAndTomorrowStudyRooms(forceRefresh: true) { _ in }
+        }
     }
 
     /// 停止监测
     public func stopMonitoring() {
         isMonitoring = false
+        pathGeneration &+= 1
+        isHeartbeating = false
+        campusIP = nil
+        AI4SModelService.shared.setCampusOnline(false)
         invalidateMonitoringTimers()
     }
 
     private func invalidateMonitoringTimers() {
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = nil
-        dashboardTimer?.invalidate()
-        dashboardTimer = nil
+        stopActivityTimer()
+        monitoringTimers.values.forEach { $0.invalidate() }
+        monitoringTimers.removeAll()
     }
 
     @objc private func handlePowerSourceChange() {
@@ -167,23 +278,26 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
         scheduleMonitoringTimers()
     }
 
-    /// 重新设定自服务刷新周期
-    public func updateInterval(_ interval: TimeInterval) {
-        SettingsManager.shared.refreshInterval = interval
-        startMonitoring()
-    }
-
     /// 记录用户主动点击了注销网关，暂停自动重连直到用户再次主动登录
     public func markManualLogout() {
         isManuallyLoggedOut = true
         manualLogoutTimestamp = Date()
+        manualLogoutFailed = false
         markOfflineInstantly(reason: "已手动注销校园网")
+    }
+
+    /// 标记手动注销请求失败，保持暂停自动重连，避免意外重新上线
+    public func markManualLogoutFailed() {
+        if isManuallyLoggedOut {
+            manualLogoutFailed = true
+        }
     }
 
     /// 清除手动注销标记，恢复自动重连
     public func clearManualLogout() {
         isManuallyLoggedOut = false
         manualLogoutTimestamp = nil
+        manualLogoutFailed = false
     }
 
     /// 手动强制刷新
@@ -246,7 +360,8 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
         isPausedForSleep = false
         startMonitoring()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            self?.performHeartbeatCheck(forceDashboard: true)
+            guard let self = self, self.isMonitoring, !self.isPausedForSleep else { return }
+            self.performHeartbeatCheck(forceDashboard: true)
         }
     }
 
@@ -266,12 +381,18 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
         pathMonitor = NWPathMonitor()
         pathMonitor?.pathUpdateHandler = { [weak self] path in
             DispatchQueue.main.async {
-                guard let self = self, !self.isPausedForSleep else { return }
+                guard let self = self, self.isMonitoring, !self.isPausedForSleep else { return }
+                self.pathGeneration &+= 1
+                self.isHeartbeating = false
+                self.setCampusIP(nil)
                 if path.status == .satisfied {
                     // Wi-Fi 重新连上，立刻触发检测与自动重连！
                     self.performHeartbeatCheck(forceDashboard: true)
                 } else {
                     // Wi-Fi 物理断开，立刻将状态置为离线！
+                    if #available(macOS 13.0, *) {
+                        CampusAppStore.shared.applyPortalStatus(.notInCampusNet)
+                    }
                     self.markOfflineInstantly(reason: "Wi-Fi 或网络已断开")
                 }
             }
@@ -281,6 +402,7 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
 
     /// 立即置为离线，秒级响应状态栏
     private func markOfflineInstantly(reason: String) {
+        setCampusIP(nil)
         self.wasOffline = true
         var data = self.latestData
         data.isLoggedIn = false
@@ -301,15 +423,25 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
         guard !isHeartbeating else { return }
         isHeartbeating = true
 
+        let checkedPath = pathGeneration
         PortalAuthService.shared.checkStatus { [weak self] portalStatus in
-            guard let self = self else { return }
+            guard let self, self.pathGeneration == checkedPath else { return }
+            if self.accountGeneration == generation {
+                self.isHeartbeating = false
+            }
             guard self.isCurrentPortalAccount(username, generation: generation) else { return }
-            self.isHeartbeating = false
             let shouldForceDashboard = forceDashboard || self.pendingForceDashboard
             self.pendingForceDashboard = false
 
+            if #available(macOS 13.0, *) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.pathGeneration == checkedPath, self.accountGeneration == generation else { return }
+                    CampusAppStore.shared.applyPortalStatus(portalStatus)
+                }
+            }
             switch portalStatus {
             case .offline(let reason):
+                self.setCampusIP(nil)
                 // 掉线了！立刻将 UI 置为离线，秒级反应！
                 self.wasOffline = true
                 var data = self.latestData
@@ -325,22 +457,28 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
                         if success {
                             // 重新检测状态并通知
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                guard self.isCurrentPortalAccount(username, generation: generation) else { return }
+                                guard self.isCurrentPortalAccount(username, generation: generation), !self.isManuallyLoggedOut else { return }
                                 self.performHeartbeatCheck(forceDashboard: true)
                             }
                         }
                     }
                 }
 
-            case .online(_, _, let flowMB, let fee, _):
-                // 若用户刚在 6 秒内手动点击了注销，网关会话可能尚在异步拆除中，忽略此过渡态在线响应，防止清除 isManuallyLoggedOut 后触发自动重连
-                if self.isManuallyLoggedOut,
-                   let logoutTime = self.manualLogoutTimestamp,
-                   Date().timeIntervalSince(logoutTime) < 6.0 {
-                    return
+            case .online(_, let ip, let flowMB, let fee, _):
+                // 若用户已手动点击注销：注销失败或 6 秒过渡期内忽略在线响应，防止意外清除 isManuallyLoggedOut 后触发自动重连
+                if self.isManuallyLoggedOut {
+                    if self.manualLogoutFailed {
+                        return
+                    }
+                    if let logoutTime = self.manualLogoutTimestamp,
+                       Date().timeIntervalSince(logoutTime) < 6.0 {
+                        return
+                    }
                 }
+                self.setCampusIP(ip.trimmingCharacters(in: .whitespacesAndNewlines))
                 self.isManuallyLoggedOut = false
                 self.manualLogoutTimestamp = nil
+                self.manualLogoutFailed = false
                 // 如果先前处于掉线状态，现在恢复了，触发系统横幅通知！
                 if self.wasOffline {
                     self.wasOffline = false
@@ -473,8 +611,10 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
 
         let task = session.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
+            if self.accountGeneration == generation {
+                self.isFetchingDashboard = false
+            }
             guard self.isCurrentPortalAccount(username, generation: generation) else { return }
-            self.isFetchingDashboard = false
 
             if let error = error {
                 print("自服务抓取异常: \(error.localizedDescription)")
@@ -520,8 +660,8 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
         result.availableFlow = parsed.availableFlow
         result.flowProtection = parsed.flowProtection
         if parsed.usedFlow != "-- M" {
-            // 若当前已有网关精确到 MB 的数值，且自服务面板返回的粗粒度 GB 折算值因两位小数截断略小于当前值（相差 15 MB 以内），保留精确 MB 值防止倒退
-            if let curMB = result.usedMB, let newMB = parsed.usedMB, curMB > newMB && (curMB - newMB) <= 15.0 {
+            // 若当前已有网关精确到 MB 的数值，且自服务面板返回的粗粒度 GB 折算值因两位小数截断略小于当前值（2× 折算误差约 20.48 MB），保留精确 MB 值防止倒退
+            if let curMB = result.usedMB, let newMB = parsed.usedMB, curMB > newMB && (curMB - newMB) <= 21.0 {
                 // keep result.usedFlow
             } else {
                 result.usedFlow = parsed.usedFlow
@@ -562,7 +702,7 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
         req.setValue(dashboardURL.absoluteString, forHTTPHeaderField: "Referer")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
 
-        let task = session.dataTask(with: req) { [weak self] data, _, error in
+        let task = session.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else {
                 completion?()
                 return
@@ -571,23 +711,41 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
                 DispatchQueue.main.async { completion?() }
                 return
             }
+            if let httpResp = response as? HTTPURLResponse,
+               (httpResp.statusCode == 301 || httpResp.statusCode == 302) {
+                SettingsManager.shared.sessionCookie = nil
+                DispatchQueue.main.async { completion?() }
+                return
+            }
             guard error == nil, let data = data,
                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-                completion?()
+                if let data = data,
+                   let text = String(data: data, encoding: .utf8),
+                   text.contains("欢迎登录用户自助服务系统") || text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+                    SettingsManager.shared.sessionCookie = nil
+                }
+                DispatchQueue.main.async { completion?() }
                 return
             }
 
             var sessions: [OnlineDeviceSession] = []
             for item in arr {
-                let sid = "\(item["sessionId"] ?? "")"
+                let rawSid = item["sessionId"]
+                let sid = ((rawSid as? String) ?? (rawSid as? NSNumber)?.stringValue ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !sid.isEmpty else { continue }
                 let ip = (item["ip"] as? String) ?? "--"
                 let mac = (item["mac"] as? String) ?? ""
                 let loginTime = (item["loginTime"] as? String) ?? "--"
-                let useTimeSec = Int("\(item["useTime"] ?? "0")") ?? 0
-                let useMinutes = max(0, Int(round(Double(useTimeSec) / 60.0)))
-                let downKB = Double("\(item["downFlow"] ?? "0")") ?? 0
-                let upKB = Double("\(item["upFlow"] ?? "0")") ?? 0
+                let useTimeSec = (item["useTime"] as? NSNumber)?.doubleValue
+                    ?? Double("\(item["useTime"] ?? "0")") ?? 0
+                let useMinutes = useTimeSec.isFinite ? max(0, Int(round(useTimeSec / 60.0))) : 0
+                let rawDownKB = (item["downFlow"] as? NSNumber)?.doubleValue
+                    ?? Double("\(item["downFlow"] ?? "0")") ?? 0
+                let rawUpKB = (item["upFlow"] as? NSNumber)?.doubleValue
+                    ?? Double("\(item["upFlow"] ?? "0")") ?? 0
+                let downKB = rawDownKB.isFinite && rawDownKB >= 0 ? rawDownKB : 0
+                let upKB = rawUpKB.isFinite && rawUpKB >= 0 ? rawUpKB : 0
                 let usedMB = (downKB + upKB) / 1024.0
                 var termType = (item["terminalType"] as? String) ?? "未知终端"
                 if termType.hasPrefix("#") {
@@ -643,8 +801,13 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
             return
         }
         let cleanCookie = cookie.contains("JSESSIONID=") ? cookie : "JSESSIONID=\(cookie)"
-        let encodedSid = sessionId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sessionId
-        let url = URL(string: "https://xywzz.hfut.edu.cn:8443/Self/dashboard/tooffline?sessionid=\(encodedSid)")!
+        var strictQueryAllowed = CharacterSet.urlQueryAllowed
+        strictQueryAllowed.remove(charactersIn: "+&=%#")
+        let encodedSid = sessionId.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed) ?? sessionId
+        guard let url = URL(string: "https://xywzz.hfut.edu.cn:8443/Self/dashboard/tooffline?sessionid=\(encodedSid)") else {
+            completion(false, "设备会话 ID 无效")
+            return
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue(cleanCookie, forHTTPHeaderField: "Cookie")
@@ -710,7 +873,10 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
 
         let step1Task = session.dataTask(with: step1Req) { [weak self] data, response, error in
             guard let self = self else { return }
-            guard self.isCurrentPortalAccount(username, generation: generation) else { return }
+            guard self.isCurrentPortalAccount(username, generation: generation) else {
+                if self.accountGeneration == generation { self.isFetchingDashboard = false }
+                return
+            }
             guard error == nil, let data = data,
                   let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
                 self.isFetchingDashboard = false
@@ -721,7 +887,7 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
             var jsessionId: String? = nil
             if let httpResp = response as? HTTPURLResponse,
                let setCookie = httpResp.value(forHTTPHeaderField: "Set-Cookie"),
-               let match = setCookie.range(of: #"JSESSIONID=([0-9A-Za-z_]+)"#, options: .regularExpression) {
+               let match = setCookie.range(of: #"JSESSIONID=([0-9A-Za-z_.-]+)"#, options: .regularExpression) {
                 jsessionId = String(setCookie[match]).replacingOccurrences(of: "JSESSIONID=", with: "")
             }
             if jsessionId == nil,
@@ -752,7 +918,10 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
 
             let step2Task = self.session.dataTask(with: step2Req) { [weak self] _, _, _ in
                 guard let self = self else { return }
-                guard self.isCurrentPortalAccount(username, generation: generation) else { return }
+                guard self.isCurrentPortalAccount(username, generation: generation) else {
+                    if self.accountGeneration == generation { self.isFetchingDashboard = false }
+                    return
+                }
 
                 // 4. 计算 MD5 密码并提交 POST /Self/login/verify
                 let md5Password = Insecure.MD5.hash(data: Data(password.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -765,20 +934,27 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
                 step3Req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
                 step3Req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
 
-                let encUser = username.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? username
-                let bodyStr = "foo=&bar=&checkcode=\(checkcode)&account=\(encUser)&password=\(md5Password)&code="
+                var formAllowed = CharacterSet.urlQueryAllowed
+                formAllowed.remove(charactersIn: "+&=%#")
+                let encUser = username.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? username
+                let encCheckcode = checkcode.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? checkcode
+                let bodyStr = "foo=&bar=&checkcode=\(encCheckcode)&account=\(encUser)&password=\(md5Password)&code="
                 step3Req.httpBody = bodyStr.data(using: .utf8)
 
-                self.latestRedirectSessionId = nil
+                final class TaskIdBox: @unchecked Sendable { var id: Int? }
+                let taskIdBox = TaskIdBox()
                 let step3Task = self.session.dataTask(with: step3Req) { [weak self] verifyData, verifyResp, _ in
                     guard let self = self else { return }
+                    let redirectedSid = taskIdBox.id.flatMap { self.redirectSessionIds.removeValue(forKey: $0) }
+                    if self.accountGeneration == generation {
+                        self.isFetchingDashboard = false
+                    }
                     guard self.isCurrentPortalAccount(username, generation: generation) else { return }
-                    self.isFetchingDashboard = false
 
-                    var finalSid = self.latestRedirectSessionId ?? sid
+                    var finalSid = redirectedSid ?? sid
                     if let httpResp = verifyResp as? HTTPURLResponse,
                        let setCookie = httpResp.value(forHTTPHeaderField: "Set-Cookie"),
-                       let match = setCookie.range(of: #"JSESSIONID=([0-9A-Za-z_]+)"#, options: .regularExpression) {
+                       let match = setCookie.range(of: #"JSESSIONID=([0-9A-Za-z_.-]+)"#, options: .regularExpression) {
                         finalSid = String(setCookie[match]).replacingOccurrences(of: "JSESSIONID=", with: "")
                     }
 
@@ -789,6 +965,7 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
                         self.applyParsedDashboardHTML(dashHTML, expectedAccountGeneration: generation, observedAt: observedAt)
                     }
                 }
+                taskIdBox.id = step3Task.taskIdentifier
                 self.tagAccountScopedTask(step3Task, generation: generation)
                 step3Task.resume()
             }
@@ -826,7 +1003,7 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
                     .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let valPattern = "(-?[0-9]+(?:\\.[0-9]+)?)\\s*([GMK]B?|M|G|元)?"
-                if let valRegex = try? NSRegularExpression(pattern: valPattern),
+                if let valRegex = try? NSRegularExpression(pattern: valPattern, options: [.caseInsensitive]),
                    let valMatch = valRegex.firstMatch(in: dtClean, range: NSRange(dtClean.startIndex..., in: dtClean)) {
                     let num = (dtClean as NSString).substring(with: valMatch.range(at: 1))
                     let unit = valMatch.range(at: 2).location != NSNotFound
@@ -856,7 +1033,7 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
                     .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
 
                 let prePattern = "(-?[0-9]+(?:\\.[0-9]+)?)\\s*([GMK]B?|M|G|元)?\\s*\(label)"
-                if let preRegex = try? NSRegularExpression(pattern: prePattern),
+                if let preRegex = try? NSRegularExpression(pattern: prePattern, options: [.caseInsensitive]),
                    let match = preRegex.firstMatch(in: cleanStr, range: NSRange(cleanStr.startIndex..., in: cleanStr)) {
                     let num = (cleanStr as NSString).substring(with: match.range(at: 1))
                     let unit = match.range(at: 2).location != NSNotFound ? (cleanStr as NSString).substring(with: match.range(at: 2)) : target.unitFallback
@@ -866,7 +1043,7 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
                 }
 
                 let postPattern = "\(label)\\s*[:：]?\\s*(-?[0-9]+(?:\\.[0-9]+)?)\\s*([GMK]B?|M|G|元)?"
-                if let postRegex = try? NSRegularExpression(pattern: postPattern),
+                if let postRegex = try? NSRegularExpression(pattern: postPattern, options: [.caseInsensitive]),
                    let match = postRegex.firstMatch(in: cleanStr, range: NSRange(cleanStr.startIndex..., in: cleanStr)) {
                     let num = (cleanStr as NSString).substring(with: match.range(at: 1))
                     let unit = match.range(at: 2).location != NSNotFound ? (cleanStr as NSString).substring(with: match.range(at: 2)) : target.unitFallback
@@ -920,9 +1097,9 @@ public class CampusNetworkClient: NSObject, URLSessionDelegate, URLSessionTaskDe
             var redirectReq = request
             redirectReq.httpShouldHandleCookies = false
             if let setCookie = response.value(forHTTPHeaderField: "Set-Cookie"),
-               let match = setCookie.range(of: #"JSESSIONID=([0-9A-Za-z_]+)"#, options: .regularExpression) {
+               let match = setCookie.range(of: #"JSESSIONID=([0-9A-Za-z_.-]+)"#, options: .regularExpression) {
                 let cookieKV = String(setCookie[match])
-                self.latestRedirectSessionId = cookieKV.replacingOccurrences(of: "JSESSIONID=", with: "")
+                self.redirectSessionIds[task.taskIdentifier] = cookieKV.replacingOccurrences(of: "JSESSIONID=", with: "")
                 redirectReq.setValue(cookieKV, forHTTPHeaderField: "Cookie")
             } else if let origCookie = task.originalRequest?.value(forHTTPHeaderField: "Cookie") {
                 redirectReq.setValue(origCookie, forHTTPHeaderField: "Cookie")

@@ -25,13 +25,34 @@ public sealed class EmptyClassroomService
     private readonly string _cacheFile;
     private readonly HttpClient _client;
     private Timer? _timer;
+    private readonly object _cacheLock = new();
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private readonly SemaphoreSlim _syncLock = new(1, 1);
+    private int _authGeneration;
     private readonly ConcurrentDictionary<string, bool> _campusSnapshotCompleteness = new();
     private List<CampusBuildingOption> _buildingCatalog = new();
 
     public List<ClassroomOccupationItem> CachedRooms { get; private set; } = new();
     public bool IsSyncing { get; private set; }
+
+    /// <summary>账号切换时调用：使在途的认证/课表/密码推导请求失效，并清空教室课表缓存。</summary>
+    public void CancelPendingRequests()
+    {
+        Interlocked.Increment(ref _authGeneration);
+        _roomScheduleCache.Clear();
+    }
+
+    private int CurrentAuthGeneration() => Volatile.Read(ref _authGeneration);
+    private bool IsCurrentAuthGeneration(int gen) => gen == Volatile.Read(ref _authGeneration);
+
+    private static string? ReadJsonString(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+
+    private static int ReadJsonInt(JsonElement obj, string prop, int fallback = 0) =>
+        obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var v) ? v : fallback;
+
+    private static int? ReadJsonNullableInt(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var v) ? v : null;
 
     /// <summary>最近一次同步的鉴权失败原因（教务移动端 JWT 取不到时填写），供 UI 直白提示。</summary>
     public string? LastAuthError { get; private set; }
@@ -39,7 +60,7 @@ public sealed class EmptyClassroomService
     public string FormattedLastSync()
     {
         if (!LastSyncTime.HasValue) return "上次刷新：暂未同步";
-        var diff = DateTime.Now - LastSyncTime.Value;
+        var diff = CourseCalendarHelper.BeijingNow - LastSyncTime.Value;
         if (diff.TotalMinutes < 1) return $"上次刷新 {LastSyncTime.Value:HH:mm} (刚刚)";
         if (diff.TotalHours < 1) return $"上次刷新 {LastSyncTime.Value:HH:mm} ({(int)diff.TotalMinutes}分钟前)";
         return $"上次刷新 {LastSyncTime.Value:HH:mm}";
@@ -49,7 +70,7 @@ public sealed class EmptyClassroomService
     {
         _ = campus;
         if (!LastSyncTime.HasValue) return "未同步";
-        var diff = DateTime.Now - LastSyncTime.Value;
+        var diff = CourseCalendarHelper.BeijingNow - LastSyncTime.Value;
         if (diff.TotalMinutes < 1) return $"上次刷新 {LastSyncTime.Value:HH:mm} (刚刚)";
         if (diff.TotalHours < 1) return $"上次刷新 {LastSyncTime.Value:HH:mm} ({(int)diff.TotalMinutes}分钟前)";
         return $"上次刷新 {LastSyncTime.Value:HH:mm}";
@@ -104,16 +125,30 @@ public sealed class EmptyClassroomService
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
         };
-        _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(35) };
+        _client = new HttpClient(new WebVPNQueryHandler(handler)) { Timeout = TimeSpan.FromSeconds(35) };
 
         LoadCache();
     }
 
+    private bool _powerEventsHooked;
+
     public void StartMonitoring()
     {
-        _timer?.Dispose();
+        if (!_powerEventsHooked)
+        {
+            _powerEventsHooked = true;
+            AppEvents.PowerModeConfigChanged += RescheduleMonitoringTimer;
+            AppEvents.PowerSourceChanged += RescheduleMonitoringTimer;
+        }
         SyncTodayAndTomorrowStudyRooms(forceRefresh: false, _ => { });
-        _timer = new Timer(_ => SyncTodayAndTomorrowStudyRooms(forceRefresh: false, _ => { }), null, 30 * 60 * 1000, 30 * 60 * 1000);
+        RescheduleMonitoringTimer();
+    }
+
+    private void RescheduleMonitoringTimer()
+    {
+        _timer?.Dispose();
+        var intervalMs = (int)Math.Round(Math.Max(60.0, PowerSaver.StudyRoomInterval(SettingsManager.IsOnBatteryPower())) * 1000.0);
+        _timer = new Timer(_ => SyncTodayAndTomorrowStudyRooms(forceRefresh: false, _ => { }), null, intervalMs, intervalMs);
     }
 
     public void StopMonitoring()
@@ -141,7 +176,7 @@ public sealed class EmptyClassroomService
             RoomName = room.RoomName,
             CampusId = (int)(campus ?? (StudyCampus)room.CampusId),
             BuildingName = buildingName ?? room.BuildingName,
-            BuildingCode = buildingCode ?? string.Empty,
+            BuildingCode = buildingCode ?? room.BuildingCode,
             DateString = room.DateString
         };
         SettingsManager.Shared.Save();
@@ -383,7 +418,7 @@ public sealed class EmptyClassroomService
             var buildings = await RequestBuildingsWithTokenAsync(token);
             if (buildings == null)
             {
-                var refreshedToken = await EnsureValidTokenAsync(forceRelogin: true);
+                var refreshedToken = await EnsureValidTokenAsync(forceRelogin: true, failedToken: token);
                 if (!string.IsNullOrWhiteSpace(refreshedToken))
                 {
                     buildings = await RequestBuildingsWithTokenAsync(refreshedToken);
@@ -424,11 +459,12 @@ public sealed class EmptyClassroomService
 
             var validCampuses = StudyCampusExtensions.AllCases.Select(c => (int)c).ToHashSet();
             return buildingList.EnumerateArray()
+                .Where(item => item.ValueKind == JsonValueKind.Object)
                 .Select(item =>
                 {
-                    var id = item.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.Number ? idProp.GetInt32() : 0;
-                    var name = item.TryGetProperty("nameZh", out var nameProp) ? nameProp.GetString() ?? string.Empty : string.Empty;
-                    var campusId = item.TryGetProperty("campusAssoc", out var campusProp) && campusProp.ValueKind == JsonValueKind.Number ? campusProp.GetInt32() : 0;
+                    var id = ReadJsonInt(item, "id");
+                    var name = ReadJsonString(item, "nameZh") ?? string.Empty;
+                    var campusId = ReadJsonInt(item, "campusAssoc");
                     name = name.Replace("（宣城）", string.Empty).Replace("(宣)", string.Empty).Trim();
 
                     return new CampusBuildingOption
@@ -585,13 +621,16 @@ public sealed class EmptyClassroomService
         var fetched = await FetchCampusRoomsAsync((int)campus, dateStr, forceRefresh).ConfigureAwait(false);
         if (fetched.Count > 0)
         {
-            var others = CachedRooms
-                .Where(r => !(r.CampusId == (int)campus && r.DateString == dateStr))
-                .ToList();
-            others.AddRange(fetched);
-            CachedRooms = DedupeRooms(others);
-            LastSyncTime = CourseCalendarHelper.BeijingNow;
-            SaveCache();
+            lock (_cacheLock)
+            {
+                var others = CachedRooms
+                    .Where(r => !(r.CampusId == (int)campus && r.DateString == dateStr))
+                    .ToList();
+                others.AddRange(fetched);
+                CachedRooms = DedupeRooms(others);
+                LastSyncTime = CourseCalendarHelper.BeijingNow;
+                SaveCache();
+            }
             AppEvents.RaiseEmptyClassroomUpdated();
             return fetched;
         }
@@ -617,18 +656,31 @@ public sealed class EmptyClassroomService
         }
     }
 
-    public async Task<string?> EnsureValidTokenAsync(bool forceRelogin = false)
+    public async Task<string?> EnsureValidTokenAsync(bool forceRelogin = false, string? failedToken = null)
     {
+        int gen = CurrentAuthGeneration();
         await _tokenLock.WaitAsync();
         try
         {
+            if (!IsCurrentAuthGeneration(gen))
+            {
+                return null;
+            }
+
+            var savedJwt = SettingsManager.Shared.UniAppJwt?.Trim();
             if (!forceRelogin)
             {
-                var savedJwt = SettingsManager.Shared.UniAppJwt?.Trim();
                 if (!string.IsNullOrEmpty(savedJwt))
                 {
                     return savedJwt;
                 }
+            }
+            else if (!string.IsNullOrEmpty(savedJwt) &&
+                     !string.IsNullOrEmpty(failedToken) &&
+                     !string.Equals(savedJwt, failedToken.Trim(), StringComparison.Ordinal))
+            {
+                // 另一并发请求已经刷新了新的 Token，直接复用，避免重复登录
+                return savedJwt;
             }
 
             var username = SettingsManager.Shared.PortalUsername?.Trim();
@@ -640,8 +692,8 @@ public sealed class EmptyClassroomService
                 return null;
             }
 
-            var candidatePasswords = await ResolveCandidatePasswordsAsync();
-            if (candidatePasswords.Count == 0)
+            var candidatePasswords = await ResolveCandidatePasswordsAsync(gen);
+            if (!IsCurrentAuthGeneration(gen) || candidatePasswords.Count == 0)
             {
                 return null;
             }
@@ -665,9 +717,13 @@ public sealed class EmptyClassroomService
                         if (doc.RootElement.TryGetProperty("data", out var dataObj) &&
                             dataObj.TryGetProperty("idToken", out var idTokenProp))
                         {
-                            var token = idTokenProp.GetString();
+                            var token = idTokenProp.ValueKind == JsonValueKind.String ? idTokenProp.GetString() : null;
                             if (!string.IsNullOrEmpty(token))
                             {
+                                if (!IsCurrentAuthGeneration(gen))
+                                {
+                                    return null;
+                                }
                                 SettingsManager.Shared.UniAppJwt = token;
                                 // 校正默认密码缓存：成功后统一存成带前缀的完整形式
                                 if (rawPwd.StartsWith("Hfut@#$%", StringComparison.Ordinal) &&
@@ -692,7 +748,7 @@ public sealed class EmptyClassroomService
         }
     }
 
-    private async Task<List<string>> ResolveCandidatePasswordsAsync()
+    private async Task<List<string>> ResolveCandidatePasswordsAsync(int expectedAuthGen)
     {
         var list = new List<string>();
 
@@ -742,8 +798,8 @@ public sealed class EmptyClassroomService
         else
         {
             // 若尚未推导过且前序密码可能未设置，尝试从教务网页端推导默认密码兜底
-            var derived = await FetchJxglstuDefaultPasswordAsync();
-            if (!string.IsNullOrEmpty(derived))
+            var derived = await FetchJxglstuDefaultPasswordAsync(expectedAuthGen);
+            if (!string.IsNullOrEmpty(derived) && IsCurrentAuthGeneration(expectedAuthGen))
             {
                 SettingsManager.Shared.JxglstuDefaultPasswordCache = derived;
                 SettingsManager.Shared.Save();
@@ -757,13 +813,14 @@ public sealed class EmptyClassroomService
         return list;
     }
 
-    private async Task<string?> FetchJxglstuDefaultPasswordAsync()
+    private async Task<string?> FetchJxglstuDefaultPasswordAsync(int expectedAuthGen)
     {
         try
         {
+            if (!IsCurrentAuthGeneration(expectedAuthGen)) return null;
             var stdId = SettingsManager.Shared.CourseStudentId?.Trim();
             var cookie = await CourseScheduleService.Shared.EnsureSessionAsync();
-            if (string.IsNullOrEmpty(cookie))
+            if (string.IsNullOrEmpty(cookie) || !IsCurrentAuthGeneration(expectedAuthGen))
             {
                 return null;
             }
@@ -779,11 +836,11 @@ public sealed class EmptyClassroomService
                     tableReq.Headers.TryAddWithoutValidation("Cookie", cleanCookie);
                     tableReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
                     using var tableRes = await _client.SendAsync(tableReq);
-                    if (tableRes.IsSuccessStatusCode)
+                    if (tableRes.IsSuccessStatusCode && IsCurrentAuthGeneration(expectedAuthGen))
                     {
                         var tHtml = await tableRes.Content.ReadAsStringAsync();
                         var m = Regex.Match(tHtml, @"/for-std/course-table/info/(\d+)");
-                        if (m.Success)
+                        if (m.Success && IsCurrentAuthGeneration(expectedAuthGen))
                         {
                             stdId = m.Groups[1].Value;
                             SettingsManager.Shared.CourseStudentId = stdId;
@@ -794,7 +851,7 @@ public sealed class EmptyClassroomService
                 catch { }
             }
 
-            if (string.IsNullOrEmpty(stdId)) return null;
+            if (string.IsNullOrEmpty(stdId) || !IsCurrentAuthGeneration(expectedAuthGen)) return null;
 
             var derived = await RequestDefaultPasswordFromInfoAsync(stdId, cleanCookie);
             if (!string.IsNullOrEmpty(derived))
@@ -899,12 +956,17 @@ public sealed class EmptyClassroomService
 
                 if (allResults.Count > 0)
                 {
-                    // 将新拉取校区的数据合并进 CachedRooms，替换旧的该校区数据
-                    var merged = CachedRooms.Where(r => !campusesToSync.Contains(r.CampusId)).ToList();
-                    merged.AddRange(allResults);
-                    CachedRooms = merged;
-                    LastSyncTime = CourseCalendarHelper.BeijingNow;
-                    SaveCache();
+                    // 将新拉取校区的今日/明日数据合并进 CachedRooms，保留其他校区及其他日期（如用户手选日期）
+                    lock (_cacheLock)
+                    {
+                        var merged = CachedRooms
+                            .Where(r => !(campusesToSync.Contains(r.CampusId) && (r.DateString == today || r.DateString == tomorrow)))
+                            .ToList();
+                        merged.AddRange(allResults);
+                        CachedRooms = DedupeRooms(merged);
+                        LastSyncTime = CourseCalendarHelper.BeijingNow;
+                        SaveCache();
+                    }
                     AppEvents.RaiseEmptyClassroomUpdated();
                     var incompleteCount = campusesToSync.Sum(campusId =>
                         (IsCampusSnapshotComplete(campusId, today) ? 0 : 1) +
@@ -917,7 +979,6 @@ public sealed class EmptyClassroomService
 
                 if (CachedRooms.Count > 0)
                 {
-                    LastSyncTime = CourseCalendarHelper.BeijingNow;
                     callback?.Invoke(true, LastAuthError == null
                         ? "已加载本地缓存数据"
                         : $"已加载本地缓存数据（{LastAuthError}）");
@@ -931,9 +992,12 @@ public sealed class EmptyClassroomService
                     fallback.AddRange(GenerateDefaultClassroomCatalog(c, today));
                     fallback.AddRange(GenerateDefaultClassroomCatalog(c, tomorrow));
                 }
-                CachedRooms = fallback;
-                LastSyncTime = CourseCalendarHelper.BeijingNow;
-                SaveCache();
+                lock (_cacheLock)
+                {
+                    CachedRooms = fallback;
+                    LastSyncTime = CourseCalendarHelper.BeijingNow;
+                    SaveCache();
+                }
                 AppEvents.RaiseEmptyClassroomUpdated();
                 callback?.Invoke(false, LastAuthError ?? "未从教务获取到排课，已加载基础教室列表");
             }
@@ -995,28 +1059,25 @@ public sealed class EmptyClassroomService
             var token = await EnsureValidTokenAsync(forceRelogin: false);
             if (string.IsNullOrEmpty(token))
             {
-                token = await EnsureValidTokenAsync(forceRelogin: true);
-            }
-            if (string.IsNullOrEmpty(token))
-            {
                 LastAuthError = "教务移动端授权失败：账号密码均无法换取 Token。请在「设置 → 账号与认证」更新统一身份认证密码后重试。";
                 break;
             }
 
             LastAuthError = null;
-            var pageRooms = await RequestRoomsWithTokenAsync(token, campusId, dateStr, page);
-            if (pageRooms == null)
+            var pageResult = await RequestRoomsWithTokenAsync(token, campusId, dateStr, page);
+            if (pageResult == null)
             {
-                var newToken = await EnsureValidTokenAsync(forceRelogin: true);
+                var newToken = await EnsureValidTokenAsync(forceRelogin: true, failedToken: token);
                 if (!string.IsNullOrEmpty(newToken))
-                    pageRooms = await RequestRoomsWithTokenAsync(newToken, campusId, dateStr, page);
+                    pageResult = await RequestRoomsWithTokenAsync(newToken, campusId, dateStr, page);
             }
 
-            if (pageRooms == null) break;
+            if (pageResult == null) break;
+            var (pageRooms, rawCount) = pageResult.Value;
             var freshRooms = pageRooms.Where(room => seenRoomIds.Add(room.RoomId)).ToList();
             rooms.AddRange(freshRooms);
 
-            if (pageRooms.Count < pageSize)
+            if (rawCount < pageSize)
             {
                 isComplete = true;
                 break;
@@ -1040,7 +1101,7 @@ public sealed class EmptyClassroomService
         return rooms;
     }
 
-    private async Task<List<ClassroomOccupationItem>?> RequestRoomsWithTokenAsync(string token, int campusId, string dateStr, int currentPage)
+    private async Task<(List<ClassroomOccupationItem> Rooms, int RawCount)?> RequestRoomsWithTokenAsync(string token, int campusId, string dateStr, int currentPage)
     {
         try
         {
@@ -1072,12 +1133,14 @@ public sealed class EmptyClassroomService
             var respJson = await res.Content.ReadAsStringAsync();
             using var doc = JsonDocument.Parse(respJson);
             if (!doc.RootElement.TryGetProperty("data", out var dataWrapper) ||
+                dataWrapper.ValueKind != JsonValueKind.Object ||
                 !dataWrapper.TryGetProperty("data", out var roomList) ||
                 roomList.ValueKind != JsonValueKind.Array)
             {
                 return null;
             }
 
+            int rawCount = roomList.GetArrayLength();
             var list = new List<ClassroomOccupationItem>();
 
             foreach (var item in roomList.EnumerateArray())
@@ -1091,11 +1154,11 @@ public sealed class EmptyClassroomService
                 {
                     continue;
                 }
-                var rname = item.TryGetProperty("nameZh", out var nzProp) ? nzProp.GetString() ?? "" : "";
-                var code = item.TryGetProperty("code", out var cProp) ? cProp.GetString() ?? "" : "";
-                var buildingId = item.TryGetProperty("buildingId", out var bIdProp) && bIdProp.ValueKind == JsonValueKind.Number ? bIdProp.GetInt32() : 0;
-                var floor = item.TryGetProperty("floor", out var flProp) && flProp.ValueKind == JsonValueKind.Number ? flProp.GetInt32() : 1;
-                var seats = item.TryGetProperty("seatsForLesson", out var seatProp) && seatProp.ValueKind == JsonValueKind.Number ? seatProp.GetInt32() : 60;
+                var rname = ReadJsonString(item, "nameZh") ?? "";
+                var code = ReadJsonString(item, "code") ?? "";
+                var buildingId = ReadJsonInt(item, "buildingId", 0);
+                var floor = ReadJsonInt(item, "floor", 1);
+                var seats = ReadJsonInt(item, "seatsForLesson", 60);
 
                 // 解析教学楼名称
                 var buildingName = ResolveBuildingName(rname, buildingId, campusId);
@@ -1106,14 +1169,13 @@ public sealed class EmptyClassroomService
                 {
                     foreach (var occ in occArr.EnumerateArray())
                     {
-                        var startStr = occ.TryGetProperty("startTimeString", out var stProp) ? stProp.GetString() ?? "" : "";
-                        var endStr = occ.TryGetProperty("endTimeString", out var etProp) ? etProp.GetString() ?? "" : "";
-                        var actType = occ.TryGetProperty("activityType", out var atProp) ? atProp.GetString() ?? "" : "";
-                        var actName = occ.TryGetProperty("activityName", out var anProp) ? anProp.GetString() ?? "" : "";
-                        var teacher = occ.TryGetProperty("teacherName", out var tnProp) ? tnProp.GetString() ?? "" : "";
-                        int? activityId = occ.TryGetProperty("activityId", out var activityIdProp) && activityIdProp.ValueKind == JsonValueKind.Number
-                            ? activityIdProp.GetInt32()
-                            : null;
+                        if (occ.ValueKind != JsonValueKind.Object) continue;
+                        var startStr = ReadJsonString(occ, "startTimeString") ?? "";
+                        var endStr = ReadJsonString(occ, "endTimeString") ?? "";
+                        var actType = ReadJsonString(occ, "activityType") ?? "";
+                        var actName = ReadJsonString(occ, "activityName") ?? "";
+                        var teacher = ReadJsonString(occ, "teacherName") ?? "";
+                        int? activityId = ReadJsonNullableInt(occ, "activityId");
 
                         var causeTitle = actType switch
                         {
@@ -1159,16 +1221,17 @@ public sealed class EmptyClassroomService
 
             // 整页解析不出任何有效教室：说明接口返回的是错误占位结构而不是真实分页，
             // 按失败处理（返回 null 让上层重试/保留旧缓存），不能当成“最后一页”标记为完整。
-            if (list.Count == 0 && roomList.GetArrayLength() > 0)
+            if (list.Count == 0 && rawCount > 0)
             {
                 return null;
             }
 
             // 排序：先按教学楼，再按楼层，再按房间号
-            return list.OrderBy(r => r.BuildingName)
+            var sorted = list.OrderBy(r => r.BuildingName)
                        .ThenBy(r => r.Floor)
                        .ThenBy(r => r.RoomName)
                        .ToList();
+            return (sorted, rawCount);
         }
         catch
         {
@@ -1197,7 +1260,7 @@ public sealed class EmptyClassroomService
             }
 
             // 若首次失败，强制重新登录刷新 Token 再试一次（对齐 macOS 逻辑）
-            var refreshedToken = await EnsureValidTokenAsync(forceRelogin: true);
+            var refreshedToken = await EnsureValidTokenAsync(forceRelogin: true, failedToken: token);
             if (!string.IsNullOrEmpty(refreshedToken) && refreshedToken != token)
             {
                 result = await RequestClassroomSemesterScheduleWithTokenAsync(refreshedToken, roomId, semesterId, roomName);
@@ -1231,31 +1294,37 @@ public sealed class EmptyClassroomService
                 return null;
             }
 
+            static int ReadInt(JsonElement obj, string prop, int fallback = 0) =>
+                obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var v) ? v : fallback;
+            static int? ReadNullableInt(JsonElement obj, string prop) =>
+                obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var v) ? v : null;
+
             var lessons = new List<CourseLesson>();
             foreach (var dto in dataArr.EnumerateArray())
             {
-                int lessonId = dto.TryGetProperty("id", out var idProp) ? idProp.GetInt32() : 0;
+                if (dto.ValueKind != JsonValueKind.Object) continue;
+                int lessonId = ReadInt(dto, "id");
                 string? rawCourseName = null;
                 string? rawCourseCode = null;
 
                 if (dto.TryGetProperty("course", out var courseObj) && courseObj.ValueKind == JsonValueKind.Object)
                 {
-                    if (courseObj.TryGetProperty("nameZh", out var cnZh)) rawCourseName = cnZh.GetString();
-                    if (courseObj.TryGetProperty("code", out var cc)) rawCourseCode = cc.GetString();
+                    rawCourseName = ReadJsonString(courseObj, "nameZh");
+                    rawCourseCode = ReadJsonString(courseObj, "code");
                 }
 
-                if (string.IsNullOrWhiteSpace(rawCourseName) && dto.TryGetProperty("nameZh", out var nmZh))
+                if (string.IsNullOrWhiteSpace(rawCourseName))
                 {
-                    rawCourseName = nmZh.GetString();
+                    rawCourseName = ReadJsonString(dto, "nameZh");
                 }
-                if (string.IsNullOrWhiteSpace(rawCourseCode) && dto.TryGetProperty("code", out var cd))
+                if (string.IsNullOrWhiteSpace(rawCourseCode))
                 {
-                    rawCourseCode = cd.GetString();
+                    rawCourseCode = ReadJsonString(dto, "code");
                 }
 
                 string courseName = !string.IsNullOrWhiteSpace(rawCourseName) ? rawCourseName.Trim() : "未知课程";
-                string classTitle = dto.TryGetProperty("nameZh", out var nz) ? nz.GetString()?.Trim() ?? "" : "";
-                int stdCount = dto.TryGetProperty("stdCount", out var sc) ? sc.GetInt32() : 0;
+                string classTitle = ReadJsonString(dto, "nameZh")?.Trim() ?? "";
+                int stdCount = ReadInt(dto, "stdCount");
                 string stdCountText = stdCount > 0 ? $"{stdCount}人" : "";
 
                 string classSummary;
@@ -1274,6 +1343,7 @@ public sealed class EmptyClassroomService
                     var names = new List<string>();
                     foreach (var t in tList.EnumerateArray())
                     {
+                        if (t.ValueKind != JsonValueKind.String) continue;
                         var ts = t.GetString()?.Trim();
                         if (!string.IsNullOrEmpty(ts)) names.Add(ts);
                     }
@@ -1286,29 +1356,30 @@ public sealed class EmptyClassroomService
                     int schedIdx = 0;
                     foreach (var sched in schedArr.EnumerateArray())
                     {
+                        if (sched.ValueKind != JsonValueKind.Object) continue;
                         schedIdx++;
                         // 过滤非本教室的安排
                         if (sched.TryGetProperty("room", out var rObj) && rObj.ValueKind == JsonValueKind.Object)
                         {
-                            if (rObj.TryGetProperty("id", out var rIdProp) && rIdProp.GetInt32() != 0 && rIdProp.GetInt32() != roomId)
+                            int rId = ReadInt(rObj, "id");
+                            if (rId != 0 && rId != roomId)
                             {
                                 continue;
                             }
                         }
 
-                        string dateStr = sched.TryGetProperty("date", out var dProp) ? dProp.GetString() ?? "" : "";
-                        int sTime = sched.TryGetProperty("startTime", out var stProp) ? stProp.GetInt32() : 800;
-                        int eTime = sched.TryGetProperty("endTime", out var etProp) ? etProp.GetInt32() : 950;
-                        int? weekIndex = sched.TryGetProperty("weekIndex", out var wiProp) ? wiProp.GetInt32() : null;
-                        int wDay = sched.TryGetProperty("weekday", out var wdProp) ? wdProp.GetInt32() : 1;
+                        string dateStr = ReadJsonString(sched, "date") ?? "";
+                        int sTime = ReadInt(sched, "startTime", 800);
+                        int eTime = ReadInt(sched, "endTime", 950);
+                        int? weekIndex = ReadNullableInt(sched, "weekIndex");
+                        int wDay = ReadInt(sched, "weekday", 1);
 
-                        if (wDay <= 0 && !string.IsNullOrEmpty(dateStr) && DateTime.TryParse(dateStr, out var parsedDate))
+                        if (wDay <= 0 && !string.IsNullOrEmpty(dateStr) && DateTime.TryParse(dateStr, CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedDate))
                         {
                             wDay = ((int)parsedDate.DayOfWeek == 0) ? 7 : (int)parsedDate.DayOfWeek;
                         }
 
-                        string teacherStr = "";
-                        if (sched.TryGetProperty("teacherName", out var tnProp)) teacherStr = tnProp.GetString()?.Trim() ?? "";
+                        string teacherStr = ReadJsonString(sched, "teacherName")?.Trim() ?? "";
                         if (string.IsNullOrEmpty(teacherStr)) teacherStr = fallbackTeacher;
 
                         int calcStart = CourseLesson.CalculateStartUnit(sTime);
@@ -1336,12 +1407,12 @@ public sealed class EmptyClassroomService
                 else
                 {
                     // 兼容旧格式或扁平结构
-                    var cName = dto.TryGetProperty("courseNameZh", out var cn) ? cn.GetString() ?? courseName : courseName;
-                    var tName = dto.TryGetProperty("teacherNameZh", out var tn) ? tn.GetString() ?? fallbackTeacher : fallbackTeacher;
-                    var rName = dto.TryGetProperty("roomNameZh", out var rn) ? rn.GetString() ?? classSummary : classSummary;
-                    var weekday = dto.TryGetProperty("weekday", out var wd) ? wd.GetInt32() : 1;
-                    var startUnit = dto.TryGetProperty("startUnit", out var su) ? su.GetInt32() : 1;
-                    var endUnit = dto.TryGetProperty("endUnit", out var eu) ? eu.GetInt32() : 2;
+                    var cName = ReadJsonString(dto, "courseNameZh") ?? courseName;
+                    var tName = ReadJsonString(dto, "teacherNameZh") ?? fallbackTeacher;
+                    var rName = ReadJsonString(dto, "roomNameZh") ?? classSummary;
+                    var weekday = ReadInt(dto, "weekday", 1);
+                    var startUnit = ReadInt(dto, "startUnit", 1);
+                    var endUnit = ReadInt(dto, "endUnit", 2);
 
                     int sTime = startUnit switch
                     {
@@ -1599,11 +1670,14 @@ public sealed class EmptyClassroomService
                 else if (doc.RootElement.ValueKind == JsonValueKind.Object &&
                          TryGetPropertyIgnoreCase(doc.RootElement, "version", out var verElem))
                 {
-                    int ver = verElem.ValueKind == JsonValueKind.Number ? verElem.GetInt32() : 0;
+                    int ver = verElem.ValueKind == JsonValueKind.Number && verElem.TryGetInt32(out var parsedVer) ? parsedVer : 0;
                     // v1 只有 Rooms，没有完整性标记；按“未知”读入即可，不必丢弃整份缓存
                     if (ver >= 1 && ver <= RoomsCacheEnvelope.CurrentVersion)
                     {
-                        var envelope = JsonSerializer.Deserialize<RoomsCacheEnvelope>(json);
+                        var envelope = JsonSerializer.Deserialize<RoomsCacheEnvelope>(json, new JsonSerializerOptions
+                        {
+                            PropertyNameCaseInsensitive = true
+                        });
                         rooms = envelope?.Rooms;
                         if (envelope?.SnapshotCompleteness != null)
                         {

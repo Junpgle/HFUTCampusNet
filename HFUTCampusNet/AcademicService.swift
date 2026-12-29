@@ -246,14 +246,14 @@ public class AcademicService: NSObject, URLSessionDelegate {
     }
 
     private func scheduleMonitorTimer() {
+        let interval = RefreshFeature.academic.interval(onBattery: SettingsManager.isOnBatteryPower())
+        guard monitorTimer?.timeInterval != interval else { return }
         monitorTimer?.invalidate()
-        // 成绩与考场同步周期：插电 15 分钟，电池下按省电设置放宽
-        let onBattery = SettingsManager.isOnBatteryPower()
-        let interval = PowerSaver.academicInterval(onBattery: onBattery)
-        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let t = Timer(fire: Date().addingTimeInterval(interval), interval: interval, repeats: true) { [weak self] _ in
             self?.syncAll(silent: true, completion: nil)
         }
         t.tolerance = PowerSaver.tolerance(for: interval)
+        RunLoop.main.add(t, forMode: .common)
         monitorTimer = t
     }
 
@@ -357,7 +357,7 @@ public class AcademicService: NSObject, URLSessionDelegate {
 
         // 通道 3：学生一张表 - 个人成果 (oneform.hfut.edu.cn：补充课程专业排名与学年绩点排名)
         group.enter()
-        fetchFromOneForm { payload in
+        fetchFromOneForm(generation: generation) { payload in
             resultQueue.sync {
                 if let payload {
                     oneFormRanks = payload
@@ -641,7 +641,7 @@ public class AcademicService: NSObject, URLSessionDelegate {
             req.httpMethod = "GET"
             req.setValue(token, forHTTPHeaderField: "Authorization")
 
-            session.dataTask(with: req) { [weak self] data, response, err in
+            session.campusQuery(with: req) { [weak self] data, response, err in
                 defer { group.leave() }
                 if let err = err {
                     reqError = err
@@ -669,7 +669,7 @@ public class AcademicService: NSObject, URLSessionDelegate {
             req.httpMethod = "GET"
             req.setValue(token, forHTTPHeaderField: "Authorization")
 
-            session.dataTask(with: req) { [weak self] data, response, _ in
+            session.campusQuery(with: req) { [weak self] data, response, _ in
                 defer { group.leave() }
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 200, let data = data {
@@ -883,7 +883,7 @@ public class AcademicService: NSObject, URLSessionDelegate {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-            URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            URLSession.shared.campusQuery(with: req) { [weak self] data, response, _ in
                 defer { group.leave() }
                 let http = response as? HTTPURLResponse
                 if let urlStr = http?.url?.absoluteString, urlStr.contains("/login") || http?.statusCode == 302 {
@@ -913,7 +913,7 @@ public class AcademicService: NSObject, URLSessionDelegate {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-            URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            URLSession.shared.campusQuery(with: req) { [weak self] data, response, _ in
                 defer { group.leave() }
                 let http = response as? HTTPURLResponse
                 if let urlStr = http?.url?.absoluteString, urlStr.contains("/login") || http?.statusCode == 302 {
@@ -944,7 +944,7 @@ public class AcademicService: NSObject, URLSessionDelegate {
             req.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-            URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            URLSession.shared.campusQuery(with: req) { [weak self] data, response, _ in
                 defer { group.leave() }
                 let http = response as? HTTPURLResponse
                 if let urlStr = http?.url?.absoluteString, urlStr.contains("/login") || http?.statusCode == 302 {
@@ -965,7 +965,7 @@ public class AcademicService: NSObject, URLSessionDelegate {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-            URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            URLSession.shared.campusQuery(with: req) { [weak self] data, response, _ in
                 defer { group.leave() }
                 let http = response as? HTTPURLResponse
                 if http?.statusCode == 200, let data = data {
@@ -988,7 +988,7 @@ public class AcademicService: NSObject, URLSessionDelegate {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-            URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            URLSession.shared.campusQuery(with: req) { [weak self] data, response, _ in
                 defer { group.leave() }
                 let http = response as? HTTPURLResponse
                 if http?.statusCode == 200, let data = data {
@@ -1525,10 +1525,10 @@ public class AcademicService: NSObject, URLSessionDelegate {
         public let yearRanks: [AcademicYearGpaRank]
     }
 
-    private func fetchFromOneForm(completion: @escaping (OneFormRankPayload?) -> Void) {
+    private func fetchFromOneForm(generation: Int, completion: @escaping (OneFormRankPayload?) -> Void) {
         if let cachedToken = SettingsManager.shared.oneformAuthToken?.trimmingCharacters(in: .whitespacesAndNewlines),
            !cachedToken.isEmpty {
-            requestOneFormData(token: cachedToken, allowRetry: true, completion: completion)
+            requestOneFormData(token: cachedToken, allowRetry: true, generation: generation, completion: completion)
             return
         }
         obtainOneFormToken { [weak self] token in
@@ -1536,14 +1536,21 @@ public class AcademicService: NSObject, URLSessionDelegate {
                 completion(nil)
                 return
             }
-            SettingsManager.shared.oneformAuthToken = token
-            self.requestOneFormData(token: token, allowRetry: false, completion: completion)
+            DispatchQueue.main.async {
+                guard self.syncGeneration == generation else {
+                    completion(nil)
+                    return
+                }
+                SettingsManager.shared.oneformAuthToken = token
+                self.requestOneFormData(token: token, allowRetry: false, generation: generation, completion: completion)
+            }
         }
     }
 
     private func requestOneFormData(
         token: String,
         allowRetry: Bool,
+        generation: Int,
         completion: @escaping (OneFormRankPayload?) -> Void
     ) {
         guard let url = URL(string: "\(Self.oneformBaseURL)/api/generalform-stu/grcg/cgml/getStucgml?cgType=&type=2&startNd=&endNd=") else {
@@ -1560,7 +1567,7 @@ public class AcademicService: NSObject, URLSessionDelegate {
         req.setValue(Self.oneformReferer, forHTTPHeaderField: "Referer")
         req.setValue(Self.oneformUserAgent, forHTTPHeaderField: "User-Agent")
 
-        session.dataTask(with: req) { [weak self] data, response, err in
+        session.campusQuery(with: req) { [weak self] data, response, err in
             guard let self else {
                 completion(nil)
                 return
@@ -1572,14 +1579,26 @@ public class AcademicService: NSObject, URLSessionDelegate {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             if code == 401 || code == 403 {
                 if allowRetry {
-                    SettingsManager.shared.oneformAuthToken = nil
-                    self.obtainOneFormToken { newToken in
-                        guard let newToken, !newToken.isEmpty else {
+                    DispatchQueue.main.async {
+                        guard self.syncGeneration == generation else {
                             completion(nil)
                             return
                         }
-                        SettingsManager.shared.oneformAuthToken = newToken
-                        self.requestOneFormData(token: newToken, allowRetry: false, completion: completion)
+                        SettingsManager.shared.oneformAuthToken = nil
+                        self.obtainOneFormToken { newToken in
+                            guard let newToken, !newToken.isEmpty else {
+                                completion(nil)
+                                return
+                            }
+                            DispatchQueue.main.async {
+                                guard self.syncGeneration == generation else {
+                                    completion(nil)
+                                    return
+                                }
+                                SettingsManager.shared.oneformAuthToken = newToken
+                                self.requestOneFormData(token: newToken, allowRetry: false, generation: generation, completion: completion)
+                            }
+                        }
                     }
                 } else {
                     completion(nil)
@@ -1593,14 +1612,26 @@ public class AcademicService: NSObject, URLSessionDelegate {
             if let payload = self.parseOneFormRankJSON(data) {
                 completion(payload)
             } else if allowRetry {
-                SettingsManager.shared.oneformAuthToken = nil
-                self.obtainOneFormToken { newToken in
-                    guard let newToken, !newToken.isEmpty else {
+                DispatchQueue.main.async {
+                    guard self.syncGeneration == generation else {
                         completion(nil)
                         return
                     }
-                    SettingsManager.shared.oneformAuthToken = newToken
-                    self.requestOneFormData(token: newToken, allowRetry: false, completion: completion)
+                    SettingsManager.shared.oneformAuthToken = nil
+                    self.obtainOneFormToken { newToken in
+                        guard let newToken, !newToken.isEmpty else {
+                            completion(nil)
+                            return
+                        }
+                        DispatchQueue.main.async {
+                            guard self.syncGeneration == generation else {
+                                completion(nil)
+                                return
+                            }
+                            SettingsManager.shared.oneformAuthToken = newToken
+                            self.requestOneFormData(token: newToken, allowRetry: false, generation: generation, completion: completion)
+                        }
+                    }
                 }
             } else {
                 completion(nil)

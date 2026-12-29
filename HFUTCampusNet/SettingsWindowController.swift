@@ -41,6 +41,9 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
     private var dormEndPopup: NSPopUpButton!
     private var dormThresholdField: NSTextField!
     private var dormStatusLabel: NSTextField!
+    // AppKit sends willClose even for a never-presented window at termination.
+    // Only a legacy form explicitly prepared for editing may write settings.
+    private var legacyFormActive = false
     private var initialUsername: String = ""
     private var initialStdId: String = ""
     private var courseStudentIDAtManualEditStart: String?
@@ -472,7 +475,9 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
     public func handleHostDisappear() {
         powerStatusTimer?.invalidate()
         powerStatusTimer = nil
+        guard legacyFormActive else { return }
         saveCredentials(checkDormInvalidation: true)
+        legacyFormActive = false
         if SettingsManager.shared.isDormConfigured && ElectricityService.shared.latestData == nil {
             ElectricityService.shared.fetchData { _ in }
         }
@@ -759,6 +764,7 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     public func prepareSettingsView() {
+        legacyFormActive = false
         initialUsername = SettingsManager.shared.portalUsername
         initialStdId = SettingsManager.shared.courseStudentId
         courseStudentIDAtManualEditStart = nil
@@ -802,6 +808,7 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
         updateDormStatusDisplay()
 
         reloadPowerCard()
+        legacyFormActive = true
         startPowerStatusTimer()
         powerScrollView?.contentView.scroll(to: .zero)
         powerScrollView?.reflectScrolledClipView(powerScrollView!.contentView)
@@ -1060,6 +1067,11 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
         SettingsManager.shared.lastNotifiedLowCardBalanceDate = ""
         AcademicService.shared.clearCache()
         LibraryBorrowManager.shared.clearCache()
+        DispatchQueue.main.async {
+            if #available(macOS 13.0, *) {
+                CampusAppStore.shared.resetAccountScopedUIState()
+            }
+        }
     }
 
     public func handleExternalAccountSwitch(
@@ -1070,6 +1082,8 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
         preservePortalPassword: Bool = false,
         preserveCasPassword: Bool = false
     ) {
+        guard previousUsername.trimmingCharacters(in: .whitespacesAndNewlines) !=
+              SettingsManager.shared.portalUsername.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
         Self.invalidateAccountScopedData(
             previousUsername: previousUsername,
             preserveCourseStudentID: preserveCourseStudentID,
@@ -1133,6 +1147,7 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
         saveUsername: Bool = true,
         saveCourseStudentID: Bool = false
     ) {
+        guard legacyFormActive else { return }
         let nextUsername = usernameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextCourseStudentID = courseStudentIdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let courseStudentIDBaseline = (courseStudentIDAtManualEditStart ?? initialStdId)
@@ -1207,7 +1222,9 @@ public class SettingsWindowController: NSWindowController, NSWindowDelegate, NST
     public func windowWillClose(_ notification: Notification) {
         powerStatusTimer?.invalidate()
         powerStatusTimer = nil
+        guard legacyFormActive else { return }
         saveCredentials(checkDormInvalidation: true)
+        legacyFormActive = false
         if SettingsManager.shared.isDormConfigured && ElectricityService.shared.latestData == nil {
             ElectricityService.shared.fetchData { _ in }
         }

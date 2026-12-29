@@ -1531,11 +1531,12 @@ public sealed class ClassroomSemesterScheduleWindow : Window
 
         ThemeManager.Shared.ApplyWindowTheme(this);
         ApplyTheme();
-        ThemeManager.Shared.ThemeChanged += () => AppEvents.InvokeOnUI(() =>
+        Action onThemeChanged = () => AppEvents.InvokeOnUI(() =>
         {
             ApplyTheme();
             RenderTimetableGrid();
         });
+        ThemeManager.Shared.ThemeChanged += onThemeChanged;
 
         // 定时刷新红线
         _clockTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
@@ -1544,6 +1545,7 @@ public sealed class ClassroomSemesterScheduleWindow : Window
 
         Closed += (_, _) =>
         {
+            ThemeManager.Shared.ThemeChanged -= onThemeChanged;
             _clockTimer?.Stop();
             _clockTimer = null;
         };
@@ -2475,7 +2477,7 @@ public sealed class ClassroomSemesterScheduleWindow : Window
     {
         var palettes = ThemeManager.Shared.IsDarkTheme ? CoursePaletteDark : CoursePaletteLight;
         if (string.IsNullOrEmpty(courseName)) return palettes[0];
-        int hash = Math.Abs(courseName.GetHashCode());
+        int hash = courseName.GetHashCode() & 0x7fffffff;
         return palettes[hash % palettes.Length];
     }
 

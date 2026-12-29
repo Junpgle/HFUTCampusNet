@@ -97,8 +97,8 @@ public final class LibraryWindowController: NSWindowController, NSWindowDelegate
         window.delegate = self
 
         // 读取用户校区筛选偏好，默认优先当前校区或全部校区
-        let savedPref = UserDefaults.standard.integer(forKey: campusPrefKey)
-        if savedPref >= 0 && savedPref <= 3 {
+        if let savedPref = UserDefaults.standard.object(forKey: campusPrefKey) as? Int,
+           savedPref >= 0 && savedPref <= 3 {
             selectedCampusIndex = savedPref
         } else if SettingsManager.shared.dormCampus.contains("宣城") {
             selectedCampusIndex = 3
@@ -855,7 +855,11 @@ public final class LibraryWindowController: NSWindowController, NSWindowDelegate
             alert.informativeText = message
             alert.alertStyle = .informational
             alert.addButton(withTitle: "好的")
-            alert.beginSheetModal(for: self.hostWindow ?? NSApp.mainWindow ?? NSWindow())
+            if let win = self.hostWindow ?? NSApp.mainWindow {
+                alert.beginSheetModal(for: win)
+            } else {
+                alert.runModal()
+            }
         }
     }
 

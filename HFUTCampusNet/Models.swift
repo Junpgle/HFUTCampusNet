@@ -128,7 +128,7 @@ public struct CampusNetworkData: Codable {
     }
 
     private func parseMB(from text: String) -> Double? {
-        let pattern = "([0-9]+(?:\\.[0-9]+)?)"
+        let pattern = "(-?[0-9]+(?:\\.[0-9]+)?)"
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range(at: 1), in: text) else {

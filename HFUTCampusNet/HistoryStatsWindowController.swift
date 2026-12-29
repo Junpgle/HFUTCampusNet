@@ -558,7 +558,7 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
         if currentMode == 2 {
             promptCampusCardBudgetSettings()
         } else {
-            SettingsWindowController.shared.showSettings()
+            CampusMainWindowController.shared.showSettings()
         }
     }
 
@@ -1752,7 +1752,8 @@ public class HistoryStatsWindowController: NSWindowController, NSWindowDelegate,
             ("思想政治与德育", "青年大学习、青马工程培训、主题党团日", sc.ideologicalStars)
         ]
         for (name, scope, star) in starItems {
-            let starStr = String(repeating: "★", count: star) + String(repeating: "☆", count: max(0, 5 - star))
+            let clampedStar = max(0, min(5, star))
+            let starStr = String(repeating: "★", count: clampedStar) + String(repeating: "☆", count: 5 - clampedStar)
             let eval = star >= 5 ? "高段位表现 · 满星拔尖" : (star >= 4 ? "高段位表现 · 积极参与" : (star >= 2 ? "达标良好 · 踏实参与" : "待拓展学时"))
             items.append(SecondClassRowItem(
                 module: name,

@@ -163,6 +163,27 @@ private struct EmptyClassroomDateButton: View {
 
 /// 原生 macOS 27 SwiftUI `NavigationSplitView` 主界面外壳。
 @available(macOS 13.0, *)
+struct WebVPNNotice: View {
+    @ObservedObject private var vpn = WebVPNQuery.shared
+    let isAI4S: Bool
+
+    var body: some View {
+        let aiRoute = isAI4S && AI4SModelService.shared.usesWebVPN && vpn.hasSession
+        if vpn.recentlyUsed || aiRoute {
+            Label(vpn.activeRequests > 0 || aiRoute
+                  ? "当前使用 WebVPN 模式，网络请求可能较慢"
+                  : "刚刚通过 WebVPN 访问，网络请求可能较慢",
+                  systemImage: "network")
+                .font(.system(size: 12.5, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityAddTraits(.isStaticText)
+        }
+    }
+}
+
+@available(macOS 13.0, *)
 private struct CampusMainShellView: View {
     @ObservedObject var store: CampusAppStore
 
@@ -299,9 +320,13 @@ private struct CampusMainShellView: View {
             Button {
                 store.openUnifiedSSO()
             } label: {
-                Label("统一认证", systemImage: "person.badge.key")
+                Label(
+                    store.isUnifiedSSOAuthenticated ? "统一身份已认证" : "统一认证",
+                    systemImage: store.isUnifiedSSOAuthenticated ? "checkmark.seal.fill" : "person.badge.key"
+                )
             }
-            .help("打开统一身份认证登录窗口")
+            .disabled(store.isUnifiedSSOAuthenticated)
+            .help(store.isUnifiedSSOAuthenticated ? "统一身份认证会话有效，无需重复登录" : "打开统一身份认证登录窗口")
 
         case .historyStats:
             switch store.usageTab {
@@ -320,14 +345,14 @@ private struct CampusMainShellView: View {
                     .disabled(store.isLoggingOutPortal)
                 } else {
                     toolbarButton(
-                        title: "一键登录网关",
+                        title: store.portalButtonTitle,
                         systemImage: "wifi",
                         isLoading: store.isLoggingInPortal,
-                        helpText: "一键登录校园网网关"
+                        helpText: store.portalButtonTitle
                     ) {
                         store.loginPortal()
                     }
-                    .disabled(store.isLoggingInPortal)
+                    .disabled(!store.canLoginPortal || store.isLoggingInPortal)
                 }
 
                 Button {
@@ -616,9 +641,13 @@ private struct CampusMainShellView: View {
             Button {
                 store.openUnifiedSSO()
             } label: {
-                Label("统一认证", systemImage: "person.badge.key")
+                Label(
+                    store.isUnifiedSSOAuthenticated ? "统一身份已认证" : "统一认证",
+                    systemImage: store.isUnifiedSSOAuthenticated ? "checkmark.seal.fill" : "person.badge.key"
+                )
             }
-            .help("打开统一身份认证登录窗口")
+            .disabled(store.isUnifiedSSOAuthenticated)
+            .help(store.isUnifiedSSOAuthenticated ? "统一身份认证会话有效，无需重复登录" : "打开统一身份认证登录窗口")
 
             Button {
                 store.checkForUpdates()
@@ -818,9 +847,19 @@ public final class CampusMainWindowController: NSWindowController, NSWindowDeleg
         fatalError("init(coder:) has not been implemented")
     }
 
+    public func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        NSApp.setActivationPolicy(.accessory)
+    }
+
     private func bringWindowToFront() {
+        guard let window else { return }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
     }
 
     public func show(section: CampusMainSection = .dashboard) {

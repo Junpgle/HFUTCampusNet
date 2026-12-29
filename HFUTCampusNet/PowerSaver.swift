@@ -28,7 +28,7 @@ public struct PowerSaverMeasure {
 public enum PowerSaver {
     private static let powerSourceMonitor = PowerSourceStateMonitor()
 
-    /// 插电时的固定行为
+    /// 未配置独立刷新频率时的常规默认值
     public static let acHeartbeatSec = 30
     public static let acAcademicSec = 900
     public static let acStudyRoomSec = 60
@@ -165,44 +165,6 @@ public enum PowerSaver {
 
     // MARK: - 生效后的实际间隔
 
-    public static func heartbeatInterval(onBattery: Bool) -> TimeInterval {
-        guard savingActive(onBattery: onBattery),
-              SettingsManager.shared.powerSaverIncludeHeartbeat else {
-            return TimeInterval(acHeartbeatSec)
-        }
-        return TimeInterval(SettingsManager.shared.powerSaverHeartbeatSec)
-    }
-
-    public static func dashboardInterval(onBattery: Bool) -> TimeInterval {
-        let base = SettingsManager.shared.refreshInterval
-        guard savingActive(onBattery: onBattery),
-              SettingsManager.shared.powerSaverIncludeDashboard else { return base }
-        return max(base, TimeInterval(SettingsManager.shared.powerSaverDashboardSec))
-    }
-
-    /// 电费与一卡通的拉取倍数（1 = 每个周期都拉）
-    public static func secondaryDivisor(onBattery: Bool) -> Int {
-        guard savingActive(onBattery: onBattery),
-              SettingsManager.shared.powerSaverIncludeSecondary else { return 1 }
-        return SettingsManager.shared.powerSaverSecondaryDivisor
-    }
-
-    public static func academicInterval(onBattery: Bool) -> TimeInterval {
-        guard savingActive(onBattery: onBattery),
-              SettingsManager.shared.powerSaverIncludeAcademic else {
-            return TimeInterval(acAcademicSec)
-        }
-        return TimeInterval(SettingsManager.shared.powerSaverAcademicSec)
-    }
-
-    public static func studyRoomInterval(onBattery: Bool) -> TimeInterval {
-        guard savingActive(onBattery: onBattery),
-              SettingsManager.shared.powerSaverIncludeStudyRoom else {
-            return TimeInterval(acStudyRoomSec)
-        }
-        return TimeInterval(SettingsManager.shared.powerSaverStudyRoomSec)
-    }
-
     /// 定时器容差：允许内核合并唤醒，最长 30 秒
     public static func tolerance(for interval: TimeInterval) -> TimeInterval {
         min(30.0, max(1.0, interval * 0.1))
@@ -248,4 +210,207 @@ private final class PowerSourceStateMonitor {
         lastOnBattery = isOnBattery
         NotificationCenter.default.post(name: .powerSourceDidChange, object: nil)
     }
+}
+
+enum RefreshFeature: String, CaseIterable {
+    case dashboard, quota, electricity, card, academic, courses, library, portrait, rooms, studyReminder, heartbeat, speed
+
+    var title: String {
+        switch self {
+        case .dashboard: return "校园网流量与余额"
+        case .quota: return "AI4S Token 额度"
+        case .electricity: return "宿舍电费"
+        case .card: return "校园一卡通"
+        case .academic: return "成绩与考试安排"
+        case .courses: return "课表"
+        case .library: return "图书借阅"
+        case .portrait: return "学生画像 · 饮食"
+        case .rooms: return "空教室数据"
+        case .studyReminder: return "自习室提醒检查"
+        case .heartbeat: return "校园网在线检测"
+        case .speed: return "实时网速采样"
+        }
+    }
+
+    var options: [Int] {
+        switch self {
+        case .speed: return [1, 2, 3, 5]
+        case .heartbeat, .studyReminder: return [10, 15, 30, 60, 90, 120, 180, 300, 600, 900, 1800]
+        case .courses, .library, .portrait, .rooms: return [0, 900, 1800, 3600, 7200, 14400, 28800, 43200, 86400]
+        default: return [60, 120, 180, 300, 600, 900, 1800, 3600, 7200, 14400, 28800]
+        }
+    }
+
+    fileprivate func key(_ saving: Bool) -> String {
+        "campus_interval_\(rawValue)_\(saving ? "saving" : "normal")"
+    }
+
+    // Read legacy values only as defaults. Changing one row never updates another.
+    func seconds(_ saving: Bool) -> Int {
+        let defaults = UserDefaults.standard
+        if let value = defaults.object(forKey: key(saving)) as? Int, options.contains(value) { return value }
+        let s = SettingsManager.shared
+        let base = max(60, Int(s.refreshInterval))
+        let dashboard = saving && s.powerSaverIncludeDashboard ? max(base, s.powerSaverDashboardSec) : base
+        switch self {
+        case .dashboard: return dashboard
+        case .electricity, .card: return dashboard * (saving && s.powerSaverIncludeSecondary ? s.powerSaverSecondaryDivisor : 1)
+        case .quota: return 60
+        case .heartbeat: return saving && s.powerSaverIncludeHeartbeat ? s.powerSaverHeartbeatSec : PowerSaver.acHeartbeatSec
+        case .academic: return saving && s.powerSaverIncludeAcademic ? s.powerSaverAcademicSec : PowerSaver.acAcademicSec
+        case .studyReminder: return saving && s.powerSaverIncludeStudyRoom ? s.powerSaverStudyRoomSec : PowerSaver.acStudyRoomSec
+        case .speed: return 1
+        default: return 0
+        }
+    }
+
+    func setSeconds(_ value: Int, saving: Bool) {
+        guard options.contains(value) else { return }
+        UserDefaults.standard.set(value, forKey: key(saving))
+        NotificationCenter.default.post(name: .powerModeConfigDidChange, object: nil)
+    }
+
+    func interval(onBattery: Bool) -> TimeInterval {
+        TimeInterval(seconds(PowerSaver.savingActive(onBattery: onBattery)))
+    }
+}
+
+enum RefreshPreset: String, CaseIterable {
+    case frequent = "高频刷新"
+    case balanced = "日常均衡"
+    case endurance = "续航优先"
+
+    // Each pair is (normal, power saving), in seconds. Zero means on demand.
+    func pair(_ feature: RefreshFeature) -> (Int, Int) {
+        func choose(_ frequent: (Int, Int), _ balanced: (Int, Int), _ endurance: (Int, Int)) -> (Int, Int) {
+            switch self {
+            case .frequent: return frequent
+            case .balanced: return balanced
+            case .endurance: return endurance
+            }
+        }
+        switch feature {
+        case .dashboard: return choose((120, 300), (600, 1800), (1800, 3600))
+        case .quota: return choose((60, 120), (300, 600), (900, 1800))
+        case .electricity: return choose((900, 1800), (3600, 7200), (7200, 14400))
+        case .card: return choose((900, 3600), (7200, 14400), (14400, 28800))
+        case .academic: return choose((300, 900), (900, 7200), (3600, 14400))
+        case .courses, .library, .portrait: return choose((14400, 43200), (86400, 0), (0, 0))
+        case .rooms: return choose((1800, 7200), (14400, 86400), (86400, 0))
+        case .studyReminder: return choose((60, 300), (900, 1800), (1800, 1800))
+        case .heartbeat: return choose((15, 60), (30, 300), (120, 600))
+        case .speed: return choose((1, 2), (1, 5), (3, 5))
+        }
+    }
+
+    static var current: RefreshPreset? {
+        allCases.first { preset in
+            RefreshFeature.allCases.allSatisfy { feature in
+                preset.pair(feature) == (feature.seconds(false), feature.seconds(true))
+            }
+        }
+    }
+
+    private static let backup = "campus_interval_custom_v1"
+    static var canRestore: Bool { UserDefaults.standard.dictionary(forKey: backup) != nil }
+
+    func apply() {
+        let defaults = UserDefaults.standard
+        if Self.current == nil {
+            // Missing keys keep their inherited legacy values on restore.
+            var saved: [String: Int] = [:]
+            for feature in RefreshFeature.allCases {
+                for saving in [false, true] {
+                    let key = feature.key(saving)
+                    saved[key] = defaults.object(forKey: key) as? Int
+                }
+            }
+            defaults.set(saved, forKey: Self.backup)
+        }
+        for feature in RefreshFeature.allCases {
+            let (normal, saving) = pair(feature)
+            defaults.set(normal, forKey: feature.key(false))
+            defaults.set(saving, forKey: feature.key(true))
+        }
+        NotificationCenter.default.post(name: .powerModeConfigDidChange, object: nil)
+    }
+
+    static func restoreCustom() {
+        let defaults = UserDefaults.standard
+        guard let saved = defaults.dictionary(forKey: backup) else { return }
+        for feature in RefreshFeature.allCases {
+            for saving in [false, true] {
+                let key = feature.key(saving)
+                defaults.set(saved[key], forKey: key)
+            }
+        }
+        NotificationCenter.default.post(name: .powerModeConfigDidChange, object: nil)
+    }
+}
+
+struct AdaptiveRefresh {
+    static let key = "campus_adaptive_refresh"
+    static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+    private var previous: (time: Date, packets: [String: UInt32])?
+    private var busySamples = 0
+    private var chats: [Date] = []
+    private var billing: (time: Date, requests: Int64, tokens: Int64)?
+    private var networkUntil = Date.distantPast
+    private var quotaUntil = Date.distantPast
+
+    private var campusSince: Date?
+
+    mutating func sampleCampus(ip: String?, at now: Date, read: (String) -> [String: UInt32]) {
+        guard let ip, !ip.isEmpty else { self = AdaptiveRefresh(); return }
+        let packets = read(ip)
+        guard !packets.isEmpty else { self = AdaptiveRefresh(); return }
+        if campusSince == nil { campusSince = now }
+        sample(packets, at: now)
+    }
+
+    mutating func sample(_ packets: [String: UInt32], at now: Date) {
+        defer { previous = (now, packets) }
+        guard let previous else { return }
+        let elapsed = now.timeIntervalSince(previous.time)
+        guard elapsed > 0, elapsed <= 45 else { busySamples = 0; return }
+        let count = packets.reduce(0.0) { total, item in
+            guard let old = previous.packets[item.key] else { return total }
+            let delta = Double(item.value &- old)
+            return total + (delta <= elapsed * 2_000_000 ? delta : 0)
+        }
+        busySamples = count >= elapsed * 150 ? busySamples + 1 : 0
+        if busySamples >= 2 { networkUntil = now.addingTimeInterval(180) }
+    }
+
+    mutating func chat(at now: Date) {
+        guard let campusSince, now >= campusSince else { return }
+        chats.removeAll { now.timeIntervalSince($0) > 120 }
+        chats.append(now)
+        if chats.count >= 3 { quotaUntil = now.addingTimeInterval(300) }
+    }
+
+    mutating func observe(requests: Int64, tokens: Int64, at now: Date) {
+        guard let campusSince, now >= campusSince, requests >= 0, tokens >= 0 else { return }
+        defer { billing = (now, requests, tokens) }
+        guard let billing, requests >= billing.requests, tokens >= billing.tokens,
+              Calendar.current.isDate(now, inSameDayAs: billing.time) else { return }
+        let minutes = max(1, now.timeIntervalSince(billing.time) / 60)
+        if Double(requests - billing.requests) >= 2 * minutes ||
+            Double(tokens - billing.tokens) >= 10000 * minutes {
+            quotaUntil = now.addingTimeInterval(300)
+        }
+    }
+
+    func target(_ feature: RefreshFeature, saving: Bool, at now: Date) -> TimeInterval? {
+        switch feature {
+        case .dashboard where now < networkUntil: return saving ? 120 : 60
+        case .quota where now < quotaUntil: return saving ? 60 : 30
+        default: return nil
+        }
+    }
+}
+
+extension Notification.Name {
+    static let adaptiveRefreshChanged = Notification.Name("campus.adaptiveRefreshChanged")
+    static let campusChatStarted = Notification.Name("campus.chatStarted")
 }

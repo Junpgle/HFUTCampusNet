@@ -29,6 +29,7 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
     private int _selectedCampusIndex;
     private bool _onlyWithHoldings;
     private bool _isSearching;
+    private int _searchGeneration;
     private List<CampusBookItem> _searchResults = new();
     private int _lastSearchRefreshToken;
     private int _lastTab = -1;
@@ -36,6 +37,7 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
     // 持久检索区域（避免每次按键重建搜索框失焦）
     private StackPanel? _searchResultsPanel;
     private StackPanel? _searchChipRow;
+    private Button? _searchBtn;
     private TextBlock? _searchCountLabel;
     private TextBox? _searchInputBox;
 
@@ -91,6 +93,7 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
         _searchChipRow = null;
         _searchCountLabel = null;
         _searchInputBox = null;
+        _searchBtn = null;
         _contentStack.Children.Clear();
 
         _contentStack.Children.Add(_store.LibraryTab == 0 ? BuildBorrowSection(shouldStagger) : BuildSearchSection());
@@ -280,13 +283,13 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
         Grid.SetColumn(bar, 0);
         searchGrid.Children.Add(bar);
 
-        var btn = LiquidGlassUI.CreateGlassButton(_isSearching ? "检索中" : "检索", prominent: true, compact: true);
-        btn.Padding = new Thickness(16, 6, 16, 6);
-        btn.Margin = new Thickness(8, 0, 0, 0);
-        btn.IsEnabled = !_isSearching;
-        btn.Click += (_, _) => PerformSearch();
-        Grid.SetColumn(btn, 1);
-        searchGrid.Children.Add(btn);
+        _searchBtn = LiquidGlassUI.CreateGlassButton(_isSearching ? "检索中" : "检索", prominent: true, compact: true);
+        _searchBtn.Padding = new Thickness(16, 6, 16, 6);
+        _searchBtn.Margin = new Thickness(8, 0, 0, 0);
+        _searchBtn.IsEnabled = !_isSearching;
+        _searchBtn.Click += (_, _) => PerformSearch();
+        Grid.SetColumn(_searchBtn, 1);
+        searchGrid.Children.Add(_searchBtn);
 
         var searchCard = LiquidGlassUI.CreateGlassCard(searchGrid, cornerRadius: 16, padding: new Thickness(10, 6, 10, 6));
         searchCard.Margin = new Thickness(0, 0, 0, 10);
@@ -399,6 +402,21 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
 
     private void RenderSearchResults()
     {
+        if (_searchBtn != null)
+        {
+            _searchBtn.IsEnabled = !_isSearching;
+            if (_searchBtn.Content is Panel p)
+            {
+                foreach (var child in p.Children)
+                {
+                    if (child is TextBlock tb)
+                    {
+                        tb.Text = _isSearching ? "检索中" : "检索";
+                        break;
+                    }
+                }
+            }
+        }
         if (_searchResultsPanel == null) return;
         _searchResultsPanel.Children.Clear();
         var filtered = FilteredSearchResults();
@@ -456,11 +474,11 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
         var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
         var collectBtn = LiquidGlassUI.CreateGlassButton("收藏", prominent: false, compact: true);
         collectBtn.Margin = new Thickness(0, 0, 6, 0);
-        collectBtn.Click += (_, _) => _ = RunBookActionAsync(() => LibrarySearchService.Shared.CollectBookAsync(item), "已收藏图书");
+        collectBtn.Click += (_, _) => _ = RunBookActionAsync(collectBtn, () => LibrarySearchService.Shared.CollectBookAsync(item), "已收藏图书");
         actions.Children.Add(collectBtn);
 
         var shelfBtn = LiquidGlassUI.CreateGlassButton("书架", prominent: false, compact: true);
-        shelfBtn.Click += (_, _) => _ = RunBookActionAsync(() => LibrarySearchService.Shared.AddBookToShelfAsync(item), "已加入书架");
+        shelfBtn.Click += (_, _) => _ = RunBookActionAsync(shelfBtn, () => LibrarySearchService.Shared.AddBookToShelfAsync(item), "已加入书架");
         actions.Children.Add(shelfBtn);
         DockPanel.SetDock(actions, Dock.Right);
         top.Children.Add(actions);
@@ -529,7 +547,7 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
                     resBtn.FontSize = 10.5;
                     resBtn.Padding = new Thickness(7, 1.5, 7, 1.5);
                     resBtn.Margin = new Thickness(6, 0, 0, 0);
-                    resBtn.Click += (_, _) => _ = RunBookActionAsync(() => LibrarySearchService.Shared.ReserveBookAsync(barcode), "已提交预约");
+                    resBtn.Click += (_, _) => _ = RunBookActionAsync(resBtn, () => LibrarySearchService.Shared.ReserveBookAsync(barcode), "已提交预约");
                     right.Children.Add(resBtn);
                 }
                 DockPanel.SetDock(right, Dock.Right);
@@ -569,13 +587,37 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
         return LiquidGlassUI.CreateContentCard(stack, cornerRadius: 14, padding: new Thickness(16));
     }
 
-    private async Task RunBookActionAsync(Func<Task<(bool Success, string Message)>> action, string fallbackOk)
+    private async Task RunBookActionAsync(Button button, Func<Task<(bool Success, string Message)>> action, string fallbackOk)
     {
-        var (ok, msg) = await action().ConfigureAwait(false);
-        AppEvents.InvokeOnUI(() =>
+        button.IsEnabled = false;
+        var expectedUser = (SettingsManager.Shared.PortalUsername ?? string.Empty).Trim();
+        try
         {
-            _store.ShowToast(string.IsNullOrWhiteSpace(msg) ? fallbackOk : msg, isError: !ok);
-        });
+            var (ok, msg) = await action().ConfigureAwait(false);
+            AppEvents.InvokeOnUI(() =>
+            {
+                if (!string.Equals((SettingsManager.Shared.PortalUsername ?? string.Empty).Trim(), expectedUser, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                _store.ShowToast(string.IsNullOrWhiteSpace(msg) ? fallbackOk : msg, isError: !ok);
+            });
+        }
+        catch (Exception ex)
+        {
+            AppEvents.InvokeOnUI(() =>
+            {
+                if (!string.Equals((SettingsManager.Shared.PortalUsername ?? string.Empty).Trim(), expectedUser, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                _store.ShowToast($"操作失败：{ex.Message}", isError: true);
+            });
+        }
+        finally
+        {
+            AppEvents.InvokeOnUI(() => button.IsEnabled = true);
+        }
     }
 
     private void SyncSearchToolbarState()
@@ -589,6 +631,7 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
         var kw = _searchKeyword.Trim();
         if (string.IsNullOrEmpty(kw)) return;
 
+        var gen = ++_searchGeneration;
         _isSearching = true;
         SyncSearchToolbarState();
         _store.RaiseStateChanged();
@@ -596,9 +639,20 @@ public sealed class CampusLibraryView : System.Windows.Controls.UserControl
 
         Task.Run(async () =>
         {
-            var (items, err) = await LibrarySearchService.Shared.SearchAsync(kw, page: 1, size: 20).ConfigureAwait(false);
+            List<CampusBookItem> items;
+            string? err;
+            try
+            {
+                (items, err) = await LibrarySearchService.Shared.SearchAsync(kw, page: 1, size: 20).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                items = new List<CampusBookItem>();
+                err = ex.Message;
+            }
             AppEvents.InvokeOnUI(() =>
             {
+                if (gen != _searchGeneration) return;
                 _isSearching = false;
                 SyncSearchToolbarState();
                 _store.RaiseStateChanged();

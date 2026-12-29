@@ -121,6 +121,8 @@ public enum DiagnosticHealthStatus: Equatable, Sendable {
     case healthy
     case warning
     case failed
+    /// 当前网络环境不需要检查该项（例如未连接校园网时的网关与自服务），不计入异常与平均延迟。
+    case skipped
 }
 
 /// 实时登录有效性状态（用于总览界面与偏好设置）。
@@ -131,6 +133,8 @@ public enum CampusAuthCheckState: Equatable, Sendable {
     case expired(String)
     case notLoggedIn
     case unreachable(String)
+    /// 当前网络环境无需检查（例如未连接校园网时的自服务会话）。
+    case notApplicable(String)
 
     public var shortLabel: String {
         switch self {
@@ -140,6 +144,7 @@ public enum CampusAuthCheckState: Equatable, Sendable {
         case .expired: return "已失效"
         case .notLoggedIn: return "未登录"
         case .unreachable: return "不可达"
+        case .notApplicable: return "无需检查"
         }
     }
 
@@ -151,6 +156,7 @@ public enum CampusAuthCheckState: Equatable, Sendable {
         case .expired(let msg): return msg
         case .notLoggedIn: return "尚未登录"
         case .unreachable(let msg): return msg
+        case .notApplicable(let msg): return msg
         }
     }
 
@@ -296,12 +302,51 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
         diagnoseAttempt(service, remainingRetries: service == .ai4sModels ? 1 : 0, completion: completion)
     }
 
+    private static func notOnCampusNetResult(for service: CampusDiagnosticServiceID) -> CampusDiagnosticItemResult {
+        let summary: String
+        switch service {
+        case .portalGateway: summary = "未连接校园网，无需检查校园网网关"
+        case .campusSelfService: summary = "未连接校园网，无需检查校园网自服务"
+        default: summary = "未连接校园网，无需检查"
+        }
+        return CampusDiagnosticItemResult(
+            id: service,
+            status: .skipped,
+            latencyMs: nil,
+            httpStatusCode: nil,
+            summary: summary,
+            checkedAt: Date(),
+            quickFix: .none
+        )
+    }
+
     private func diagnoseAttempt(
         _ service: CampusDiagnosticServiceID,
         remainingRetries: Int,
-        completion: @escaping (CampusDiagnosticItemResult) -> Void
+        completion: @escaping (CampusDiagnosticItemResult) -> Void,
+        didSkipCampusPrecheck: Bool = false
     ) {
         let start = CFAbsoluteTimeGetCurrent()
+
+        // 校园网自服务仅在连入校园网时检查：先确认网关（172.18.3.3）可达；
+        // 校外/热点环境下直接标记为无需检查，不再发起必然超时的探测。
+        if service == .campusSelfService && !didSkipCampusPrecheck {
+            PortalAuthService.shared.checkStatus { [weak self] status in
+                guard let self = self else { return }
+                if case .notInCampusNet = status {
+                    let result = Self.notOnCampusNetResult(for: service)
+                    DispatchQueue.main.async { completion(result) }
+                } else {
+                    self.diagnoseAttempt(
+                        service,
+                        remainingRetries: remainingRetries,
+                        completion: completion,
+                        didSkipCampusPrecheck: true
+                    )
+                }
+            }
+            return
+        }
 
         if service == .casSSO {
             let tgc = (SettingsManager.shared.casTgcCookie ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -349,7 +394,7 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
                             checkedAt: Date(),
                             quickFix: .none
                         )
-                    case .unknown, .checking:
+                    case .unknown, .checking, .notApplicable:
                         result = CampusDiagnosticItemResult(id: service, status: .idle)
                     }
                     completion(result)
@@ -385,15 +430,8 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
                         quickFix: .loginPortal
                     )
                 case .notInCampusNet:
-                    result = CampusDiagnosticItemResult(
-                        id: service,
-                        status: .failed,
-                        latencyMs: ms,
-                        httpStatusCode: nil,
-                        summary: "未连接校园网或网关不可达（172.18.3.3）",
-                        checkedAt: Date(),
-                        quickFix: .none
-                    )
+                    // 未连接校园网属于"无需检查"，不是连接异常。
+                    result = Self.notOnCampusNetResult(for: service)
                 }
                 DispatchQueue.main.async {
                     completion(result)
@@ -420,7 +458,20 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
             request.setValue(courseCookie, forHTTPHeaderField: "Cookie")
         }
 
+        if service == .ai4sModels && AI4SModelService.shared.usesWebVPN {
+            guard let routed = WebVPNQuery.shared.routed(request) else {
+                let result = CampusDiagnosticItemResult(id: service, status: .warning, latencyMs: 0,
+                    httpStatusCode: nil, summary: "校外请先在偏好设置中登录 WebVPN，再检测 AI4S。",
+                    checkedAt: Date(), quickFix: .none)
+                DispatchQueue.main.async { completion(result) }
+                return
+            }
+            request = routed
+        }
+        let viaVPN = request.url?.host == WebVPN.gateway
+        if viaVPN { WebVPNQuery.shared.beginActivity() }
         let task = probeSession.dataTask(with: request) { [weak self] data, response, error in
+            defer { if viaVPN { WebVPNQuery.shared.endActivity() } }
             let ms = max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
             let http = response as? HTTPURLResponse
             let statusCode = http?.statusCode
@@ -447,6 +498,12 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
                     checkedAt: Date(),
                     quickFix: .none
                 )
+            } else if service == .ai4sModels && http?.url?.host == WebVPN.gateway {
+                let ok = (200..<300).contains(statusCode ?? 0) && http?.mimeType != "text/html"
+                result = CampusDiagnosticItemResult(id: service, status: ok ? .healthy : .warning,
+                    latencyMs: ms, httpStatusCode: statusCode,
+                    summary: ok ? "通过 WebVPN 可访问 AI4S 配置接口" : "请检查 WebVPN 登录状态和 AI4S 访问权限",
+                    checkedAt: Date(), quickFix: .none)
             } else if let code = statusCode {
                 result = Self.evaluateHTTPResponse(
                     service: service,
@@ -749,6 +806,7 @@ public final class CampusDiagnosticsRunner: NSObject, URLSessionTaskDelegate {
             case .healthy: statusLabel = "正常"
             case .warning: statusLabel = "待处理"
             case .failed: statusLabel = "异常"
+            case .skipped: statusLabel = "无需检查"
             }
             let codePart = item.httpStatusCode.map { "HTTP \($0)" } ?? "无HTTP响应"
             let latencyPart = item.latencyMs.map { "\($0) ms" } ?? "--"
@@ -800,6 +858,10 @@ public struct CampusServiceDiagnosticsSheet: View {
 
     private var failedCount: Int {
         displayedResults.filter { $0.status == .failed }.count
+    }
+
+    private var skippedCount: Int {
+        displayedResults.filter { $0.status == .skipped }.count
     }
 
     private var avgLatencyText: String {
@@ -899,6 +961,9 @@ public struct CampusServiceDiagnosticsSheet: View {
                 kpiBadge(title: "连接正常", value: "\(healthyCount)", color: .green)
                 kpiBadge(title: "待认证/配置", value: "\(warningCount)", color: .orange)
                 kpiBadge(title: "连接异常", value: "\(failedCount)", color: .red)
+                if skippedCount > 0 {
+                    kpiBadge(title: "无需检查", value: "\(skippedCount)", color: .gray)
+                }
                 kpiBadge(title: "平均延迟", value: avgLatencyText, color: .blue)
             }
         }
@@ -938,6 +1003,7 @@ public struct CampusServiceDiagnosticsSheet: View {
             case .failed: return .red
             case .checking: return .blue
             case .idle: return .secondary
+            case .skipped: return .gray
             }
         }()
 
@@ -948,6 +1014,7 @@ public struct CampusServiceDiagnosticsSheet: View {
             case .failed: return "异常"
             case .checking: return "检测中"
             case .idle: return "未检测"
+            case .skipped: return "无需检查"
             }
         }()
 

@@ -178,25 +178,23 @@ public class CourseLoginWebViewController: NSWindowController, WKNavigationDeleg
 
         // 自动填充已保存的信息门户账号与密码，并暂存本次登录输入，等待教务页确认后提交
         if HFUTCASLoginSupport.isEamsLoginPage(currentURL) {
-            let savedU = SettingsManager.shared.portalUsername
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "'", with: "\\'")
-            let savedP = SettingsManager.shared.casPassword
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "'", with: "\\'")
+            let savedULit = HFUTCASLoginSupport.jsStringLiteral(SettingsManager.shared.portalUsername)
+            let savedPLit = HFUTCASLoginSupport.jsStringLiteral(SettingsManager.shared.casPassword)
 
             let js = """
             (function() {
                 var uInput = document.getElementById('username') || document.getElementById('u') || document.querySelector('input[name="username"]');
                 var pInput = document.getElementById('pwd') || document.querySelector('input.password') || document.querySelector('input[type="password"]');
 
-                if (uInput && !uInput.value && '\(savedU)' !== '') {
-                    uInput.value = '\(savedU)';
+                var savedU = \(savedULit);
+                var savedP = \(savedPLit);
+                if (uInput && !uInput.value && savedU !== '') {
+                    uInput.value = savedU;
                     uInput.dispatchEvent(new Event('input', { bubbles: true }));
                     uInput.dispatchEvent(new Event('change', { bubbles: true }));
                 }
-                if (pInput && !pInput.value && '\(savedP)' !== '') {
-                    pInput.value = '\(savedP)';
+                if (pInput && !pInput.value && savedP !== '') {
+                    pInput.value = savedP;
                     pInput.dispatchEvent(new Event('input', { bubbles: true }));
                     pInput.dispatchEvent(new Event('change', { bubbles: true }));
                 }
@@ -321,10 +319,11 @@ public class CourseLoginWebViewController: NSWindowController, WKNavigationDeleg
                 : ""
 
             // 优先在当前已登录的 WKWebView 页面上下文内直接执行同源 fetch 获取课表 JSON（100% 复用页面自身有效会话）
+            let detectedStdLit = HFUTCASLoginSupport.jsStringLiteral(detectedStudentId)
             let inPageFetchScript = """
             let html = document.documentElement ? document.documentElement.outerHTML : '';
             let stdMatch = window.location.pathname.match(/\\/for-std\\/course-table\\/info\\/(\\d+)/) || html.match(/var\\s+studentId\\s*=\\s*(\\d+)/);
-            let stdId = stdMatch ? stdMatch[1] : '\(detectedStudentId)';
+            let stdId = stdMatch ? stdMatch[1] : \(detectedStdLit);
             let bizMatch = html.match(/bizTypeId\\s*:\\s*(\\d+)/);
             let bizId = bizMatch ? bizMatch[1] : '23';
             let semSelect = document.getElementById('allSemesters');
@@ -394,6 +393,7 @@ public class CourseLoginWebViewController: NSWindowController, WKNavigationDeleg
                     DispatchQueue.main.async {
                         guard CourseScheduleService.shared.cacheGenerationToken == scheduleGeneration else {
                             self.isSyncing = false
+                            self.progressIndicator.stopAnimation(nil)
                             return
                         }
                         self.handleSyncSuccess(schedule)

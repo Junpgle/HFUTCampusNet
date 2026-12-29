@@ -379,7 +379,7 @@ public sealed class DesktopWidgetWindow : Window
                 return IntPtr.Zero;
             }
         }
-        else if (msg == WM_WINDOWPOSCHANGING && pinnedToDesktop && lParam != IntPtr.Zero)
+        else if (msg == WM_WINDOWPOSCHANGING && pinnedToDesktop && SettingsManager.Shared.ShowDesktopWidget && lParam != IntPtr.Zero)
         {
             var pos = Marshal.PtrToStructure<WINDOWPOS>(lParam);
             // 始终锁定在桌面图标层正上方（所有普通窗口底部），并阻止 Win+D 隐藏窗口
@@ -1233,7 +1233,7 @@ public sealed class DesktopWidgetWindow : Window
             {
                 if (sched == null && !string.IsNullOrEmpty(err))
                 {
-                    CourseLoginWebWindow.Shared.ShowLoginWindow();
+                    AppEvents.InvokeOnUI(() => CourseLoginWebWindow.Shared.ShowLoginWindow());
                 }
             });
             return;
@@ -1279,6 +1279,8 @@ public sealed class DesktopWidgetWindow : Window
         };
         _carouselTimer.Tick += (_, _) =>
         {
+            if (SettingsManager.Shared.ShouldPauseCarouselNow)
+                return;
             _carouselIndex = (_carouselIndex + 1) % 6;
             if (_carouselIndex == 0)
             {
@@ -1298,8 +1300,16 @@ public sealed class DesktopWidgetWindow : Window
         {
             case 0:
                 // 槽位 0: 实时网速
-                _updateTimeLabel.Text = $"实时速率：{_currentSpeedString}";
-                _updateTimeLabel.Foreground = new SolidColorBrush(_isDarkTheme ? Color.FromRgb(45, 212, 191) : Color.FromRgb(13, 148, 136));
+                if (SettingsManager.Shared.ShouldHideSpeedNow)
+                {
+                    _updateTimeLabel.Text = "省电模式：网速采样已休眠";
+                    _updateTimeLabel.Foreground = new SolidColorBrush(_isDarkTheme ? Color.FromRgb(148, 163, 184) : Color.FromRgb(100, 116, 139));
+                }
+                else
+                {
+                    _updateTimeLabel.Text = $"实时速率：{_currentSpeedString}";
+                    _updateTimeLabel.Foreground = new SolidColorBrush(_isDarkTheme ? Color.FromRgb(45, 212, 191) : Color.FromRgb(13, 148, 136));
+                }
                 break;
 
             case 1:

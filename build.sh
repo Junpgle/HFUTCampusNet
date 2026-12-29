@@ -30,8 +30,8 @@ APP_RELEASE_TAG="${APP_RELEASE_TAG#V}"
 if [[ "$APP_RELEASE_TAG" =~ ^([0-9]+\.[0-9]+\.[0-9]+)([-+][0-9A-Za-z.-]+)?$ ]]; then
     APP_MARKETING_VERSION="${BASH_REMATCH[1]}"
 else
-    APP_RELEASE_TAG="3.1.0"
-    APP_MARKETING_VERSION="3.1.0"
+    APP_RELEASE_TAG="3.2.0"
+    APP_MARKETING_VERSION="3.2.0"
 fi
 
 mkdir -p "$MACOS_DIR"
@@ -45,6 +45,7 @@ SOURCES=(
     "HFUTCampusNet/EmptyClassroomModels.swift"
     "HFUTCampusNet/AcademicAndCardModels.swift"
     "HFUTCampusNet/CampusCardBillExporter.swift"
+    "HFUTCampusNet/CountDownTodoSyncService.swift"
     "HFUTCampusNet/CampusCardExportDialog.swift"
     "HFUTCampusNet/CampusDataExporter.swift"
     "HFUTCampusNet/CampusServiceDiagnostics.swift"
@@ -52,6 +53,7 @@ SOURCES=(
     "HFUTCampusNet/LibrarySearchService.swift"
     "HFUTCampusNet/AI4SModels.swift"
     "HFUTCampusNet/AI4SModelService.swift"
+    "HFUTCampusNet/AI4SLocalProxy.swift"
     "HFUTCampusNet/CampusCalendarService.swift"
     "HFUTCampusNet/StudentPortraitEatService.swift"
     "HFUTCampusNet/CampusHistoryManager.swift"
@@ -93,6 +95,8 @@ SOURCES=(
     "HFUTCampusNet/CampusLibraryView.swift"
     "HFUTCampusNet/CampusAI4SSheetsAndPlaygroundView.swift"
     "HFUTCampusNet/CampusAI4SView.swift"
+    "HFUTCampusNet/WebVPN.swift"
+    "HFUTCampusNet/WebVPNQuery.swift"
     "HFUTCampusNet/CampusSettingsView.swift"
     "HFUTCampusNet/CampusOnboardingView.swift"
     "HFUTCampusNet/CampusMainWindowController.swift"

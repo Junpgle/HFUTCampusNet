@@ -746,6 +746,10 @@ public sealed class LibraryWindow : Window
             UpdateCards();
             RefreshLoansGrid();
         }
+        catch (Exception ex)
+        {
+            _statusLabel.Text = $"同步异常: {ex.Message}";
+        }
         finally
         {
             _isSyncing = false;
@@ -776,6 +780,10 @@ public sealed class LibraryWindow : Window
 
             _currentSearchResults = items;
             FilterSearchResults();
+        }
+        catch (Exception ex)
+        {
+            _searchSummaryLabel.Text = $"检索异常: {ex.Message}";
         }
         finally
         {
@@ -846,18 +854,38 @@ public sealed class LibraryWindow : Window
     {
         if (_selectedSearchItem == null) return;
         _collectButton.IsEnabled = false;
-        var (ok, msg) = await LibrarySearchService.Shared.CollectBookAsync(_selectedSearchItem);
-        _collectButton.IsEnabled = true;
-        MessageBox.Show(this, msg, ok ? "收藏成功" : "收藏提示", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        try
+        {
+            var (ok, msg) = await LibrarySearchService.Shared.CollectBookAsync(_selectedSearchItem);
+            MessageBox.Show(this, msg, ok ? "收藏成功" : "收藏提示", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "收藏失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _collectButton.IsEnabled = _selectedSearchItem != null;
+        }
     }
 
     private async void ShelfButton_Click(object sender, RoutedEventArgs e)
     {
         if (_selectedSearchItem == null) return;
         _shelfButton.IsEnabled = false;
-        var (ok, msg) = await LibrarySearchService.Shared.AddBookToShelfAsync(_selectedSearchItem);
-        _shelfButton.IsEnabled = true;
-        MessageBox.Show(this, msg, ok ? "书架操作成功" : "书架操作提示", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        try
+        {
+            var (ok, msg) = await LibrarySearchService.Shared.AddBookToShelfAsync(_selectedSearchItem);
+            MessageBox.Show(this, msg, ok ? "书架操作成功" : "书架操作提示", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "书架操作失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _shelfButton.IsEnabled = _selectedSearchItem != null;
+        }
     }
 
     private async void ReserveButton_Click(object sender, RoutedEventArgs e)
@@ -871,8 +899,18 @@ public sealed class LibraryWindow : Window
         }
 
         _reserveButton.IsEnabled = false;
-        var (ok, msg) = await LibrarySearchService.Shared.ReserveBookAsync(barcode);
-        _reserveButton.IsEnabled = true;
-        MessageBox.Show(this, msg, ok ? "预约成功" : "预约提示", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        try
+        {
+            var (ok, msg) = await LibrarySearchService.Shared.ReserveBookAsync(barcode);
+            MessageBox.Show(this, msg, ok ? "预约成功" : "预约提示", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "预约失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _reserveButton.IsEnabled = _selectedSearchItem != null && _selectedSearchItem.Holdings.Any(h => !string.IsNullOrEmpty(h.Barcode));
+        }
     }
 }

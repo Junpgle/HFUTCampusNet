@@ -79,6 +79,12 @@ public struct CampusAI4SView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                WebVPNNotice(isAI4S: true)
+                if store.ai4sTab == 0 || snapshot == nil { AI4SProxyControl() }
+                if !AI4SModelService.shared.canAccessCampus && snapshot != nil {
+                    Label("请登录统一身份认证或 WebVPN，当前显示上次同步的数据。", systemImage: "wifi.slash")
+                        .foregroundColor(.secondary)
+                }
                 if snapshot == nil && !store.isSyncingAI4S {
                     emptyOrAuthStateCard
                 } else {
@@ -106,8 +112,8 @@ public struct CampusAI4SView: View {
         }
         .onAppear {
             store.syncAllSnapshots()
-            if store.ai4sSnapshot == nil && !store.isSyncingAI4S {
-                if !(SettingsManager.shared.casTgcCookie ?? "").isEmpty {
+            if AI4SModelService.shared.canAccessCampus && store.ai4sSnapshot == nil && !store.isSyncingAI4S {
+                if WebVPNQuery.shared.hasSession || !(SettingsManager.shared.casTgcCookie ?? "").isEmpty {
                     store.syncAI4SModels(forceSSO: false)
                 }
             }
@@ -128,8 +134,10 @@ public struct CampusAI4SView: View {
                 availableModels: selectableModels,
                 paymentGroups: snapshot?.paymentGroups ?? [],
                 onCreated: { created in
-                    createdKeyResult = created
                     store.syncAllSnapshots()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        createdKeyResult = created
+                    }
                 },
                 onUpdated: {
                     store.syncAllSnapshots()
@@ -148,7 +156,9 @@ public struct CampusAI4SView: View {
                 onOpenAgentIntegration: { plainKey in
                     agentSheetKey = nil
                     agentSheetPlainKey = plainKey
-                    showAgentSheet = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        showAgentSheet = true
+                    }
                 },
                 onToast: { msg, isErr in store.showToast(msg, isError: isErr) }
             )
@@ -215,7 +225,7 @@ public struct CampusAI4SView: View {
                 .foregroundStyle(Color.mint)
             Text("合肥工业大学 AI4S 科研模型平台")
                 .font(.system(size: 18, weight: .bold))
-            Text(store.ai4sLastError ?? "使用校园网或校园 VPN 连接 172.31.243.207，可通过现有统一身份认证 (CAS) 自动换票登录，无需再手动从综合信息门户跳转。")
+            Text(store.ai4sLastError ?? "校内直连 AI4S，校外通过 WebVPN 访问。优先复用已有的统一身份认证，若需验证，请打开网页版完成登录。")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -237,7 +247,7 @@ public struct CampusAI4SView: View {
                 .liquidGlassButton(prominent: false)
 
                 Button {
-                    NSWorkspace.shared.open(AI4SModelService.webModelsURL)
+                    AI4SModelService.shared.openWebsite(AI4SModelService.webModelsURL)
                 } label: {
                     Label("打开网页版", systemImage: "safari")
                 }
@@ -299,7 +309,7 @@ public struct CampusAI4SView: View {
                         kpiCard(
                             title: "密钥 / 可用模型",
                             value: "\(snapshot?.apiKeys.count ?? 0) / \(selectableModels.count)",
-                            detail: "Endpoint：\(endpoints.openAIBaseURL)",
+                            detail: AI4SModelService.shared.usesWebVPN || AI4SLocalProxy.shared.ready ? "WebVPN 本地代理 · 接入外部工具" : "Endpoint：\(endpoints.openAIBaseURL)",
                             color: .indigo
                         )
                     }
@@ -326,7 +336,7 @@ public struct CampusAI4SView: View {
                 Spacer()
 
                 Button {
-                    NSWorkspace.shared.open(AI4SModelService.webTrainingURL)
+                    AI4SModelService.shared.openWebsite(AI4SModelService.webTrainingURL)
                 } label: {
                     Label("模型微调", systemImage: "safari")
                 }

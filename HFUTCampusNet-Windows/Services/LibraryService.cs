@@ -76,41 +76,68 @@ public sealed class LibraryBorrowManager
         }
     }
 
+    private int _generation;
+    private int _syncSeq;
+    private int _activeSyncId;
+
+    private static string? ReadJsonString(JsonElement elem, string prop) =>
+        elem.TryGetProperty(prop, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+
     public async Task<(bool Success, string Message)> SyncWithRemoteAsync(bool forceSSO = false)
     {
-        if (IsSyncing) return (true, "正在同步中");
+        int mySyncId = System.Threading.Interlocked.Increment(ref _syncSeq);
+        if (System.Threading.Interlocked.CompareExchange(ref _activeSyncId, mySyncId, 0) != 0)
+            return (true, "正在同步中");
         IsSyncing = true;
+        int gen = System.Threading.Volatile.Read(ref _generation);
 
         try
         {
             var existingToken = SettingsManager.Shared.LibraryToken?.Trim();
             if (!forceSSO && !string.IsNullOrWhiteSpace(existingToken))
             {
-                var (ok, books, _) = await FetchReaderRecordAsync(existingToken);
+                var (ok, books, _) = await FetchReaderRecordAsync(existingToken, gen);
+                if (gen != System.Threading.Volatile.Read(ref _generation))
+                    return (false, "账号已切换，已取消同步");
                 if (ok && books != null)
                 {
-                    UpdateBooks(books);
-                    _ = FetchLibraryStatsAsync(existingToken);
-                    return (true, $"成功同步 {books.Count} 条借阅记录");
+                    if (UpdateBooks(books, gen))
+                    {
+                        _ = FetchLibraryStatsAsync(existingToken, gen);
+                        return (true, $"成功同步 {books.Count} 条借阅记录");
+                    }
+                    return (false, "账号已切换，已取消同步");
                 }
             }
 
             // 无 Token 或 Token 过期，通过 CAS TGC 单点登录获取新 Token
             var (ssoOk, newToken, ssoMsg) = await LoginViaCasTgcAsync();
+            if (gen != System.Threading.Volatile.Read(ref _generation))
+                return (false, "账号已切换，已取消同步");
             if (!ssoOk || string.IsNullOrEmpty(newToken))
             {
                 return (false, ssoMsg ?? "统一身份认证登录图书馆未返回凭证，请先在一键登录中完成认证");
             }
 
-            SettingsManager.Shared.LibraryToken = newToken;
-            SettingsManager.Shared.Save();
+            lock (_lock)
+            {
+                if (gen != System.Threading.Volatile.Read(ref _generation))
+                    return (false, "账号已切换，已取消同步");
+                SettingsManager.Shared.LibraryToken = newToken;
+                SettingsManager.Shared.Save();
+            }
 
-            var (fetchOk, newBooks, fetchMsg) = await FetchReaderRecordAsync(newToken);
+            var (fetchOk, newBooks, fetchMsg) = await FetchReaderRecordAsync(newToken, gen);
+            if (gen != System.Threading.Volatile.Read(ref _generation))
+                return (false, "账号已切换，已取消同步");
             if (fetchOk && newBooks != null)
             {
-                UpdateBooks(newBooks);
-                _ = FetchLibraryStatsAsync(newToken);
-                return (true, $"成功同步 {newBooks.Count} 条借阅记录");
+                if (UpdateBooks(newBooks, gen))
+                {
+                    _ = FetchLibraryStatsAsync(newToken, gen);
+                    return (true, $"成功同步 {newBooks.Count} 条借阅记录");
+                }
+                return (false, "账号已切换，已取消同步");
             }
 
             return (false, fetchMsg ?? "借阅记录拉取失败");
@@ -121,14 +148,19 @@ public sealed class LibraryBorrowManager
         }
         finally
         {
-            IsSyncing = false;
+            if (System.Threading.Interlocked.CompareExchange(ref _activeSyncId, 0, mySyncId) == mySyncId)
+            {
+                IsSyncing = false;
+            }
         }
     }
 
-    private void UpdateBooks(List<CampusBorrowedBook> newBooks)
+    private bool UpdateBooks(List<CampusBorrowedBook> newBooks, int expectedGeneration)
     {
         lock (_lock)
         {
+            if (expectedGeneration != System.Threading.Volatile.Read(ref _generation))
+                return false;
             Books = newBooks;
             LastSyncTime = CourseCalendarHelper.BeijingNow;
             SaveToStorage();
@@ -138,6 +170,7 @@ public sealed class LibraryBorrowManager
             OnDataChanged?.Invoke();
             AppEvents.RaiseLibraryDataUpdated();
         });
+        return true;
     }
 
     private async Task<(bool Success, string? Token, string? Message)> LoginViaCasTgcAsync()
@@ -225,95 +258,131 @@ public sealed class LibraryBorrowManager
         }
     }
 
-    private async Task<(bool Success, List<CampusBorrowedBook>? Books, string? Message)> FetchReaderRecordAsync(string token)
+    private async Task<(bool Success, List<CampusBorrowedBook>? Books, string? Message)> FetchReaderRecordAsync(string token, int expectedGeneration)
     {
+        const int pageSize = 100;
+        const int maxPages = 100;
         try
         {
             var handler = new HttpClientHandler
             {
                 ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
             };
-            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+            using var client = new HttpClient(new WebVPNQueryHandler(handler)) { Timeout = TimeSpan.FromSeconds(15) };
             var authHeader = token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? token : $"Bearer {token}";
             client.DefaultRequestHeaders.TryAddWithoutValidation("authorization", authHeader);
             client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
 
-            var url = "https://lib.hfut.edu.cn/svc/circulate/readerRecord?page=1&status=&limit=100";
-            var resp = await client.GetAsync(url);
-            if (resp.StatusCode == HttpStatusCode.Unauthorized)
-            {
-                return (false, null, "借阅凭证已失效");
-            }
-
-            var text = await resp.Content.ReadAsStringAsync();
-            using var doc = JsonDocument.Parse(text);
-            var root = doc.RootElement;
-            if (root.TryGetProperty("code", out var codeProp) && codeProp.GetString() != "0")
-            {
-                var msg = root.TryGetProperty("message", out var mProp) ? mProp.GetString() : "请求失败";
-                return (false, null, msg);
-            }
-
-            if (!root.TryGetProperty("data", out var dataProp) || !dataProp.TryGetProperty("list", out var listProp) || listProp.ValueKind != JsonValueKind.Array)
-            {
-                return (false, null, "无借阅数据字段");
-            }
-
             var books = new List<CampusBorrowedBook>();
-            foreach (var item in listProp.EnumerateArray())
+            var seenIds = new HashSet<string>(StringComparer.Ordinal);
+
+            for (int page = 1; page <= maxPages; page++)
             {
-                JsonElement? detailElem = null;
-                if (item.TryGetProperty("libraryDetail", out var ld) && ld.TryGetProperty("detail", out var dt))
+                if (expectedGeneration != System.Threading.Volatile.Read(ref _generation))
                 {
-                    detailElem = dt;
+                    return (false, null, "账号已切换，已取消同步");
                 }
 
-                string GetStr(JsonElement elem, string prop) => elem.TryGetProperty(prop, out var p) ? p.GetString() ?? "" : "";
-
-                var itemId = GetStr(item, "id");
-                if (string.IsNullOrEmpty(itemId)) itemId = Guid.NewGuid().ToString();
-
-                var title = detailElem.HasValue ? GetStr(detailElem.Value, "title") : "";
-                if (string.IsNullOrEmpty(title)) title = GetStr(item, "title");
-                if (string.IsNullOrEmpty(title)) title = "未知书名";
-
-                var author = detailElem.HasValue ? GetStr(detailElem.Value, "authors") : "";
-                if (string.IsNullOrEmpty(author) && detailElem.HasValue) author = GetStr(detailElem.Value, "author");
-
-                var publisher = detailElem.HasValue ? GetStr(detailElem.Value, "publishers") : "";
-                var year = detailElem.HasValue ? GetStr(detailElem.Value, "cbrq") : "";
-                var isbn = detailElem.HasValue ? GetStr(detailElem.Value, "isbn") : "";
-                var callNo = GetStr(item, "callNo");
-                if (string.IsNullOrEmpty(callNo) && detailElem.HasValue) callNo = GetStr(detailElem.Value, "classno");
-                var barcode = GetStr(item, "barCode");
-                var location = GetStr(item, "location");
-                if (string.IsNullOrEmpty(location) && item.TryGetProperty("libraryDetail", out var ldLoc) && ldLoc.TryGetProperty("locationLibrary", out var locLib))
+                var url = $"https://lib.hfut.edu.cn/svc/circulate/readerRecord?page={page}&status=&limit={pageSize}";
+                using var resp = await client.GetAsync(url);
+                if (resp.StatusCode == HttpStatusCode.Unauthorized)
                 {
-                    location = locLib.GetString() ?? "";
+                    return (false, null, "借阅凭证已失效");
                 }
-                if (string.IsNullOrEmpty(location)) location = "合工大图书馆";
-                var borrowDate = GetStr(item, "createdTime");
-                var dueDate = GetStr(item, "returnTime");
-                var realReturnDate = item.TryGetProperty("realReturnTime", out var rrt) ? rrt.GetString() : null;
-                var statusRaw = GetStr(item, "status");
-                if (string.IsNullOrEmpty(statusRaw)) statusRaw = "0";
-
-                books.Add(new CampusBorrowedBook
+                if (!resp.IsSuccessStatusCode)
                 {
-                    Id = itemId,
-                    Title = title,
-                    Author = author,
-                    Publisher = publisher,
-                    Year = year,
-                    Isbn = isbn,
-                    CallNumber = callNo,
-                    Barcode = barcode,
-                    Location = location,
-                    BorrowDate = borrowDate,
-                    DueDate = dueDate,
-                    StatusRaw = statusRaw,
-                    RealReturnDate = realReturnDate
-                });
+                    return (false, null, $"借阅记录请求失败 (HTTP {(int)resp.StatusCode})");
+                }
+
+                var text = await resp.Content.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(text);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    return (false, null, "借阅数据格式异常");
+                }
+                if (root.TryGetProperty("code", out var codeProp) && codeProp.ValueKind == JsonValueKind.String && codeProp.GetString() != "0")
+                {
+                    var msg = ReadJsonString(root, "message") ?? "请求失败";
+                    return (false, null, msg);
+                }
+
+                if (!root.TryGetProperty("data", out var dataProp) ||
+                    dataProp.ValueKind != JsonValueKind.Object ||
+                    !dataProp.TryGetProperty("list", out var listProp) ||
+                    listProp.ValueKind != JsonValueKind.Array)
+                {
+                    return (false, null, "无借阅数据字段");
+                }
+
+                int rawCount = 0;
+                foreach (var item in listProp.EnumerateArray())
+                {
+                    rawCount++;
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+
+                    JsonElement? detailElem = null;
+                    if (item.TryGetProperty("libraryDetail", out var ld) &&
+                        ld.ValueKind == JsonValueKind.Object &&
+                        ld.TryGetProperty("detail", out var dt) &&
+                        dt.ValueKind == JsonValueKind.Object)
+                    {
+                        detailElem = dt;
+                    }
+
+                    var itemId = ReadJsonString(item, "id") ?? string.Empty;
+                    if (string.IsNullOrEmpty(itemId)) itemId = Guid.NewGuid().ToString();
+                    if (!seenIds.Add(itemId)) continue;
+
+                    var title = detailElem.HasValue ? ReadJsonString(detailElem.Value, "title") ?? "" : "";
+                    if (string.IsNullOrEmpty(title)) title = ReadJsonString(item, "title") ?? "";
+                    if (string.IsNullOrEmpty(title)) title = "未知书名";
+
+                    var author = detailElem.HasValue ? ReadJsonString(detailElem.Value, "authors") ?? "" : "";
+                    if (string.IsNullOrEmpty(author) && detailElem.HasValue) author = ReadJsonString(detailElem.Value, "author") ?? "";
+
+                    var publisher = detailElem.HasValue ? ReadJsonString(detailElem.Value, "publishers") ?? "" : "";
+                    var year = detailElem.HasValue ? ReadJsonString(detailElem.Value, "cbrq") ?? "" : "";
+                    var isbn = detailElem.HasValue ? ReadJsonString(detailElem.Value, "isbn") ?? "" : "";
+                    var callNo = ReadJsonString(item, "callNo") ?? "";
+                    if (string.IsNullOrEmpty(callNo) && detailElem.HasValue) callNo = ReadJsonString(detailElem.Value, "classno") ?? "";
+                    var barcode = ReadJsonString(item, "barCode") ?? "";
+                    var location = ReadJsonString(item, "location") ?? "";
+                    if (string.IsNullOrEmpty(location) &&
+                        item.TryGetProperty("libraryDetail", out var ldLoc) &&
+                        ldLoc.ValueKind == JsonValueKind.Object)
+                    {
+                        location = ReadJsonString(ldLoc, "locationLibrary") ?? "";
+                    }
+                    if (string.IsNullOrEmpty(location)) location = "合工大图书馆";
+                    var borrowDate = ReadJsonString(item, "createdTime") ?? "";
+                    var dueDate = ReadJsonString(item, "returnTime") ?? "";
+                    var realReturnDate = ReadJsonString(item, "realReturnTime");
+                    var statusRaw = ReadJsonString(item, "status") ?? "";
+                    if (string.IsNullOrEmpty(statusRaw)) statusRaw = "0";
+
+                    books.Add(new CampusBorrowedBook
+                    {
+                        Id = itemId,
+                        Title = title,
+                        Author = author,
+                        Publisher = publisher,
+                        Year = year,
+                        Isbn = isbn,
+                        CallNumber = callNo,
+                        Barcode = barcode,
+                        Location = location,
+                        BorrowDate = borrowDate,
+                        DueDate = dueDate,
+                        StatusRaw = statusRaw,
+                        RealReturnDate = realReturnDate
+                    });
+                }
+
+                if (rawCount < pageSize)
+                {
+                    break;
+                }
             }
 
             return (true, books, null);
@@ -324,38 +393,48 @@ public sealed class LibraryBorrowManager
         }
     }
 
-    public async Task FetchLibraryStatsAsync(string token)
+    public async Task FetchLibraryStatsAsync(string token, int? expectedGeneration = null)
     {
+        int gen = expectedGeneration ?? System.Threading.Volatile.Read(ref _generation);
         try
         {
             var handler = new HttpClientHandler { ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate };
-            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
+            using var client = new HttpClient(new WebVPNQueryHandler(handler)) { Timeout = TimeSpan.FromSeconds(10) };
             var authHeader = token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? token : $"Bearer {token}";
             client.DefaultRequestHeaders.TryAddWithoutValidation("authorization", authHeader);
 
             var content = new StringContent("{}", Encoding.UTF8, "application/json");
-            var resp = await client.PostAsync("https://lib.hfut.edu.cn/svc/circulate/myLibCall/listMyLibStatis", content);
+            using var resp = await client.PostAsync("https://lib.hfut.edu.cn/svc/circulate/myLibCall/listMyLibStatis", content);
             if (!resp.IsSuccessStatusCode) return;
 
             var text = await resp.Content.ReadAsStringAsync();
+            if (gen != System.Threading.Volatile.Read(ref _generation)) return;
+
             using var doc = JsonDocument.Parse(text);
-            if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("data", out var dataArr) &&
+                dataArr.ValueKind == JsonValueKind.Array)
             {
-                foreach (var item in dataArr.EnumerateArray())
+                lock (_lock)
                 {
-                    var code = item.TryGetProperty("code", out var c) ? c.GetString() : "";
-                    var count = item.TryGetProperty("count", out var ct) ? ct.GetInt32() : 0;
-                    if (code == "myborrow")
+                    if (gen != System.Threading.Volatile.Read(ref _generation)) return;
+                    foreach (var item in dataArr.EnumerateArray())
                     {
-                        TotalBorrowStatsCount = count;
-                        SettingsManager.Shared.LibraryBorrowCount = count;
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        var code = ReadJsonString(item, "code") ?? "";
+                        var count = item.TryGetProperty("count", out var ct) && ct.ValueKind == JsonValueKind.Number && ct.TryGetInt32(out var cv) ? cv : 0;
+                        if (code == "myborrow")
+                        {
+                            TotalBorrowStatsCount = count;
+                            SettingsManager.Shared.LibraryBorrowCount = count;
+                        }
+                        else if (code == "mybookshelf")
+                        {
+                            TotalBookshelfStatsCount = count;
+                        }
                     }
-                    else if (code == "mybookshelf")
-                    {
-                        TotalBookshelfStatsCount = count;
-                    }
+                    SettingsManager.Shared.Save();
                 }
-                SettingsManager.Shared.Save();
                 AppEvents.InvokeOnUI(() => OnDataChanged?.Invoke());
             }
         }
@@ -400,6 +479,9 @@ public sealed class LibraryBorrowManager
     /// </summary>
     public void ClearAllRecords()
     {
+        System.Threading.Interlocked.Increment(ref _generation);
+        System.Threading.Interlocked.Exchange(ref _activeSyncId, 0);
+        IsSyncing = false;
         lock (_lock)
         {
             Books = new List<CampusBorrowedBook>();
@@ -434,7 +516,7 @@ public sealed class LibrarySearchService
         {
             ServerCertificateCustomValidationCallback = CampusHttp.ValidateCertificate
         };
-        _httpClient = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+        _httpClient = new HttpClient(new WebVPNQueryHandler(handler)) { Timeout = TimeSpan.FromSeconds(15) };
         _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
     }
 
@@ -517,35 +599,48 @@ public sealed class LibrarySearchService
             req.Headers.TryAddWithoutValidation("Accept", "application/json");
 
             using var resp = await _httpClient.SendAsync(req);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return (new List<CampusBookItem>(), $"检索请求失败 (HTTP {(int)resp.StatusCode})");
+            }
             var text = await resp.Content.ReadAsStringAsync();
 
             using var doc = JsonDocument.Parse(text);
             var root = doc.RootElement;
-            if (!root.TryGetProperty("data", out var dataElem) ||
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("data", out var dataElem) ||
+                dataElem.ValueKind != JsonValueKind.Object ||
                 !dataElem.TryGetProperty("data", out var innerDataElem) ||
+                innerDataElem.ValueKind != JsonValueKind.Object ||
                 !innerDataElem.TryGetProperty("rows", out var rowsElem) ||
                 rowsElem.ValueKind != JsonValueKind.Array)
             {
                 return (new List<CampusBookItem>(), null);
             }
 
+            static string Str(JsonElement obj, string prop, string fallback = "") =>
+                obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() ?? fallback : fallback;
+
             var items = new List<CampusBookItem>();
             foreach (var row in rowsElem.EnumerateArray())
             {
-                var rawTitle = row.TryGetProperty("title", out var tProp) ? tProp.GetString() ?? "" : "";
+                if (row.ValueKind != JsonValueKind.Object) continue;
+                var rawTitle = Str(row, "title");
                 rawTitle = rawTitle.Replace("<span class='keywords'>", "").Replace("</span>", "").Trim();
                 if (string.IsNullOrWhiteSpace(rawTitle)) continue;
 
-                var authors = row.TryGetProperty("authors", out var aProp) ? aProp.GetString() ?? "" : "";
-                var publishers = row.TryGetProperty("publishers", out var pProp) ? pProp.GetString() ?? "" : "";
-                var isbn = row.TryGetProperty("isbn", out var iProp) ? iProp.GetString() ?? "" : "";
-                var classNo = row.TryGetProperty("classNo", out var cProp) ? cProp.GetString() ?? "" : "";
-                var id = row.TryGetProperty("id", out var idProp) ? idProp.GetString() ?? Guid.NewGuid().ToString() : Guid.NewGuid().ToString();
+                var authors = Str(row, "authors");
+                var publishers = Str(row, "publishers");
+                var isbn = Str(row, "isbn");
+                var classNo = Str(row, "classNo");
+                var id = Str(row, "id");
+                if (string.IsNullOrEmpty(id)) id = Guid.NewGuid().ToString();
 
                 string year = "";
                 if (row.TryGetProperty("year", out var yProp))
                 {
-                    year = yProp.ValueKind == JsonValueKind.Number ? yProp.GetInt32().ToString() : yProp.GetString() ?? "";
+                    if (yProp.ValueKind == JsonValueKind.Number && yProp.TryGetInt32(out var yi)) year = yi.ToString();
+                    else if (yProp.ValueKind == JsonValueKind.String) year = yProp.GetString() ?? "";
                 }
 
                 var holdings = new List<CampusBookHolding>();
@@ -553,11 +648,12 @@ public sealed class LibrarySearchService
                 {
                     foreach (var g in gcElem.EnumerateArray())
                     {
-                        var campus = g.TryGetProperty("c1", out var c1) ? c1.GetString() ?? "合肥校区" : "合肥校区";
-                        var loc = g.TryGetProperty("c2", out var c2) ? c2.GetString() ?? "" : "";
-                        var call = g.TryGetProperty("in", out var cIn) ? cIn.GetString() ?? classNo : classNo;
-                        var status = g.TryGetProperty("js", out var js) ? js.GetString() ?? "在馆" : "在馆";
-                        var barcode = g.TryGetProperty("po", out var po) ? po.GetString() ?? "" : "";
+                        if (g.ValueKind != JsonValueKind.Object) continue;
+                        var campus = Str(g, "c1", "合肥校区");
+                        var loc = Str(g, "c2");
+                        var call = Str(g, "in", classNo);
+                        var status = Str(g, "js", "在馆");
+                        var barcode = Str(g, "po");
 
                         holdings.Add(new CampusBookHolding
                         {
@@ -600,6 +696,12 @@ public sealed class LibrarySearchService
         {
             return (false, "尚未完成统一身份认证，请先点击「同步借阅」");
         }
+        var user = (SettingsManager.Shared.PortalUsername ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(user))
+        {
+            return (false, "请先在设置中填写学号");
+        }
+        int generation = BeginRequestGeneration();
 
         try
         {
@@ -616,14 +718,30 @@ public sealed class LibrarySearchService
             req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
             using var resp = await _httpClient.SendAsync(req);
+            if (!IsCurrentGeneration(generation))
+            {
+                return (false, "账号已切换，已取消操作");
+            }
+            if (!resp.IsSuccessStatusCode)
+            {
+                return (false, $"收藏请求失败 (HTTP {(int)resp.StatusCode})");
+            }
             var text = await resp.Content.ReadAsStringAsync();
+            if (!IsCurrentGeneration(generation))
+            {
+                return (false, "账号已切换，已取消操作");
+            }
             using var doc = JsonDocument.Parse(text);
-            bool success = doc.RootElement.TryGetProperty("success", out var s) && s.GetBoolean();
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return (false, "收藏响应格式异常");
+            }
+            bool success = doc.RootElement.TryGetProperty("success", out var s) && s.ValueKind == JsonValueKind.True;
             if (success)
             {
                 return (true, $"已将《{item.Title}》加入您的个人收藏！");
             }
-            var msg = doc.RootElement.TryGetProperty("message", out var m) ? m.GetString() : "收藏失败";
+            var msg = doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : "收藏失败";
             return (false, msg ?? "收藏失败");
         }
         catch (Exception ex)
@@ -639,11 +757,16 @@ public sealed class LibrarySearchService
         {
             return (false, "尚未完成统一身份认证，请先点击「同步借阅」");
         }
+        var user = (SettingsManager.Shared.PortalUsername ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(user))
+        {
+            return (false, "请先在设置中填写学号");
+        }
+        int generation = BeginRequestGeneration();
 
         try
         {
             var url = "https://lib.hfut.edu.cn/svc/circulate/readerBook/insert";
-            var user = string.IsNullOrEmpty(SettingsManager.Shared.PortalUsername) ? "2024218441" : SettingsManager.Shared.PortalUsername;
             object book = item.RawRow != null && item.RawRow.Count > 0
                 ? item.RawRow
                 : FallbackLiteraturePayload(item);
@@ -663,15 +786,31 @@ public sealed class LibrarySearchService
             req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
             using var resp = await _httpClient.SendAsync(req);
+            if (!IsCurrentGeneration(generation))
+            {
+                return (false, "账号已切换，已取消操作");
+            }
+            if (!resp.IsSuccessStatusCode)
+            {
+                return (false, $"加入书架请求失败 (HTTP {(int)resp.StatusCode})");
+            }
             var text = await resp.Content.ReadAsStringAsync();
+            if (!IsCurrentGeneration(generation))
+            {
+                return (false, "账号已切换，已取消操作");
+            }
             using var doc = JsonDocument.Parse(text);
-            var code = doc.RootElement.TryGetProperty("code", out var c) ? c.GetString() : "";
-            bool success = (doc.RootElement.TryGetProperty("success", out var s) && s.GetBoolean()) || code == "0";
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return (false, "加入书架响应格式异常");
+            }
+            var code = doc.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : "";
+            bool success = (doc.RootElement.TryGetProperty("success", out var s) && s.ValueKind == JsonValueKind.True) || code == "0";
             if (success)
             {
                 return (true, $"已将《{item.Title}》加入您的图书馆书架！");
             }
-            var msg = doc.RootElement.TryGetProperty("message", out var m) ? m.GetString() : "加入书架失败";
+            var msg = doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : "加入书架失败";
             return (false, msg ?? "加入书架失败");
         }
         catch (Exception ex)
@@ -687,6 +826,12 @@ public sealed class LibrarySearchService
         {
             return (false, "尚未完成统一身份认证，请先点击「同步借阅」");
         }
+        var user = (SettingsManager.Shared.PortalUsername ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(user))
+        {
+            return (false, "请先在设置中填写学号");
+        }
+        int generation = BeginRequestGeneration();
 
         try
         {
@@ -699,15 +844,31 @@ public sealed class LibrarySearchService
             req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
             using var resp = await _httpClient.SendAsync(req);
+            if (!IsCurrentGeneration(generation))
+            {
+                return (false, "账号已切换，已取消操作");
+            }
+            if (!resp.IsSuccessStatusCode)
+            {
+                return (false, $"预约请求失败 (HTTP {(int)resp.StatusCode})");
+            }
             var text = await resp.Content.ReadAsStringAsync();
+            if (!IsCurrentGeneration(generation))
+            {
+                return (false, "账号已切换，已取消操作");
+            }
             using var doc = JsonDocument.Parse(text);
-            var code = doc.RootElement.TryGetProperty("code", out var c) ? c.GetString() : "";
-            bool success = (doc.RootElement.TryGetProperty("success", out var s) && s.GetBoolean()) || code == "0";
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return (false, "预约响应格式异常");
+            }
+            var code = doc.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : "";
+            bool success = (doc.RootElement.TryGetProperty("success", out var s) && s.ValueKind == JsonValueKind.True) || code == "0";
             if (success)
             {
                 return (true, "图书预约申请已成功提交！到馆后将为您保留。");
             }
-            var msg = doc.RootElement.TryGetProperty("message", out var m) ? m.GetString() : "当前图书暂不可预约（可能在架可直接外借或已被他人预约）";
+            var msg = doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : "当前图书暂不可预约（可能在架可直接外借或已被他人预约）";
             return (false, msg ?? "当前图书暂不可预约");
         }
         catch (Exception ex)

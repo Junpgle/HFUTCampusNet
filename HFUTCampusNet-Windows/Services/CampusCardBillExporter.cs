@@ -148,7 +148,8 @@ public static class CampusCardBillExporter
     private const string ExportTimestampFormat = "yyyy-MM-dd HH:mm:ss";
     private const string FilenameDateFormat = "yyyyMMdd";
 
-    public static string DateString(DateTime date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    public static string DateString(DateTime date) =>
+        CourseCalendarHelper.ToBeijingTime(date).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     public static List<string> AvailableSceneTags(IEnumerable<CampusCardTransaction> transactions) =>
         transactions
@@ -164,7 +165,7 @@ public static class CampusCardBillExporter
         var summary = new CampusCardBillSummary { Count = transactions.Count };
         foreach (var tx in transactions)
         {
-            var amount = Math.Abs(tx.AmountRMB);
+            var amount = double.IsFinite(tx.AmountRMB) ? Math.Abs(tx.AmountRMB) : 0.0;
             switch (WeChatDirection(tx, treatRechargeAsNeutral))
             {
                 case "支出":
@@ -189,11 +190,14 @@ public static class CampusCardBillExporter
         CampusCardBillFilter filter,
         DateTime? date = null)
     {
-        var stamp = (date ?? CourseCalendarHelper.BeijingNow).ToString(FilenameDateFormat, CultureInfo.InvariantCulture);
-        var keyword = (filter.MerchantKeyword ?? string.Empty)
-            .Trim()
-            .Replace("/", "-")
-            .Replace(":", "-");
+        var stamp = CourseCalendarHelper.ToBeijingTime(date ?? CourseCalendarHelper.BeijingNow)
+            .ToString(FilenameDateFormat, CultureInfo.InvariantCulture);
+        var keyword = (filter.MerchantKeyword ?? string.Empty).Trim();
+        keyword = new string(keyword.Where(c => !char.IsControl(c)).ToArray());
+        foreach (var bad in new[] { "\\", "/", ":", "*", "?", "\"", "<", ">", "|" })
+        {
+            keyword = keyword.Replace(bad, "-");
+        }
         if (keyword.Length == 0)
             return $"校园一卡通账单_{format.FilenameTag()}_{stamp}.{format.FileExtension()}";
         return $"校园一卡通账单_{format.FilenameTag()}_{keyword}_{stamp}.{format.FileExtension()}";
@@ -280,12 +284,13 @@ public static class CampusCardBillExporter
         var maxDate = transactions.Count > 0 ? transactions.Max(tx => tx.DateOnlyString) : today;
         var startStr = string.IsNullOrEmpty(filter.StartDateString) ? minDate : filter.StartDateString!;
         var endStr = string.IsNullOrEmpty(filter.EndDateString) ? maxDate : filter.EndDateString!;
-        var exportTimeStr = options.ExportDate.ToString(ExportTimestampFormat, CultureInfo.InvariantCulture);
+        var exportTimeStr = CourseCalendarHelper.ToBeijingTime(options.ExportDate)
+            .ToString(ExportTimestampFormat, CultureInfo.InvariantCulture);
 
         var lines = new List<string>
         {
             "微信支付账单明细,,,,,,,,",
-            $"微信昵称：[{holderPart}],,,,,,,,",
+            $"{CsvEscape($"微信昵称：[{holderPart}]")},,,,,,,,",
             $"起始时间：[{startStr} 00:00:00] 终止时间：[{endStr} 23:59:59],,,,,,,,",
             $"导出类型：[{filter.Direction.DisplayName()}],,,,,,,,",
             $"导出时间：[{exportTimeStr}],,,,,,,,",
@@ -308,9 +313,10 @@ public static class CampusCardBillExporter
             var counterparty = tx.CleanMerchantName;
             var product = tx.SceneCategoryTag;
             var direction = WeChatDirection(tx, options.TreatRechargeAsNeutral);
-            var amountText = string.Format(CultureInfo.InvariantCulture, "¥{0:F2}", Math.Abs(tx.AmountRMB));
+            var safeAmount = double.IsFinite(tx.AmountRMB) ? Math.Abs(tx.AmountRMB) : 0.0;
+            var amountText = string.Format(CultureInfo.InvariantCulture, "¥{0:F2}", safeAmount);
             var status = WeChatStatus(tx);
-            var note = tx.BalanceAfterRMB.HasValue
+            var note = tx.BalanceAfterRMB.HasValue && double.IsFinite(tx.BalanceAfterRMB.Value)
                 ? string.Format(CultureInfo.InvariantCulture, "余额 ¥{0:F2} | {1}", tx.BalanceAfterRMB.Value, tx.MerchantName)
                 : (string.IsNullOrEmpty(tx.MerchantName) ? "/" : tx.MerchantName);
 
@@ -347,8 +353,9 @@ public static class CampusCardBillExporter
         foreach (var tx in transactions)
         {
             var direction = WeChatDirection(tx, treatRechargeAsNeutral);
-            var amountText = Math.Abs(tx.AmountRMB).ToString("F2", CultureInfo.InvariantCulture);
-            var balanceText = tx.BalanceAfterRMB.HasValue
+            var safeAmount = double.IsFinite(tx.AmountRMB) ? Math.Abs(tx.AmountRMB) : 0.0;
+            var amountText = safeAmount.ToString("F2", CultureInfo.InvariantCulture);
+            var balanceText = tx.BalanceAfterRMB.HasValue && double.IsFinite(tx.BalanceAfterRMB.Value)
                 ? tx.BalanceAfterRMB.Value.ToString("F2", CultureInfo.InvariantCulture)
                 : "";
 
@@ -376,13 +383,26 @@ public static class CampusCardBillExporter
         CampusCardData? cardData,
         DateTime exportDate)
     {
+        // 与 macOS CampusCardTransaction Codable 字段保持一致（camelCase，仅核心字段）
+        var txDtos = transactions.Select(tx => new Dictionary<string, object?>
+        {
+            ["id"] = tx.Id,
+            ["merchantName"] = tx.MerchantName,
+            ["amountRMB"] = double.IsFinite(tx.AmountRMB) ? tx.AmountRMB : 0.0,
+            ["balanceAfterRMB"] = tx.BalanceAfterRMB.HasValue && double.IsFinite(tx.BalanceAfterRMB.Value)
+                ? tx.BalanceAfterRMB.Value
+                : null,
+            ["turnoverType"] = tx.TurnoverType,
+            ["dateTimeString"] = tx.DateTimeString
+        }).ToList();
+
         var payload = new Dictionary<string, object?>
         {
-            ["exportedAt"] = exportDate.ToString(ExportTimestampFormat, CultureInfo.InvariantCulture),
+            ["exportedAt"] = CourseCalendarHelper.ToBeijingTime(exportDate).ToString(ExportTimestampFormat, CultureInfo.InvariantCulture),
             ["cardAccount"] = cardData?.CardAccount ?? "",
             ["holderName"] = cardData?.HolderName ?? "",
-            ["count"] = transactions.Count,
-            ["transactions"] = transactions
+            ["count"] = txDtos.Count,
+            ["transactions"] = txDtos
         };
 
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions

@@ -12,16 +12,34 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
         return instance
     }
 
-    public static func clearCASLoginCookies() {
+    public static func clearCASLoginCookies(completion: (() -> Void)? = nil) {
+        clearCampusServiceCookies(includeCAS: true, completion: completion)
+    }
+
+    public static func clearCampusServiceCookies(includeCAS: Bool, completion: (() -> Void)? = nil) {
         let cookieStore = WKWebsiteDataStore.default().httpCookieStore
         cookieStore.getAllCookies { cookies in
+            let targetSuffixes = [
+                "xywzz.hfut.edu.cn",
+                "jxglstu.hfut.edu.cn",
+                "one.hfut.edu.cn",
+                "ehall.hfut.edu.cn"
+            ]
+            let group = DispatchGroup()
             for cookie in cookies {
                 let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
                 let name = cookie.name.uppercased()
-                let isCASDomain = domain == "cas.hfut.edu.cn" || domain == "hfut.edu.cn"
-                if isCASDomain && (name == "CASTGC" || name == "TGC") {
-                    cookieStore.delete(cookie)
+                let isCASCookie = (domain == "cas.hfut.edu.cn" || domain == "hfut.edu.cn") && (name == "CASTGC" || name == "TGC")
+                let isServiceCookie = targetSuffixes.contains(where: { domain == $0 || domain.hasSuffix(".\($0)") })
+                if (includeCAS && isCASCookie) || isServiceCookie {
+                    group.enter()
+                    cookieStore.delete(cookie) {
+                        group.leave()
+                    }
                 }
+            }
+            group.notify(queue: .main) {
+                completion?()
             }
         }
     }
@@ -297,25 +315,23 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
 
         // 自动填充已保存的信息门户账号与密码，并暂存本次登录输入，等待认证成功后提交
         if HFUTCASLoginSupport.isEamsLoginPage(url) {
-            let savedU = SettingsManager.shared.portalUsername
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "'", with: "\\'")
-            let savedP = SettingsManager.shared.casPassword
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "'", with: "\\'")
+            let savedULit = HFUTCASLoginSupport.jsStringLiteral(SettingsManager.shared.portalUsername)
+            let savedPLit = HFUTCASLoginSupport.jsStringLiteral(SettingsManager.shared.casPassword)
 
             let js = """
             (function() {
                 var uInput = document.getElementById('username') || document.getElementById('u') || document.querySelector('input[name="username"]');
                 var pInput = document.getElementById('pwd') || document.querySelector('input.password') || document.querySelector('input[type="password"]');
 
-                if (uInput && !uInput.value && '\(savedU)' !== '') {
-                    uInput.value = '\(savedU)';
+                var savedU = \(savedULit);
+                var savedP = \(savedPLit);
+                if (uInput && !uInput.value && savedU !== '') {
+                    uInput.value = savedU;
                     uInput.dispatchEvent(new Event('input', { bubbles: true }));
                     uInput.dispatchEvent(new Event('change', { bubbles: true }));
                 }
-                if (pInput && !pInput.value && '\(savedP)' !== '') {
-                    pInput.value = '\(savedP)';
+                if (pInput && !pInput.value && savedP !== '') {
+                    pInput.value = savedP;
                     pInput.dispatchEvent(new Event('input', { bubbles: true }));
                     pInput.dispatchEvent(new Event('change', { bubbles: true }));
                 }
@@ -487,10 +503,14 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
             preserveUnifiedLoginSession: true,
             preserveCasPassword: true
         )
+        Self.clearCampusServiceCookies(includeCAS: false)
+        didSwitchAccountDuringLogin = true
 
         loginSessionUsernameAtStart = currentUsername
         loginSessionStudentIdAtStart = SettingsManager.shared.courseStudentId
     }
+
+    private var didSwitchAccountDuringLogin = false
 
     private func startAccountDataRefresh(cookies: [HTTPCookie], sessionToken: UUID) {
         guard isAccountAuthFlowEnabled, syncSessionToken == sessionToken else { return }
@@ -525,10 +545,12 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
         guard isAccountAuthFlowEnabled, syncSessionToken == sessionToken else { return }
         updateStep(index: 1, text: "2. 教务课表同步", status: .inProgress)
 
-        // 仅当 cookies 中已包含 jxglstu 专属 Cookie 时才更新，绝不用 cas.hfut.edu.cn 的同名 SESSION 覆盖
-        if let jxCookieHeader = CourseScheduleService.extractJxglstuCookieHeader(from: cookies) {
+        // 仅当未发生切号且 cookies 中已包含 jxglstu 专属 Cookie 时才复用；切号场景交由 tryBackgroundLogin 用新 CASTGC 重新建立会话
+        if !didSwitchAccountDuringLogin,
+           let jxCookieHeader = CourseScheduleService.extractJxglstuCookieHeader(from: cookies) {
             SettingsManager.shared.courseSessionCookie = jxCookieHeader
         }
+        didSwitchAccountDuringLogin = false
 
         // 通过 CAS TGC 票据执行单点登录，自动解析最新 studentId / semesterId / bizTypeId 并拉取课表
         CourseScheduleService.shared.tryBackgroundLogin { [weak self] _ in
@@ -617,23 +639,22 @@ public class UnifiedLoginWebViewController: NSWindowController, WKNavigationDele
 
             // 聚在工大目前的 CAS 流程需要连续请求两次；第二次要沿用第一次返回的 CAS Cookie。
             captureDelegate.prepareForNextAttempt { [weak self] capturedToken in
-                guard let self = self else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else {
+                        captureSession.finishTasksAndInvalidate()
+                        return
+                    }
+                    guard self.isAccountAuthFlowEnabled, self.syncSessionToken == sessionToken else {
+                        captureSession.invalidateAndCancel()
+                        return
+                    }
+
+                    if capturedToken == nil, attempt < 2 {
+                        requestHuiXinAuthorization(attempt: attempt + 1)
+                        return
+                    }
                     captureSession.finishTasksAndInvalidate()
-                    return
-                }
-                guard self.isAccountAuthFlowEnabled, self.syncSessionToken == sessionToken else {
-                    captureSession.invalidateAndCancel()
-                    return
-                }
 
-                if capturedToken == nil, attempt < 2 {
-                    requestHuiXinAuthorization(attempt: attempt + 1)
-                    return
-                }
-                captureSession.finishTasksAndInvalidate()
-
-                DispatchQueue.main.async {
-                    guard self.isAccountAuthFlowEnabled, self.syncSessionToken == sessionToken else { return }
                     if let token = capturedToken {
                         SettingsManager.shared.huixinAuthToken = token
                     }

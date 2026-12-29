@@ -196,8 +196,20 @@ public final class StudentPortraitEatService {
     private static let authorizationURL = "https://cas.hfut.edu.cn/cas/oauth2.0/authorize"
     private static let cacheFileName = "student_portrait_eat.json"
 
-    public private(set) var latestData: StudentPortraitEatData?
-    public private(set) var lastErrorMessage: String?
+    private var _latestData: StudentPortraitEatData?
+    private var _lastErrorMessage: String?
+
+    public var latestData: StudentPortraitEatData? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _latestData
+    }
+
+    public var lastErrorMessage: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastErrorMessage
+    }
     private let stateLock = NSLock()
     private var syncing = false
     private var syncGeneration = 0
@@ -227,7 +239,9 @@ public final class StudentPortraitEatService {
               cached.accountKey == Self.cacheAccountKey(for: username) else {
             return
         }
-        latestData = cached.data
+        stateLock.lock()
+        _latestData = cached.data
+        stateLock.unlock()
     }
 
     private func preserveLegacyCacheBackup() -> Bool {
@@ -259,8 +273,8 @@ public final class StudentPortraitEatService {
         stateLock.lock()
         syncGeneration &+= 1
         SettingsManager.shared.ehallAuthToken = nil
-        latestData = nil
-        lastErrorMessage = nil
+        _latestData = nil
+        _lastErrorMessage = nil
         syncing = false
         let completions = pendingSyncCompletions
         pendingSyncCompletions.removeAll(keepingCapacity: false)
@@ -309,10 +323,10 @@ public final class StudentPortraitEatService {
                 return
             }
             if case .success(let data) = result {
-                self.latestData = data
-                self.lastErrorMessage = nil
+                self._latestData = data
+                self._lastErrorMessage = nil
             } else if case .failure(let error) = result {
-                self.lastErrorMessage = error.localizedDescription
+                self._lastErrorMessage = error.localizedDescription
             }
             self.syncing = false
             let completions = self.pendingSyncCompletions
@@ -325,7 +339,7 @@ public final class StudentPortraitEatService {
             DispatchQueue.main.async {
                 self.stateLock.lock()
                 let isCurrentAccount = self.syncGeneration == generation
-                let latestData = self.latestData
+                let latestData = self._latestData
                 self.stateLock.unlock()
                 guard isCurrentAccount else {
                     let cancellation = Self.error("账号已切换，本次学生画像同步已取消", code: NSURLErrorCancelled)
@@ -789,9 +803,8 @@ public final class StudentPortraitEatService {
                 libraryBorrowRanges: libraryBorrowRanges,
                 libraryStudyTime: libraryStudyTime
             )
-            self.stateLock.lock()
+            // latestData takes stateLock internally. Never acquire it twice.
             let cachedData = self.latestData
-            self.stateLock.unlock()
             var mergedData = data
             self.preserveFailedOptionalData(
                 in: &mergedData,
@@ -914,7 +927,7 @@ public final class StudentPortraitEatService {
         request.setValue("TOKEN=\(token)", forHTTPHeaderField: "Cookie")
         request.setValue(Self.referer, forHTTPHeaderField: "Referer")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        URLSession.shared.campusQuery(with: request) { data, response, error in
             if let error {
                 completion(.failure(error))
                 return

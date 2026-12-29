@@ -178,7 +178,7 @@ public struct CampusAnimatedProgressBar: View {
     }
 
     public var body: some View {
-        let clamped = max(0, min(1, ratio))
+        let clamped = ratio.isFinite ? max(0, min(1, ratio)) : 0
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.08))
@@ -205,7 +205,7 @@ public struct CampusAnimatedProgressBar: View {
             }
         }
         .onChange(of: ratio) { newValue in
-            let target = max(0, min(1, newValue))
+            let target = newValue.isFinite ? max(0, min(1, newValue)) : 0
             if reduceMotion {
                 animatedRatio = target
             } else {
