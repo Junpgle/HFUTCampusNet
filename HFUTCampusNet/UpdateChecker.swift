@@ -38,7 +38,7 @@ public class UpdateChecker {
         if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !ver.isEmpty {
             return ver
         }
-        return "3.1.0"
+        return "3.2.0"
     }
 
     /// 检查 GitHub Releases 最新版本
@@ -102,7 +102,9 @@ public class UpdateChecker {
 
             // 如果 /releases/latest 返回 404（例如仓库仅有 Pre-release 或暂未发布 Release），尝试拉取 /releases 列表
             if httpStatus == 404 {
-                self.fetchReleasesListFallback(manual: manual || self.pendingManualFeedback, completion: finish)
+                DispatchQueue.main.async {
+                    self.fetchReleasesListFallback(manual: manual || self.pendingManualFeedback, completion: finish)
+                }
                 return
             }
 
@@ -572,16 +574,19 @@ public class UpdateChecker {
                     ]))
                 } else if token.hasPrefix("["),
                           let openRange = token.range(of: "]("),
-                          let closeRange = token.range(of: ")") {
+                          let closeRange = token.range(of: ")", range: openRange.upperBound..<token.endIndex) {
                     let linkText = String(token[token.index(token.startIndex, offsetBy: 1)..<openRange.lowerBound])
                     let urlStr = String(token[openRange.upperBound..<closeRange.lowerBound])
-                    result.append(NSAttributedString(string: linkText, attributes: [
+                    var attrs: [NSAttributedString.Key: Any] = [
                         .font: baseFont,
                         .foregroundColor: NSColor.linkColor,
                         .underlineStyle: NSUnderlineStyle.single.rawValue,
-                        .link: URL(string: urlStr) as Any,
                         .paragraphStyle: para
-                    ]))
+                    ]
+                    if let url = URL(string: urlStr) {
+                        attrs[.link] = url
+                    }
+                    result.append(NSAttributedString(string: linkText, attributes: attrs))
                 }
                 lastEnd = match.range.location + match.range.length
             }
